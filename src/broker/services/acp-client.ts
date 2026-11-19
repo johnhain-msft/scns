@@ -165,8 +165,7 @@ export interface AcpRequestPermissionParams {
 }
 
 export type AcpPermissionOutcome =
-  | { readonly outcome: 'selected'; readonly optionId: string }
-  | { readonly outcome: 'cancelled' }
+  { readonly outcome: 'selected'; readonly optionId: string } | { readonly outcome: 'cancelled' }
 
 export interface AcpPermissionPolicy {
   decide(params: AcpRequestPermissionParams): AcpPermissionOutcome
