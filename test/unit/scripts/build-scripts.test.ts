@@ -20,6 +20,9 @@ const CLEAN = join(REPO_ROOT, 'scripts', 'clean.mjs')
 const ASSETS: ReadonlyArray<readonly string[]> = [
   ['src', 'broker', 'storage', 'schema.sql'],
   ['src', 'otel', 'schema.sql'],
+  ['src', 'meta-dashboard', 'ui', 'index.html'],
+  ['src', 'meta-dashboard', 'ui', 'app.css'],
+  ['src', 'meta-dashboard', 'ui', 'app.js'],
 ]
 
 let root: string

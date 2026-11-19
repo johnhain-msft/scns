@@ -6319,6 +6319,135 @@ home
     if (relevant.some((c) => c.status === 'fail')) process.exitCode = 1
   })
 
+// ── Meta-dashboard: the broker mesh, visually ────────────────────────
+// One loopback page over the global broker, the meta-broker supervisor and
+// every child broker — sessions, teams and the messages between them, with
+// operator controls (wake / reset / stop / register / send). The same server
+// is what the Copilot app canvas (`.github/extensions/scns-broker-canvas`)
+// embeds, so there is exactly one implementation of the view.
+const metaDashboard = program
+  .command('meta-dashboard')
+  .description('Dashboard over the global broker, the meta-broker and every child broker')
+
+const DEFAULT_GLOBAL_BROKER_URL = process.env['SCNS_BROKER_URL'] ?? 'http://127.0.0.1:3456'
+
+metaDashboard
+  .command('serve')
+  .description('Serve the broker-mesh dashboard on loopback (also the Copilot canvas backend)')
+  .option('--port <port>', 'port to bind; 0 picks a free one', (v: string) => parseInt(v, 10), 3460)
+  .option('--host <host>', 'bind address (loopback unless you know why)', '127.0.0.1')
+  .option(
+    '--meta-db <path>',
+    'meta-broker registry DB path',
+    join(resolveScnsHome(), '.scns', 'meta-broker.db'),
+  )
+  .option('--broker-url <url>', 'global broker URL', DEFAULT_GLOBAL_BROKER_URL)
+  .option(
+    '--token <token>',
+    'broker bearer token (default: BROKER_TOKEN env, then ~/.scns/.internal-token)',
+  )
+  .option('--poll-ms <ms>', 'refresh interval for open pages', (v: string) => parseInt(v, 10), 5000)
+  .option('--message-since <window>', 'message window per broker: 1h | 24h | 7d | all', '7d')
+  .option('--json', 'print one JSON line with the URL once listening (for embedding)')
+  .option('--open', 'open the dashboard in the default browser')
+  .option('--no-announce', 'do not write ~/.scns/run/meta-dashboard.json')
+  .option(
+    '--exit-with-pid <pid>',
+    'exit when this process is gone (the canvas extension passes its own pid)',
+    (v: string) => parseInt(v, 10),
+  )
+  .action(
+    async (opts: {
+      port: number
+      host: string
+      metaDb: string
+      brokerUrl: string
+      token?: string
+      pollMs: number
+      messageSince: string
+      json?: boolean
+      open?: boolean
+      announce: boolean
+      exitWithPid?: number
+    }) => {
+      const { startMetaDashboardServer, resolveBrokerToken } =
+        await import('./meta-dashboard/index.js')
+      const scnsHome = resolveScnsHome()
+      const server = await startMetaDashboardServer({
+        host: opts.host,
+        port: opts.port,
+        metaDbPath: opts.metaDb,
+        scnsHome,
+        globalBrokerUrl: opts.brokerUrl,
+        token: resolveBrokerToken({ explicit: opts.token ?? null }),
+        pollMs: opts.pollMs,
+        messageSince: opts.messageSince,
+        announcePath: opts.announce ? join(scnsHome, '.scns', 'run', 'meta-dashboard.json') : null,
+        exitWhenPidGone: opts.exitWithPid ?? null,
+      })
+      if (opts.json) {
+        console.log(
+          JSON.stringify({
+            event: 'listening',
+            url: server.url,
+            port: server.port,
+            pid: process.pid,
+          }),
+        )
+      } else {
+        console.log(
+          `meta-dashboard: ${server.url} (registry ${opts.metaDb}, broker ${opts.brokerUrl})`,
+        )
+      }
+      if (opts.open) {
+        const { spawn } = await import('node:child_process')
+        const [cmd, args] =
+          process.platform === 'win32'
+            ? ['cmd', ['/c', 'start', '', server.url]]
+            : process.platform === 'darwin'
+              ? ['open', [server.url]]
+              : ['xdg-open', [server.url]]
+        try {
+          spawn(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+        } catch {
+          /* best effort */
+        }
+      }
+      const shutdown = async (signal: string): Promise<void> => {
+        if (!opts.json) console.log(`\nmeta-dashboard: received ${signal}, closing…`)
+        await server.close()
+        process.exit(0)
+      }
+      process.on('SIGINT', () => void shutdown('SIGINT'))
+      process.on('SIGTERM', () => void shutdown('SIGTERM'))
+    },
+  )
+
+metaDashboard
+  .command('snapshot')
+  .description('Print one broker-mesh overview as JSON (what the dashboard renders)')
+  .option(
+    '--meta-db <path>',
+    'meta-broker registry DB path',
+    join(resolveScnsHome(), '.scns', 'meta-broker.db'),
+  )
+  .option('--broker-url <url>', 'global broker URL', DEFAULT_GLOBAL_BROKER_URL)
+  .option('--token <token>', 'broker bearer token (default: BROKER_TOKEN env, then internal token)')
+  .option('--message-since <window>', 'message window per broker: 1h | 24h | 7d | all', '7d')
+  .action(
+    async (opts: { metaDb: string; brokerUrl: string; token?: string; messageSince: string }) => {
+      const { collectOverview, resolveBrokerToken } = await import('./meta-dashboard/index.js')
+      const overview = await collectOverview({
+        metaDbPath: opts.metaDb,
+        scnsHome: resolveScnsHome(),
+        globalBrokerUrl: opts.brokerUrl,
+        token: resolveBrokerToken({ explicit: opts.token ?? null }),
+        messageSince: opts.messageSince,
+      })
+      console.log(JSON.stringify(overview, null, 2))
+    },
+  )
+
 // ── External health-watchdog (Gap 3) ─────────────────────────────────
 // A SEPARATE process from the broker, so it can catch event-loop hangs
 // the in-process self-heal cannot. Polls /api/health and restarts the

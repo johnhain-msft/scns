@@ -40,6 +40,7 @@ import {
 import {
   applyMetaSchema,
   getProject,
+  requestOperatorStop,
   listProjects,
   persistDesiredPort,
   recordHealthFailure,
@@ -701,6 +702,31 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
       if (live.get(projectId)?.pid !== proc.pid) return
       live.delete(projectId)
       if (deliberate) return
+      // An explicit `stopped` row is operator intent the registry already
+      // holds (`requestOperatorStop`, or a hand edit followed by a kill).
+      // Writing `failing` over it would respawn a child someone just asked to
+      // stop — the exact incident `supervisor-deliberate-stop.test.ts`
+      // records. The identity is cleared so the row settles as a plain stop.
+      if (getProject(cfg.db, projectId)?.status === 'stopped') {
+        log.info(
+          { projectId, pid: proc.pid },
+          'meta-supervisor: child exited while its row is stopped — honoring the stop',
+        )
+        try {
+          const row = getProject(cfg.db, projectId)
+          updateChildState(cfg.db, projectId, {
+            status: 'stopped',
+            stoppedReason: row?.stoppedReason ?? 'operator',
+            boundPort: null,
+            childPid: null,
+            instanceId: null,
+            lastSeenAt: new Date().toISOString(),
+          })
+        } catch {
+          /* project may have been removed */
+        }
+        return
+      }
       try {
         updateChildState(cfg.db, projectId, {
           status: 'failing',
@@ -1081,6 +1107,86 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
   }
 
   /**
+   * Execute a stop an operator recorded in the registry (`requestOperatorStop`).
+   *
+   * The registry is the operator's only control channel — this loop has no
+   * HTTP listener — so the request arrives as a `stopped`/`operator` row that
+   * still carries its runtime identity. Three situations, handled in order:
+   *
+   *  1. We track the child → the ordinary verified stop. Its success path
+   *     writes the row with the identity cleared, which is what settles the
+   *     request; a refused stop leaves the row as is and the planner retries
+   *     after the reap cooldown.
+   *  2. We track nothing but the port is FREE → the child already died (or a
+   *     previous supervisor took it down). Nothing to kill; settle the row.
+   *  3. We track nothing and the port is HELD → probe it. If it answers as this
+   *     project's child, adopt it and stop it (the request is re-recorded after
+   *     adoption, because adoption writes `running`). If it answers as anything
+   *     else, refuse: killing a stranger is never the operator's intent, and
+   *     the row keeps saying "stop requested" for a human to look at.
+   */
+  async function stopOperatorChild(
+    projectId: string,
+    boundPort: number,
+    reason: string,
+  ): Promise<void> {
+    lastReapAttempt.set(projectId, now())
+    const proj = getProject(cfg.db, projectId)
+    if (!proj) return
+
+    if (!live.has(projectId)) {
+      if (!(await portInUse(boundPort))) {
+        log.info(
+          { projectId, boundPort, reason },
+          'meta-supervisor: operator stop — nothing holds the port; recording the stop as done',
+        )
+        try {
+          updateChildState(cfg.db, projectId, {
+            status: 'stopped',
+            stoppedReason: 'operator',
+            boundPort: null,
+            childPid: null,
+            instanceId: null,
+            lastSeenAt: new Date().toISOString(),
+          })
+        } catch {
+          /* removed concurrently */
+        }
+        return
+      }
+      if (proj.instanceId !== null) {
+        const seen = await probe(boundPort, proj.instanceId)
+        if (seen.ok && isUsablePid(seen.pid)) {
+          adoptChild(projectId, boundPort, proj.instanceId, seen.pid)
+          // Adoption records `running`; put the operator's intent back before
+          // stopping, so a refused stop cannot erase the request.
+          requestOperatorStop(cfg.db, projectId)
+        }
+      }
+      if (!live.has(projectId)) {
+        log.warn(
+          { projectId, boundPort, reason },
+          'meta-supervisor: operator stop requested, but the port holder could not be ' +
+            "identified as this project's child — refusing to stop a stranger; leaving the row " +
+            'for an operator',
+        )
+        return
+      }
+    }
+
+    log.info(
+      { projectId, boundPort, reason },
+      'meta-supervisor: stopping child at operator request',
+    )
+    await stopChildDeliberately(
+      projectId,
+      { status: 'stopped', stoppedReason: 'operator' },
+      reason,
+      { requireVerifiedStop: true },
+    )
+  }
+
+  /**
    * The one way to take a child down on purpose.
    *
    * With `requireVerifiedStop`, the stop is PROVED before anything is written.
@@ -1336,6 +1442,9 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
             break
           case 'stop-idle':
             await stopIdleChild(action.projectId, action.reason)
+            break
+          case 'stop-operator':
+            await stopOperatorChild(action.projectId, action.boundPort, action.reason)
             break
         }
       } catch (err) {

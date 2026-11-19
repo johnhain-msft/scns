@@ -18,6 +18,11 @@ const root = process.env.SCNS_BUILD_ROOT ?? dirname(dirname(fileURLToPath(import
 const ASSETS = [
   ['src', 'broker', 'storage', 'schema.sql'],
   ['src', 'otel', 'schema.sql'],
+  // Meta-dashboard UI — served as static files by `scns meta-dashboard serve`
+  // (and therefore by the Copilot canvas). Three files, no build step.
+  ['src', 'meta-dashboard', 'ui', 'index.html'],
+  ['src', 'meta-dashboard', 'ui', 'app.css'],
+  ['src', 'meta-dashboard', 'ui', 'app.js'],
 ]
 
 for (const segments of ASSETS) {

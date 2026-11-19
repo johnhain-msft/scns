@@ -119,6 +119,16 @@ ports). Registering a repo or setting a variable mid-session therefore changes n
 until you start a new one — see
 [strict routing](#trap-4-strict-routing-needs-a-new-session) below.
 
+### The broker-mesh dashboard
+
+`node dist/cli.js meta-dashboard serve` puts the whole mesh on one loopback page
+(`http://127.0.0.1:3460`): the global broker, the meta-broker supervisor, every child
+broker with its sessions and teams, and the messages flowing between sessions — plus the
+operator controls (wake, reset, stop, register, send as operator). The same server is
+embedded in the GitHub Copilot app as the **SCNS Broker Mesh** canvas
+(`.github/extensions/scns-broker-canvas/`), with the controls exposed to the agent as
+canvas actions. See [`docs/meta-dashboard.md`](docs/meta-dashboard.md).
+
 ### The memory vault
 
 SQLite, at `~/.scns/memory/vault.db`, using two extensions:
@@ -1005,6 +1015,8 @@ off-policy evaluation. Each one is cited with its adopt-or-build call in
 |---|---|
 | `src/broker/` | the global broker: routes, services, storage, scheduler |
 | `src/meta-broker/` | per-project child broker supervisor + port allocation |
+| `src/meta-dashboard/` | the broker-mesh dashboard (`meta-dashboard serve`): aggregator, loopback server, static UI |
+| `.github/extensions/scns-broker-canvas/` | GitHub Copilot app canvas that embeds the broker-mesh dashboard |
 | `src/memory/` | the vault: chunking, FTS + vector search, graph, retrieval |
 | `src/copilot-extension/` | extension generator, tool definitions, context injection |
 | `src/observe/` | observation layer + secret sanitizer |
