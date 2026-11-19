@@ -355,11 +355,9 @@ program
     const ideateMemoryHolder: { db: import('better-sqlite3').Database | null } = { db: null }
     const ideateMemoryEnabled = process.env['SCNS_IDEATE_MEMORY'] === '1'
     let selfImprovementMemory:
-      | import('./suggest/generator.js').GeneratorDeps['selfImprovementMemory']
-      | undefined
+      import('./suggest/generator.js').GeneratorDeps['selfImprovementMemory'] | undefined
     let recordSuggestionOutcomeFn:
-      | typeof import('./suggest/outcome-writer.js').recordSuggestionOutcome
-      | undefined
+      typeof import('./suggest/outcome-writer.js').recordSuggestionOutcome | undefined
     if (ideateMemoryEnabled) {
       const { entityNeighborhood: ideateNeighborhood } =
         await import('./memory/entities/neighborhood.js')
@@ -2757,10 +2755,47 @@ program
       const selfIssueLog = logger.child({ module: 'self-issue' })
       // Track-2: a meta-CHILD broker (SCNS_INSTANCE_ID set) must ingest ITS OWN
       // repo's issues, never fall back to the SCNS singleton's default.
-      const repo = resolveSelfIssueRepo({
+      // #58: the singleton has NO default target — an unconfigured singleton
+      // refuses to ingest rather than acting on a repo nobody chose (the old
+      // hardcoded default pointed at the public upstream repo, which is wrong
+      // for every install except the maintainer's own).
+      // #63: the singleton's target may come from the meta registry's reserved
+      // `global` row instead of env — precedence env > registry > refuse. A
+      // child never reads the global row: its own row already reached it as
+      // SCNS_SELF_ISSUE_REPO via the meta-supervisor spawn.
+      let registryRepo: string | null = null
+      const isMetaChild = (process.env['SCNS_INSTANCE_ID'] ?? '').trim() !== ''
+      if (!isMetaChild && (process.env['SCNS_SELF_ISSUE_REPO'] ?? '').trim() === '') {
+        const { readRegistryTargets } = await import('./cli/meta-supervision.js')
+        const { GLOBAL_BROKER_ID } = await import('./meta-broker/registry.js')
+        const metaDbPath = join(resolveScnsHome(), '.scns', 'meta-broker.db')
+        registryRepo =
+          readRegistryTargets(metaDbPath)?.find((r) => r.projectId === GLOBAL_BROKER_ID)
+            ?.writeTargetRepo ?? null
+      }
+      const repoResolution = resolveSelfIssueRepo({
         explicitRepo: process.env['SCNS_SELF_ISSUE_REPO'],
         instanceId: process.env['SCNS_INSTANCE_ID'],
+        registryRepo,
       })
+      if (repoResolution.kind === 'unconfigured') {
+        selfIssueLog.error(
+          'self-issue ingestion has no target repo and will refuse to run: set ' +
+            'SCNS_SELF_ISSUE_REPO=owner/name (or the registry target graph via ' +
+            "the meta registry's global row) to the repository this install may " +
+            'ingest issues from — a repo the authenticated gh account owns (#58)',
+        )
+      }
+      if (repoResolution.kind === 'registry') {
+        selfIssueLog.info(
+          { repo: repoResolution.repo },
+          'self-issue target resolved from the meta registry global row (#63)',
+        )
+      }
+      const repo =
+        repoResolution.kind === 'explicit' || repoResolution.kind === 'registry'
+          ? repoResolution.repo
+          : undefined
       const labelAllowlist = (process.env['SCNS_SELF_ISSUE_LABELS'] ?? '')
         .split(',')
         .map((s) => s.trim())
@@ -2801,6 +2836,14 @@ program
       const maxAttempts = envInt('SCNS_SELF_ISSUE_MAX_ATTEMPTS', 3)
 
       broker.registerTaskHandler('self-issue-ingest', async () => {
+        // #58: refuse while unconfigured — the loud explanation already went
+        // out at registration above; per-tick this stays at info.
+        if (repoResolution.kind === 'unconfigured') {
+          selfIssueLog.info(
+            'self-issue ingestion skipped — no target repo configured (set SCNS_SELF_ISSUE_REPO=owner/name)',
+          )
+          return
+        }
         // Kill-switch: set shared_state broker:self_issue_disabled = '1' to halt.
         const disabled = sharedStateGet.get('broker:self_issue_disabled')
         if (disabled && disabled.value === '1') {
@@ -3156,8 +3199,7 @@ program
               const schedule = patterns['schedule'] as Record<string, unknown> | undefined
               if (schedule) {
                 const activeHours = schedule['activeHours'] as
-                  | Array<{ hour: number; sessionCount: number }>
-                  | undefined
+                  Array<{ hour: number; sessionCount: number }> | undefined
                 if (activeHours && activeHours.length > 0) {
                   const topHours = activeHours.slice(0, 3)
                   console.log(
@@ -5969,7 +6011,13 @@ meta
   )
   .option(
     '--issue-repo <owner/name>',
-    "GitHub repo for the child's self-issue-ingest (default: auto-derived from the project's origin remote)",
+    "the one repo this child's writers may act on — its write target, which is also " +
+      "the self-issue-ingest source (default: auto-derived from the project's origin remote)",
+  )
+  .option(
+    '--upstream-repo <owner/name>',
+    'where this project merges updates down from; fetch-only, never a write target ' +
+      '(#63; default: none — a project is its own upstream)',
   )
   .option(
     '--meta-db <path>',
@@ -5984,6 +6032,7 @@ meta
         autonomy?: number
         threshold?: number
         issueRepo?: string
+        upstreamRepo?: string
         metaDb: string
       },
     ) => {
@@ -5993,10 +6042,12 @@ meta
       const { deriveProjectId } = await import('./broker/project-identity.js')
       const { deriveSelfIssueRepoFromGit } = await import('./brain/self-issue-source.js')
       const root = resolve(projectRoot.replace(/^~(?=\/|$)/, homedir()))
-      // Track-2: each child ingests its OWN repo's issues. Prefer an explicit
+      // Track-2: each child acts on its OWN repo. Prefer an explicit
       // --issue-repo; otherwise auto-derive owner/name from the project's origin
       // remote (null when it has no GitHub remote → the child ingests nothing).
-      const selfIssueRepo = opts.issueRepo ?? (await deriveSelfIssueRepoFromGit(root))
+      // #63: the value lands in write_target_repo; self_issue_repo stays the
+      // legacy read-side alias.
+      const writeTargetRepo = opts.issueRepo ?? (await deriveSelfIssueRepoFromGit(root))
       mkdirSync(dirname(opts.metaDb), { recursive: true })
       const db = new Database(opts.metaDb)
       try {
@@ -6008,7 +6059,8 @@ meta
           desiredPort: opts.port ?? null,
           autonomyLevel: opts.autonomy ?? null,
           autoApproveThreshold: opts.threshold ?? null,
-          selfIssueRepo,
+          writeTargetRepo,
+          upstreamRepo: opts.upstreamRepo ?? null,
         })
         const proj = getProject(db, projectId)!
         console.log(JSON.stringify(proj, null, 2))
@@ -6020,7 +6072,7 @@ meta
 
 meta
   .command('list')
-  .description('List all registered projects + live state')
+  .description('List all registered projects + live state, and the target graph (#63)')
   .option(
     '--meta-db <path>',
     'meta-broker registry DB path',
@@ -6029,6 +6081,7 @@ meta
   .action(async (opts: { metaDb: string }) => {
     const { default: Database } = await import('better-sqlite3')
     const { applyMetaSchema, listProjects } = await import('./meta-broker/registry.js')
+    const { readRegistryTargets, formatTargetGraph } = await import('./cli/meta-supervision.js')
     if (!existsSync(opts.metaDb)) {
       console.log(JSON.stringify({ projects: [] }, null, 2))
       return
@@ -6039,6 +6092,16 @@ meta
       console.log(JSON.stringify({ projects: listProjects(db) }, null, 2))
     } finally {
       db.close()
+    }
+    // #63 — each broker's `upstream -> write target`, the reserved global
+    // row included, so the whole graph is inspectable in one place.
+    const targets = readRegistryTargets(opts.metaDb)
+    if (targets !== null) {
+      console.log('')
+      console.log('target graph (upstream -> write target):')
+      for (const line of formatTargetGraph(targets)) {
+        console.log(`  ${line}`)
+      }
     }
   })
 
@@ -6161,6 +6224,100 @@ meta
       process.on('SIGTERM', () => void shutdown('SIGTERM'))
     },
   )
+
+// ── Home repository (#64 — public/private split) ─────────────────────
+// Converts a plain clone of the public repo into a self-improvement-capable
+// install: a detached private mirror becomes `origin` (the one remote every
+// GitHub writer acts on), the public repo becomes the fetch-only `upstream`,
+// and the registry's target graph (#63) records both. Interactive,
+// human-invoked, idempotent; never runs unattended.
+const home = program
+  .command('home')
+  .description("Private home repository for this install's self-improvement artifacts")
+
+home
+  .command('setup')
+  .description(
+    'Create or adopt a private home repo, re-point remotes (origin -> home, ' +
+      'upstream -> public repo), seed the registry target graph, and verify',
+  )
+  .option(
+    '--repo <owner/name>',
+    'use this private repository as the home (default: <gh login>/<clone directory name>)',
+  )
+  .option(
+    '--meta-db <path>',
+    'meta-broker registry DB path',
+    join(resolveScnsHome(), '.scns', 'meta-broker.db'),
+  )
+  .action(async (opts: { repo?: string; metaDb: string }) => {
+    const { runHomeSetup } = await import('./cli/home-setup.js')
+    const { execFile: execFileCb } = await import('node:child_process')
+    const { promisify: promisifyFn } = await import('node:util')
+    const execFileP = promisifyFn(execFileCb)
+
+    const run = async (
+      file: 'git' | 'gh',
+      args: readonly string[],
+      runOpts?: { env?: Readonly<Record<string, string>>; cwd?: string },
+    ): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
+      try {
+        const { stdout, stderr } = await execFileP(file, [...args], {
+          ...(runOpts?.cwd !== undefined ? { cwd: runOpts.cwd } : {}),
+          env: runOpts?.env ? { ...process.env, ...runOpts.env } : process.env,
+          windowsHide: true,
+        })
+        return { ok: true, stdout, stderr }
+      } catch (err) {
+        const e = err as { stdout?: string; stderr?: string; message?: string }
+        return { ok: false, stdout: e.stdout ?? '', stderr: e.stderr ?? e.message ?? String(err) }
+      }
+    }
+
+    const { default: Database } = await import('better-sqlite3')
+    const { applyMetaSchema, setGlobalTargets } = await import('./meta-broker/registry.js')
+    const result = await runHomeSetup(
+      { cwd: process.cwd(), repo: opts.repo ?? null },
+      {
+        run,
+        recordTargets: ({ upstreamRepo, writeTargetRepo }) => {
+          mkdirSync(dirname(opts.metaDb), { recursive: true })
+          const db = new Database(opts.metaDb)
+          try {
+            applyMetaSchema(db)
+            setGlobalTargets(db, { upstreamRepo, writeTargetRepo })
+          } finally {
+            db.close()
+          }
+        },
+      },
+    )
+
+    console.log('home setup:')
+    for (const step of result.steps) console.log(`  - ${step}`)
+    if (!result.ok) {
+      console.error(`\nrefused: ${result.refusal}`)
+      process.exitCode = 1
+      return
+    }
+    console.log(`\nhome: ${result.homeRepo}   upstream (fetch-only): ${result.upstreamRepo}`)
+
+    // Finish by running the target-repo doctor checks (#64 step 5), so the
+    // conversion ends with the same verdict `scns doctor` would give.
+    const { runDoctor, defaultDoctorDeps } = await import('./cli/doctor.js')
+    const report = await runDoctor(defaultDoctorDeps())
+    const relevant = report.checks.filter(
+      (c) => c.id === 'unattended-actions' || c.id === 'unattended-target-repo',
+    )
+    console.log('\ntarget-repo checks:')
+    for (const c of relevant) {
+      console.log(
+        `  [${c.status === 'pass' ? 'OK' : c.status.toUpperCase()}] ${c.id} — ${c.detail}`,
+      )
+      if (c.hint && c.status !== 'pass') console.log(`         hint: ${c.hint}`)
+    }
+    if (relevant.some((c) => c.status === 'fail')) process.exitCode = 1
+  })
 
 // ── External health-watchdog (Gap 3) ─────────────────────────────────
 // A SEPARATE process from the broker, so it can catch event-loop hangs
@@ -6477,30 +6634,40 @@ selfImprove
   .option('--apply', 'actually create issues (default: dry-run / plan only)', false)
   .option(
     '-R, --repo <repo>',
-    'target repo (owner/name)',
-    process.env['SCNS_SELF_ISSUE_REPO'] ?? 'johnhain-msft/scns',
+    'target repo (owner/name); falls back to SCNS_SELF_ISSUE_REPO; refused when neither is set (#58)',
   )
   .option('--max <n>', 'max issues to create per run', (v: string) => parseInt(v, 10))
-  .action(async (opts: { apply: boolean; repo: string; max?: number }) => {
+  .action(async (opts: { apply: boolean; repo?: string; max?: number }) => {
     const {
       fileSelfImprovementIssues,
       ghListOpenSelfImprovementIssues,
       ghCreateIssue,
+      resolveFileGapsTargetRepo,
       SCNS_SELF_IMPROVEMENT_GAPS,
       SELF_IMPROVE_LABEL,
     } = await import('./brain/self-improvement-issue.js')
 
+    // #58: no default target — filing issues on a repo nobody chose is how a
+    // user's install ends up acting on the public upstream repo.
+    const target = resolveFileGapsTargetRepo(opts.repo, process.env)
+    if (!target.ok) {
+      console.error(target.reason)
+      process.exitCode = 1
+      return
+    }
+    const repo = target.repo
+
     const result = await fileSelfImprovementIssues(SCNS_SELF_IMPROVEMENT_GAPS, {
-      listOpenIssues: async (label) => ghListOpenSelfImprovementIssues(label, opts.repo),
-      createIssue: async (i) => ghCreateIssue(i, opts.repo),
+      listOpenIssues: async (label) => ghListOpenSelfImprovementIssues(label, repo),
+      createIssue: async (i) => ghCreateIssue(i, repo),
       maxPerRun: opts.max,
       dryRun: !opts.apply,
     })
 
-    console.log(JSON.stringify({ repo: opts.repo, dryRun: !opts.apply, ...result }, null, 2))
+    console.log(JSON.stringify({ repo, dryRun: !opts.apply, ...result }, null, 2))
     if (!opts.apply) {
       console.log(
-        `\n(dry-run — re-run with --apply to create. Requires the '${SELF_IMPROVE_LABEL}' label to exist in ${opts.repo}.)`,
+        `\n(dry-run — re-run with --apply to create. Requires the '${SELF_IMPROVE_LABEL}' label to exist in ${repo}.)`,
       )
     }
   })

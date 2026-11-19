@@ -14,6 +14,9 @@ export {
   resetProject,
   wakeIdleProject,
   recordProjectResolved,
+  setGlobalTargets,
+  getGlobalTargets,
+  GLOBAL_BROKER_ID,
 } from './registry.js'
 export type {
   ProjectRow,
@@ -21,6 +24,7 @@ export type {
   ProjectChildState,
   ProjectStatus,
   StoppedReason,
+  GlobalTargets,
 } from './registry.js'
 
 export { allocatePort, DEFAULT_PORT_POOL_START, DEFAULT_PORT_POOL_SIZE } from './port-allocator.js'
