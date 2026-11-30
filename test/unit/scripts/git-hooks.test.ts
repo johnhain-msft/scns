@@ -54,6 +54,11 @@ const REPO_ROOT = resolve(__dirname, '../../..')
 const HOOKS_SRC = join(REPO_ROOT, 'scripts', 'git-hooks')
 const INSTALLER_SRC = join(REPO_ROOT, 'scripts', 'install-git-hooks.sh')
 
+// A path that never exists: the deterministic default for the leak guard's
+// private pattern list, so a developer's real ~/.scns/leak-patterns.txt can
+// never make these throwaway-repo tests fail (or pass) machine-dependently.
+const NO_PATTERNS_FILE = join(tmpdir(), `scns-git-hooks-no-patterns-${process.pid}.txt`)
+
 interface RunResult {
   readonly ok: boolean
   readonly output: string
@@ -66,6 +71,8 @@ function run(cwd: string, file: string, args: string[], env?: Record<string, str
   const cleanEnv: Record<string, string | undefined> = {
     ...process.env,
     SCNS_ALLOW_MAIN_PUSH: undefined,
+    SCNS_ALLOW_LEAK: undefined,
+    SCNS_LEAK_PATTERNS_FILE: NO_PATTERNS_FILE,
     ...env,
   }
   const res = spawnSync(file, args, {
@@ -192,5 +199,78 @@ describe('scripts/git-hooks (M1 — no direct-to-main)', { timeout: 90_000 }, ()
     const push = git(clone, ['push', 'origin', 'main'], { SCNS_ALLOW_MAIN_PUSH: '1' })
     expect(push.ok).toBe(true)
     expect(push.output).toContain('OVERRIDE: SCNS_ALLOW_MAIN_PUSH=1')
+  })
+
+  // Leak guard — the second half of pre-commit: instance artifacts and
+  // machine-local content must not be committable from a live checkout.
+  // Every test works on a topic branch so the M1 guard stays out of the way.
+  describe('leak guard', () => {
+    it('rejects staging a SQLite database file', () => {
+      git(clone, ['checkout', '-b', 'feat/db'])
+      writeFileSync(join(clone, 'stray.db'), 'binary-ish\n', 'utf8')
+      git(clone, ['add', '-A'])
+      const commit = git(clone, ['commit', '-m', 'feat: stray db'])
+      expect(commit.ok).toBe(false)
+      expect(commit.output).toContain('staged instance artifact')
+    })
+
+    it('rejects a new runtime soak evidence file', () => {
+      git(clone, ['checkout', '-b', 'feat/soak'])
+      mkdirSync(join(clone, 'docs', 'evidence'), { recursive: true })
+      writeFileSync(
+        join(clone, 'docs', 'evidence', 'auto-restart-soak-2099-01-01T00-00-00-000Z.json'),
+        '{}\n',
+        'utf8',
+      )
+      git(clone, ['add', '-A'])
+      const commit = git(clone, ['commit', '-m', 'test: soak evidence'])
+      expect(commit.ok).toBe(false)
+      expect(commit.output).toContain('staged instance artifact')
+    })
+
+    it("rejects staged content containing this machine's home path", () => {
+      git(clone, ['checkout', '-b', 'feat/homepath'])
+      writeFileSync(
+        join(clone, 'note.md'),
+        'data lives at /Users/fake-leak-home/.scns/broker.json\n',
+        'utf8',
+      )
+      git(clone, ['add', '-A'])
+      const commit = git(clone, ['commit', '-m', 'docs: note'], { HOME: '/Users/fake-leak-home' })
+      expect(commit.ok).toBe(false)
+      expect(commit.output).toContain('home path')
+    })
+
+    it('passes fixture-style home paths belonging to other (fake) users', () => {
+      git(clone, ['checkout', '-b', 'feat/fixture'])
+      writeFileSync(join(clone, 'fixture.md'), 'example: /Users/test/project\n', 'utf8')
+      git(clone, ['add', '-A'])
+      const commit = git(clone, ['commit', '-m', 'docs: fixture'], {
+        HOME: '/Users/fake-leak-home',
+      })
+      expect(commit.ok).toBe(true)
+    })
+
+    it('rejects content matching the private pattern list, case-insensitively', () => {
+      const patterns = join(scratch, 'leak-patterns.txt')
+      writeFileSync(patterns, '# one extended regex per line\nsecretproject\n', 'utf8')
+      git(clone, ['checkout', '-b', 'feat/private'])
+      writeFileSync(join(clone, 'notes.md'), 'ship SecretProject v2\n', 'utf8')
+      git(clone, ['add', '-A'])
+      const commit = git(clone, ['commit', '-m', 'docs: notes'], {
+        SCNS_LEAK_PATTERNS_FILE: patterns,
+      })
+      expect(commit.ok).toBe(false)
+      expect(commit.output).toContain('private leak-pattern list')
+    })
+
+    it('escape hatch SCNS_ALLOW_LEAK=1 allows and logs loudly', () => {
+      git(clone, ['checkout', '-b', 'feat/leak-override'])
+      writeFileSync(join(clone, 'stray.db'), 'binary-ish\n', 'utf8')
+      git(clone, ['add', '-A'])
+      const commit = git(clone, ['commit', '-m', 'feat: override'], { SCNS_ALLOW_LEAK: '1' })
+      expect(commit.ok).toBe(true)
+      expect(commit.output).toContain('OVERRIDE: SCNS_ALLOW_LEAK=1')
+    })
   })
 })

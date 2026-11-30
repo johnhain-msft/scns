@@ -47,3 +47,12 @@ references/
 # Build/test artifacts that once slipped into tracking
 *.tsbuildinfo
 dashboard/test-results/
+
+# Instance-generated runtime evidence: the weekly soak harness writes these into
+# the live checkout. Historical, sanitized captures from before the public cut
+# stay tracked (gitignore never affects tracked files); nothing new may land.
+# Full relocation of instance outputs to ~/.scns is issue #66.
+docs/evidence/auto-restart-soak-*.json
+
+# PowerShell ModuleAnalysisCache dropped by Windows sessions (issue #24)
+/Microsoft/

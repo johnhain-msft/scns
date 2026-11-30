@@ -47,6 +47,40 @@ env:
   npm_config_onnxruntime_node_install_cuda: skip
 
 jobs:
+  leak-sweep:
+    name: leak sweep (instance artifacts)
+    runs-on: ubuntu-latest
+    # Pure git queries over the checkout — no install, so keep it tight.
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: No tracked databases or Windows module caches
+        run: |
+          bad=$(git ls-files '*.db' '*.db-wal' '*.db-shm' '*.sqlite' '*.sqlite3' 'Microsoft/**')
+          if [ -n "$bad" ]; then
+            echo "$bad"
+            echo "::error::tracked instance artifacts found (databases / Microsoft/)"
+            exit 1
+          fi
+      - name: No runtime soak evidence newer than the public cut
+        # Historical soak captures were sanitized at the 2026-11-02 fresh cut
+        # and stay tracked. The live instance keeps writing new ones weekly
+        # (relocation to ~/.scns is issue #66) — none of those may be added.
+        # ISO-dated filenames compare lexicographically.
+        run: |
+          git ls-files 'docs/evidence/auto-restart-soak-*' \
+            | awk -F 'auto-restart-soak-' '$2 > "2026-11-02" { print "NEW: " $0; bad = 1 } END { exit bad }'
+      - name: No machine-local home paths in tracked text
+        # The repo-owner's real home path must never appear in tracked content.
+        # Fake fixture homes (/Users/test, /Users/you, __HOME__) are fine and
+        # common in tests and plist templates, so the check is this narrow.
+        run: |
+          pattern='/(Users|home)/johnhain'
+          if git grep -nIE "$pattern" -- ':!.github/workflows/ci.yml'; then
+            echo "::error::machine-local home path found in tracked content"
+            exit 1
+          fi
+
   quality:
     name: lint · format · types
     runs-on: ubuntu-latest
