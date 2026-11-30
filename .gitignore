@@ -48,11 +48,19 @@ references/
 *.tsbuildinfo
 dashboard/test-results/
 
-# Instance-generated runtime evidence: the weekly soak harness writes these into
-# the live checkout. Historical, sanitized captures from before the public cut
-# stay tracked (gitignore never affects tracked files); nothing new may land.
-# Full relocation of instance outputs to ~/.scns is issue #66.
-docs/evidence/auto-restart-soak-*.json
+# Instance-generated artifacts (issue #66): every runtime writer now targets
+# ~/.scns/evidence/, and these backstops guarantee that even if something writes
+# to the old in-tree paths again, an agent sweep (`git add -A`) cannot commit it.
+# Historical, sanitized captures from before the public cut stay tracked
+# (gitignore never affects tracked files); nothing NEW may land.
+docs/evidence/
+.scns/
+# Per-machine Copilot hooks wiring written by `scns setup-hooks` (broker URL is
+# machine-local; never commit it).
+.github/hooks/
+# The instance-owned learned-guardrails file the negative-memory applicator
+# maintains (moved out of the tracked .github/copilot-instructions.md).
+.github/instructions/scns-learned.instructions.md
 
 # PowerShell ModuleAnalysisCache dropped by Windows sessions (issue #24)
 /Microsoft/

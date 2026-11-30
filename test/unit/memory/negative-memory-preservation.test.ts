@@ -18,13 +18,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import {
-  mkdtempSync,
-  mkdirSync,
-  writeFileSync,
-  readFileSync,
-  rmSync,
-} from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createVault } from '../../../src/memory/vault.js'
@@ -52,16 +46,16 @@ describe('applyNegativeMemories preservation (Phase 13.12.34)', () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'neg-preserve-'))
     vaultDir = join(tmpDir, 'vault')
     projectDir = join(tmpDir, 'project')
-    targetFile = join(projectDir, '.github/copilot-instructions.md')
+    targetFile = join(projectDir, '.github/instructions/scns-learned.instructions.md')
     mkdirSync(vaultDir, { recursive: true })
-    mkdirSync(join(projectDir, '.github'), { recursive: true })
+    mkdirSync(join(projectDir, '.github', 'instructions'), { recursive: true })
   })
 
   afterEach(() => {
     rmSync(tmpDir, { recursive: true, force: true })
   })
 
-  it("does NOT erase an existing non-empty block when vault has 0 eligible memories", () => {
+  it('does NOT erase an existing non-empty block when vault has 0 eligible memories', () => {
     // Seed: file already has 5 rules from prior runs (the production state
     // we want to defend).
     const preExisting = [
@@ -128,13 +122,9 @@ describe('applyNegativeMemories preservation (Phase 13.12.34)', () => {
 // Part 2 — QG arbiter postcheck
 // ──────────────────────────────────────────────────────────────────────
 
-const WITH_RULES = [
-  BLOCK_START,
-  '## Things to AVOID',
-  '- Rule one',
-  '- Rule two',
-  BLOCK_END,
-].join('\n')
+const WITH_RULES = [BLOCK_START, '## Things to AVOID', '- Rule one', '- Rule two', BLOCK_END].join(
+  '\n',
+)
 
 const EMPTY_MARKERS = `${BLOCK_START}\n${BLOCK_END}`
 
@@ -162,11 +152,7 @@ function fakeFs(wtContent: string | null): {
 
 describe('checkNegativeMemoriesPreserved (Phase 13.12.34)', () => {
   it('passes when HEAD has no file (nothing to preserve)', () => {
-    const result = checkNegativeMemoriesPreserved(
-      fakeRun(null),
-      '/tmp/wt',
-      fakeFs('whatever'),
-    )
+    const result = checkNegativeMemoriesPreserved(fakeRun(null), '/tmp/wt', fakeFs('whatever'))
     expect(result.ok).toBe(true)
   })
 
@@ -199,20 +185,12 @@ describe('checkNegativeMemoriesPreserved (Phase 13.12.34)', () => {
 
   it('passes when worktree reduces rules but keeps non-empty block (legitimate suppress)', () => {
     const reduced = [BLOCK_START, '- Rule one only', BLOCK_END].join('\n')
-    const result = checkNegativeMemoriesPreserved(
-      fakeRun(WITH_RULES),
-      '/tmp/wt',
-      fakeFs(reduced),
-    )
+    const result = checkNegativeMemoriesPreserved(fakeRun(WITH_RULES), '/tmp/wt', fakeFs(reduced))
     expect(result.ok).toBe(true)
   })
 
   it('FAILS when worktree file is missing entirely', () => {
-    const result = checkNegativeMemoriesPreserved(
-      fakeRun(WITH_RULES),
-      '/tmp/wt',
-      fakeFs(null),
-    )
+    const result = checkNegativeMemoriesPreserved(fakeRun(WITH_RULES), '/tmp/wt', fakeFs(null))
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.finding).toContain('deleted in worktree')
@@ -246,11 +224,7 @@ describe('checkNegativeMemoriesPreserved (Phase 13.12.34)', () => {
 
   it('FAILS when worktree has only opening marker (corruption)', () => {
     const corrupt = `${BLOCK_START}\nsome content but no end marker`
-    const result = checkNegativeMemoriesPreserved(
-      fakeRun(WITH_RULES),
-      '/tmp/wt',
-      fakeFs(corrupt),
-    )
+    const result = checkNegativeMemoriesPreserved(fakeRun(WITH_RULES), '/tmp/wt', fakeFs(corrupt))
     expect(result.ok).toBe(false)
     if (!result.ok) {
       expect(result.finding).toContain('lost negative-memories block markers')

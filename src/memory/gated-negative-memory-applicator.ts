@@ -2,8 +2,8 @@
  * SCNS selfopt — Phase 1 wedge 2: the gated applicator path.
  *
  * The live applicator (`applyNegativeMemories`, negative-memory-applicator.ts)
- * rewrites `.github/copilot-instructions.md` with a blind `writeFileSync` and no
- * behavioural check (repo issue #5). This wrapper replaces that blind write with
+ * rewrites the managed instructions file (managed-instructions.ts) with a blind
+ * `writeFileSync` and no behavioural check (repo issue #5). This wrapper replaces that blind write with
  * a measured, per-rule gate:
  *
  *   for each candidate "don't" rule:
@@ -19,28 +19,35 @@
  *
  * HARD isolation invariant: every write target MUST resolve under `projectRoot`
  * (`assertUnderRoot`). Demos drive this against a `mkdtemp` projectRoot holding a
- * fixture `copilot-instructions.md`; the live repo file is never a target here.
+ * fixture managed instructions file; the live repo file is never a target here.
  */
 import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { basename, join, resolve, sep } from 'node:path'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { stageAndGateNegativeRule } from '../selfopt/staging.js'
 import type { RejectionBufferEntry } from '../selfopt/staging.js'
 import type { ReplayBackend } from '../selfopt/replay.js'
 import type { GateMetric, TaskRecord, TaskSplit } from '../selfopt/types.js'
 import { buildManagedBlock, extractManagedBlock } from './negative-memory-applicator.js'
+import {
+  MANAGED_INSTRUCTIONS_HEADER,
+  MANAGED_INSTRUCTIONS_RELATIVE_PATH,
+  migrateLegacyManagedBlock,
+} from './managed-instructions.js'
 
 /** Path of the managed instructions file, relative to a projectRoot. */
-export const TARGET_FILE = '.github/copilot-instructions.md'
+export const TARGET_FILE = MANAGED_INSTRUCTIONS_RELATIVE_PATH
 
 export interface GatedApplyInput {
-  /** Project root holding `.github/copilot-instructions.md` (a temp dir in demos). */
+  /** Project root holding the managed instructions file (a temp dir in demos). */
   readonly projectRoot: string
   /** Candidate "don't" rules to gate, in priority order. */
   readonly candidateRules: readonly string[]
@@ -58,10 +65,10 @@ export interface GatedApplyInput {
   /** Replay backend. Default the gate's deterministic MockBackend. */
   readonly backend?: ReplayBackend
   /**
-   * Directory for the per-accept `.bak.N` backups. Default: beside the target
-   * (under `projectRoot`). Inject a dir OUTSIDE the work tree (Q3) so adopting a
-   * live-root target leaves NO untracked `.bak.N` in the repo. Only the backup
-   * write is relocated/relaxed — the TARGET write stays asserted under root.
+   * Directory for the per-accept `.bak.N` backups. Default: a throwaway
+   * `os.tmpdir()` dir — backups NEVER land in the work tree (Q3, issue #66).
+   * Only the backup write goes outside root — the TARGET write stays asserted
+   * under root.
    */
   readonly backupDir?: string
 }
@@ -118,14 +125,17 @@ export async function gatedApplyNegativeMemories(
   const targetPath = join(root, TARGET_FILE)
   assertUnderRoot(targetPath, root)
   if (!existsSync(targetPath)) {
-    throw new Error(`target instructions file not found: ${targetPath}`)
+    // Fresh instance: the standalone managed file does not exist until the
+    // first apply creates it. Seed header-only so the splice below appends.
+    mkdirSync(dirname(targetPath), { recursive: true })
+    writeFileSync(targetPath, MANAGED_INSTRUCTIONS_HEADER, 'utf-8')
   }
 
-  // Where the per-accept backups land. Default: beside the target (under root).
-  // An injected backupDir (Q3) relocates them OUTSIDE the work tree; ensure it
-  // exists and assert each backup under it rather than under projectRoot.
-  const backupRoot = input.backupDir ? resolve(input.backupDir) : null
-  if (backupRoot) mkdirSync(backupRoot, { recursive: true })
+  // Where the per-accept backups land — always OUTSIDE the work tree (Q3,
+  // issue #66): an injected backupDir, else a throwaway temp dir. The old
+  // beside-the-target default left committable `.bak.N` files in the tree.
+  const backupRoot = resolve(input.backupDir ?? mkdtempSync(join(tmpdir(), 'scns-negmem-bak-')))
+  mkdirSync(backupRoot, { recursive: true })
 
   const adoptedRules: string[] = [...currentRules]
   const adopted: GatedAdoption[] = []
@@ -155,11 +165,8 @@ export async function gatedApplyNegativeMemories(
     // Accept: back up the REAL target BEFORE writing, then splice + adopt.
     // One distinct, ordered backup per accept (index = #adopts so far) so every
     // accept's pre-write state is preserved — the 0th holds the pristine original.
-    // Backups go under backupRoot when injected (Q3), else beside the target.
-    const backupPath = backupRoot
-      ? join(backupRoot, `${basename(targetPath)}.bak.${adopted.length}`)
-      : `${targetPath}.bak.${adopted.length}`
-    assertUnderRoot(backupPath, backupRoot ?? root)
+    const backupPath = join(backupRoot, `${basename(targetPath)}.bak.${adopted.length}`)
+    assertUnderRoot(backupPath, backupRoot)
     copyFileSync(targetPath, backupPath)
     backups.push(backupPath)
 
@@ -177,6 +184,10 @@ export async function gatedApplyNegativeMemories(
       backupPath,
     })
   }
+
+  // The standalone file now reflects the adopted set; strip a legacy block in
+  // .github/copilot-instructions.md when that is loss-free (issue #66).
+  migrateLegacyManagedBlock(root)
 
   return {
     targetFile: targetPath,

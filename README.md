@@ -168,7 +168,8 @@ scns memory restore "negative/<id>.md" --directory "C:\work\project"
 the memory also exists as `vault_files` / `chunks` / `chunks_fts` rows, as vectors in
 `chunk_embeddings` (a `vec0` table with no foreign key, so nothing cascades to it), as
 graph edges, and as a bullet inside the managed block of
-`.github/copilot-instructions.md`. All of them are reconciled together, and a retirement
+`.github/instructions/scns-learned.instructions.md` (the instance-owned, untracked
+guardrails file the applicator maintains). All of them are reconciled together, and a retirement
 is recorded so a later re-index cannot resurrect the removed revision.
 
 **Retire versus hard delete.** The default is `retire`: the exact bytes are copied into the
@@ -199,7 +200,7 @@ indexed paths, and the managed Markdown block — and names every disagreement: 
 (on disk, not yet indexed), `index-only` (indexed, source gone), `projection-only` (an
 injected bullet nothing backs) and `fully-matched`. Synthetic `event-nodes/*` rows have no
 on-disk file by design and are never counted as orphans. An absent
-`.github/copilot-instructions.md` is reported, never created.
+`.github/instructions/scns-learned.instructions.md` is reported, never created.
 
 Assessment itself needs an evaluator. Without `--evaluator-cwd` (an isolated directory for
 a deny-all, think-only ACP session) nothing is assessed and every unpinned memory is

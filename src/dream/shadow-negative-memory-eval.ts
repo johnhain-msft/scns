@@ -2,8 +2,8 @@
  * SCNS selfopt — Phase-1 wedge 3: shadow gated negative-memory eval.
  *
  * OPT-IN, default-OFF. When enabled, the dream daemon runs the gated applicator
- * (per-rule non-regression gate) WITHOUT ever targeting the live
- * `.github/copilot-instructions.md`. Candidate rules are derived from the SAME
+ * (per-rule non-regression gate) WITHOUT ever targeting the live managed
+ * instructions file. Candidate rules are derived from the SAME
  * vault helper the blind applicator uses (`deriveEligibleRules`); the gate runs
  * inside a throwaway `mkdtemp` shadow projectRoot seeded with an in-memory COPY
  * of the live file's content. Nothing is written back to the live root and the
@@ -14,14 +14,7 @@
  * the in-memory val split is a fixture (NO real broker mining — separate wedge).
  */
 
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
@@ -31,6 +24,7 @@ import {
   gatedApplyNegativeMemories,
   TARGET_FILE,
 } from '../memory/gated-negative-memory-applicator.js'
+import { MANAGED_INSTRUCTIONS_HEADER } from '../memory/managed-instructions.js'
 import type { GatedAdoption } from '../memory/gated-negative-memory-applicator.js'
 import type { RejectionBufferEntry } from '../selfopt/staging.js'
 import { computeBaseline } from '../selfopt/baseline.js'
@@ -129,7 +123,11 @@ export interface ShadowMeasurementReport {
   readonly meanLatencyMs: number
   /** Which backend produced the report. Set by the caller, never by spawning. */
   readonly backendLabel: 'mock' | 'acp'
-  readonly perTask: ReadonlyArray<{ readonly id: string; readonly hard: number; readonly soft: number }>
+  readonly perTask: ReadonlyArray<{
+    readonly id: string
+    readonly hard: number
+    readonly soft: number
+  }>
   /** Plain-language note that recorded scoring ignores agent output. */
   readonly disclosure: string
 }
@@ -219,9 +217,12 @@ export async function runShadowNegativeMemoryEval(
   if (candidateRules.length === 0) return skipped('no-candidate-rules')
 
   // Read the LIVE file read-only — we seed a COPY, never write back to it.
+  // An absent file is a fresh instance (the standalone managed file only
+  // exists once the first apply creates it — issue #66): seed header-only.
   const liveTarget = join(projectRoot, TARGET_FILE)
-  if (!existsSync(liveTarget)) return skipped('no-live-instructions-file')
-  const seedContent = readFileSync(liveTarget, 'utf-8')
+  const seedContent = existsSync(liveTarget)
+    ? readFileSync(liveTarget, 'utf-8')
+    : MANAGED_INSTRUCTIONS_HEADER
   const seedSha256 = sha256(seedContent)
 
   // Fresh shadow projectRoot seeded with an in-memory COPY of the live content.

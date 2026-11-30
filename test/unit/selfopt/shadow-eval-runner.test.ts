@@ -46,7 +46,7 @@ beforeEach(() => {
   vaultDir = join(tmpRoot, 'vault')
   projectDir = join(tmpRoot, 'project')
   mkdirSync(vaultDir, { recursive: true })
-  mkdirSync(join(projectDir, '.github'), { recursive: true })
+  mkdirSync(join(projectDir, '.github', 'instructions'), { recursive: true })
 })
 
 afterEach(() => {
@@ -141,7 +141,11 @@ function fakeFactory(spy: ClientSpy, output = 'ok'): (opts: AcpClientOptions) =>
     spy.factoryCalls++
     return {
       async initialize() {
-        return { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: 'fake', version: '0' } }
+        return {
+          protocolVersion: 1,
+          agentCapabilities: {},
+          agentInfo: { name: 'fake', version: '0' },
+        }
       },
       async createSession(cwd: string) {
         spy.sessionCwd = cwd
@@ -312,7 +316,15 @@ describe('createDetachedWorktree — env dir + injected git-exec (no real git)',
 
       expect(wt.cwd.startsWith(base)).toBe(true)
       expect(existsSync(wt.cwd)).toBe(true)
-      expect(calls[0]).toEqual(['-C', '/fake/project', 'worktree', 'add', '--detach', wt.cwd, 'HEAD'])
+      expect(calls[0]).toEqual([
+        '-C',
+        '/fake/project',
+        'worktree',
+        'add',
+        '--detach',
+        wt.cwd,
+        'HEAD',
+      ])
 
       wt.cleanup()
       expect(calls[1]).toEqual(['-C', '/fake/project', 'worktree', 'remove', '--force', wt.cwd])

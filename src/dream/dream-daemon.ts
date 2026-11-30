@@ -31,10 +31,7 @@ import { createVault } from '../memory/vault.js'
 import { createArchiveStore } from '../memory/archive-store.js'
 import { generateCoreFiles } from '../memory/core-file-generator.js'
 import { initConsolidationState, createConsolidationScheduler } from './consolidation-scheduler.js'
-import {
-  runWeeklyConsolidation,
-  runMonthlyConsolidation,
-} from './tiered-consolidation.js'
+import { runWeeklyConsolidation, runMonthlyConsolidation } from './tiered-consolidation.js'
 import { openDreamDatabase } from './dream-schema.js'
 import { logger } from '../shared/logger.js'
 import { InvalidStateError } from '../shared/errors.js'
@@ -226,7 +223,7 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
         })
       }
 
-      // Apply negative memories to copilot-instructions.md
+      // Apply negative memories to the managed instructions file
       if (!config.dryRun) {
         try {
           const projectRoot = config.projectRoot ?? process.cwd()
