@@ -44,7 +44,11 @@ import { createAcpClient, createDenyAllPermissionPolicy } from './acp-client.js'
 import type { AcpClient, AcpClientOptions } from './acp-client.js'
 import { logger } from '../../shared/logger.js'
 import { AcpReplayBackend, createDetachedWorktree } from '../../selfopt/index.js'
-import type { InjectedMemoryProvider, IsolatedWorktree, ReplayBackend } from '../../selfopt/index.js'
+import type {
+  InjectedMemoryProvider,
+  IsolatedWorktree,
+  ReplayBackend,
+} from '../../selfopt/index.js'
 import type { TaskRecord } from '../../selfopt/types.js'
 import {
   retrieveContext,
@@ -57,6 +61,8 @@ import {
   type SemanticRelevanceScorer,
 } from '../../memory/semantic-relevance.js'
 import type { GazetteerEntry } from '../../memory/entities/gazetteer.js'
+
+import { MANAGED_INSTRUCTIONS_RELATIVE_PATH } from '../../memory/managed-instructions.js'
 
 const log = logger.child({ module: 'qg-behavioral-backend' })
 
@@ -143,15 +149,24 @@ function reapPid(
   }
 }
 
-/** Read `.github/copilot-instructions.md` from `cwd`, capped; '' when absent/unreadable. */
+/**
+ * Read the guidance artifact from `cwd`, capped; '' when absent/unreadable.
+ * Checks the legacy tracked `.github/copilot-instructions.md` first, then the
+ * standalone managed instructions file (issue #66) — a cwd that carries either
+ * supplies the guidance.
+ */
 export function readGuidanceFile(cwd: string): string {
-  const p = join(resolve(cwd), QG_GUIDANCE_FILE)
-  if (!existsSync(p)) return ''
-  try {
-    return readFileSync(p, 'utf-8').slice(0, QG_GUIDANCE_MAX_CHARS)
-  } catch {
-    return ''
+  for (const rel of [QG_GUIDANCE_FILE, MANAGED_INSTRUCTIONS_RELATIVE_PATH]) {
+    const p = join(resolve(cwd), rel)
+    if (!existsSync(p)) continue
+    try {
+      const content = readFileSync(p, 'utf-8').slice(0, QG_GUIDANCE_MAX_CHARS)
+      if (content !== '') return content
+    } catch {
+      // unreadable — try the next location
+    }
   }
+  return ''
 }
 
 /**
@@ -169,10 +184,14 @@ export function defaultMakeBoundedBackend(
   const makeReplayBackend = deps.makeReplayBackend ?? ((opts) => new AcpReplayBackend(opts))
   let pid: number | null = null
   const spawnFn = ((command: string, args: readonly string[], options: unknown) => {
-    const child = nodeSpawn(command, args as string[], {
-      ...(options as object),
-      windowsHide: true,
-    } as never)
+    const child = nodeSpawn(
+      command,
+      args as string[],
+      {
+        ...(options as object),
+        windowsHide: true,
+      } as never,
+    )
     pid = child.pid ?? null
     return child
   }) as typeof nodeSpawn
@@ -223,8 +242,12 @@ export function makeQgBehavioralGateConfig(deps: QgBehavioralDeps): QgBehavioral
     let baselineWt: IsolatedWorktree | null = null
     try {
       baselineWt = makeWorktree(deps.projectRoot, env)
-      const headGuidance = readGuidance(baselineWt.cwd)
-      const candidateGuidance = readGuidance(input.candidateCwd)
+      // Since issue #66 the learned guardrails live in an UNTRACKED
+      // instructions file, so a fresh worktree carries no guidance at all;
+      // fall back to the live root so the guardrails still inform both sides.
+      // Asymmetry remains exactly when a worktree carries its own guidance.
+      const headGuidance = readGuidance(baselineWt.cwd) || readGuidance(deps.projectRoot)
+      const candidateGuidance = readGuidance(input.candidateCwd) || readGuidance(deps.projectRoot)
       const baselinePair = makeBackend(baselineWt.cwd, headGuidance)
       const candidatePair = makeBackend(input.candidateCwd, candidateGuidance)
       const wt = baselineWt
@@ -368,7 +391,9 @@ export interface QgRetrievalDeps {
 
 /** Resolve the retrieval query for a task (the decoupled probe, defaulting to intent). */
 function retrievalQueryOf(task: TaskRecord): string {
-  return task.retrievalQuery && task.retrievalQuery.trim() !== '' ? task.retrievalQuery : task.intent
+  return task.retrievalQuery && task.retrievalQuery.trim() !== ''
+    ? task.retrievalQuery
+    : task.intent
 }
 
 /**
@@ -382,7 +407,8 @@ export function makeQgRetrievalGateConfig(deps: QgRetrievalDeps): QgBehavioralGa
   const baselineConfig = deps.baselineConfig ?? BASELINE_RETRIEVAL_CONFIG
   const candidateConfig = deps.candidateConfig ?? CANDIDATE_RETRIEVAL_CONFIG
   const makeBackend =
-    deps.makeBackend ?? ((cwd: string, mem: InjectedMemoryProvider) => defaultMakeBoundedBackend(cwd, mem))
+    deps.makeBackend ??
+    ((cwd: string, mem: InjectedMemoryProvider) => defaultMakeBoundedBackend(cwd, mem))
   const makeIsolatedDir = deps.makeIsolatedDir ?? defaultMakeIsolatedDir
   const killByPid = deps.killByPid ?? defaultKillByPid
   const isAlive = deps.isAlive ?? defaultIsAlive

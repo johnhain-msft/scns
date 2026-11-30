@@ -4632,8 +4632,8 @@ memory
 
 // ── memory critic ────────────────────────────────────────────────────
 //
-// Filter the negative-memory vault before rules land in
-// .github/copilot-instructions.md. The default mode is dry-run so the
+// Filter the negative-memory vault before rules land in the managed
+// instructions file. The default mode is dry-run so the
 // command is always safe to invoke.
 
 const critic = memory

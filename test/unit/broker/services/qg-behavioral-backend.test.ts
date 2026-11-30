@@ -63,6 +63,18 @@ describe('readGuidanceFile', () => {
     rmSync(root, { recursive: true, force: true })
   })
 
+  it('falls back to the managed instructions file when the legacy file is absent (issue #66)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qgb-read-managed-'))
+    mkdirSync(join(root, '.github', 'instructions'), { recursive: true })
+    writeFileSync(
+      join(root, '.github', 'instructions', 'scns-learned.instructions.md'),
+      'RULE: from the managed file.',
+      'utf-8',
+    )
+    expect(readGuidanceFile(root)).toBe('RULE: from the managed file.')
+    rmSync(root, { recursive: true, force: true })
+  })
+
   it('caps the guidance at QG_GUIDANCE_MAX_CHARS', () => {
     const root = mkdtempSync(join(tmpdir(), 'qgb-read-cap-'))
     mkdirSync(join(root, '.github'), { recursive: true })
@@ -349,7 +361,10 @@ describe('makeQgRetrievalGateConfig — retrieved-memory asymmetry (THE BRIDGE)'
           const cwd = `/iso/${n++}`
           return { cwd, cleanup: () => cleaned.push(cwd) }
         },
-        makeBackend: (cwd) => ({ backend: fakeBackend(cwd), getPid: () => (cwd === '/iso/0' ? 1001 : 2002) }),
+        makeBackend: (cwd) => ({
+          backend: fakeBackend(cwd),
+          getPid: () => (cwd === '/iso/0' ? 1001 : 2002),
+        }),
         isAlive: () => true,
         killByPid: (pid, sig) => killed.push({ pid, sig }),
       })

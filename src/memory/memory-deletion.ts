@@ -9,7 +9,8 @@
  *   2. searchable index rows (`vault_files` → `chunks` → `chunks_fts` / `memory_edges` /
  *      `chunk_embeddings`, the last of which is a `vec0` table with NO foreign key and so is
  *      never cascade-cleaned), and
- *   3. a projected bullet inside the managed `.github/copilot-instructions.md` block.
+ *   3. a projected bullet inside the managed instructions-file block
+ *      (`.github/instructions/scns-learned.instructions.md`; issue #66).
  *
  * Preview and apply are separate: `previewMemoryDeletion` is read-only and produces a plan the
  * human reviews; `applyMemoryDeletion` consumes THAT plan and refuses when the project identity
@@ -48,6 +49,10 @@ import {
   markRestored,
   recordRetirement,
 } from './retirement-ledger.js'
+import {
+  MANAGED_INSTRUCTIONS_RELATIVE_PATH,
+  legacyInstructionsPath,
+} from './managed-instructions.js'
 
 export {
   ensureRetirementTable,
@@ -59,7 +64,7 @@ export {
 const log = logger.child({ module: 'memory-deletion' })
 
 /** Where the managed negative-memory block is projected, relative to the project root. */
-export const INSTRUCTIONS_RELATIVE_PATH = join('.github', 'copilot-instructions.md')
+export const INSTRUCTIONS_RELATIVE_PATH = MANAGED_INSTRUCTIONS_RELATIVE_PATH
 
 /** Vault tier that holds recovery copies. Excluded from `vault.listFiles()` ⇒ never indexed. */
 const RETIRED_DIR = join('archive', 'retired')
@@ -211,8 +216,7 @@ function assertInsideVault(vaultRoot: string, relativePath: string): string {
 
 function readIndexFootprint(db: Database.Database, path: string): IndexFootprint {
   const fileRow = db.prepare('SELECT 1 AS hit FROM vault_files WHERE path = ?').get(path) as
-    | { hit: number }
-    | undefined
+    { hit: number } | undefined
   const chunkIds = (
     db.prepare('SELECT id FROM chunks WHERE file_path = ?').all(path) as Array<{ id: number }>
   ).map((r) => r.id)
@@ -702,6 +706,84 @@ function applyManagedBlockChanges(args: {
   succeededDeletes: readonly MemoryDeletionItem[]
   succeededRevisions: readonly MemoryDeletionItem[]
 }): ManagedBlockOutcome {
+  const outcome = applyPrimaryManagedBlockChanges(args)
+  cleanupLegacyManagedBlock(args)
+  return outcome
+}
+
+/**
+ * Mid-migration (issue #66) a deleted rule's bullet can still be projected in
+ * the LEGACY tracked `.github/copilot-instructions.md`, which Copilot also
+ * auto-loads — and "deleting one representation is not deletion" applies there
+ * too. Best-effort: remove/revise the same sole-backer bullets from the legacy
+ * block when the file exists. Without this, a deletion that empties the
+ * eligible set would leave the legacy block non-empty forever (the applicator
+ * refuses to erase a sole copy), keeping an explicitly deleted rule in force.
+ */
+function cleanupLegacyManagedBlock(args: {
+  plan: MemoryDeletionPlan
+  succeededDeletes: readonly MemoryDeletionItem[]
+  succeededRevisions: readonly MemoryDeletionItem[]
+}): void {
+  const { plan, succeededDeletes, succeededRevisions } = args
+  const legacyPath = legacyInstructionsPath(plan.project.projectRoot)
+  if (!existsSync(legacyPath)) return
+
+  // Unlike the primary pass, membership is judged against the LEGACY file's
+  // own bullets (presentInBlock describes the primary target), but the
+  // sole-backer guard is vault-derived and applies to both.
+  const toRemove = new Set<string>()
+  for (const item of succeededDeletes) {
+    for (const ref of item.managedRules) {
+      if (ref.soleBacker) toRemove.add(ref.text)
+    }
+  }
+  const toRevise = new Map<string, string>()
+  for (const item of succeededRevisions) {
+    for (const ref of item.managedRules) {
+      if (ref.soleBacker && item.revisedRuleText) toRevise.set(ref.text, item.revisedRuleText)
+    }
+  }
+  if (toRemove.size === 0 && toRevise.size === 0) return
+
+  try {
+    const current = readFileSync(legacyPath, 'utf-8')
+    const rules = parseManagedBlockRules(current)
+    if (rules.length === 0) return
+    const next: string[] = []
+    let changed = false
+    for (const rule of rules) {
+      if (toRemove.has(rule)) {
+        changed = true
+        continue
+      }
+      const replacement = toRevise.get(rule)
+      if (replacement !== undefined) {
+        changed = true
+        next.push(replacement)
+        continue
+      }
+      next.push(rule)
+    }
+    if (!changed) return
+    writeFileSync(legacyPath, rewriteManagedBlockRules(current, next), 'utf-8')
+    log.info(
+      { legacyPath, rulesRemoved: rules.length - next.length },
+      'memory-deletion: reconciled deleted rules out of the legacy instructions block (issue #66 migration)',
+    )
+  } catch (err) {
+    log.warn(
+      { legacyPath, err: err instanceof Error ? err.message : String(err) },
+      'memory-deletion: legacy instructions cleanup failed (non-fatal)',
+    )
+  }
+}
+
+function applyPrimaryManagedBlockChanges(args: {
+  plan: MemoryDeletionPlan
+  succeededDeletes: readonly MemoryDeletionItem[]
+  succeededRevisions: readonly MemoryDeletionItem[]
+}): ManagedBlockOutcome {
   const { plan, succeededDeletes, succeededRevisions } = args
   const targetPath = plan.managedBlock.path
 
@@ -887,7 +969,7 @@ export interface RestoreResult {
   readonly reason?: string
   /**
    * Restoring the RECORD does not restore its projection. The managed
-   * `.github/copilot-instructions.md` block is regenerated from eligible memories by the
+   * instructions block is regenerated from eligible memories by the
    * applicator, so the bullet reappears on the next application pass — not here. Stated
    * explicitly so a caller never reports a half-restore as complete.
    */

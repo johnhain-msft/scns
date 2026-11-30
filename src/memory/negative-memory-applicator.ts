@@ -1,29 +1,39 @@
 /**
  * Negative Memory Applicator — applies learned "don't do this" rules
- * to .github/copilot-instructions.md as a managed fenced block.
+ * to the instance-owned managed instructions file as a managed fenced block
+ * (`.github/instructions/scns-learned.instructions.md`; untracked — see
+ * managed-instructions.ts for the location rationale and legacy migration).
  *
  * Design: full-block regeneration. Each run rebuilds the entire managed
  * block from all eligible memories (confidence ≥ threshold). This is
  * idempotent and deterministic — safe to call on every dream cycle.
- *
- * v1: single target file (.github/copilot-instructions.md) for all target types.
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { dirname } from 'node:path'
 import type { Vault } from './vault.js'
 import type { NegativeMemory } from './negative-memory-types.js'
 import { createNegativeMemoryStore } from './negative-memory-store.js'
 import { logger } from '../shared/logger.js'
+import {
+  BLOCK_START,
+  BLOCK_END,
+  MANAGED_INSTRUCTIONS_HEADER,
+  MANAGED_INSTRUCTIONS_RELATIVE_PATH,
+  fileHasNonEmptyBlock,
+  legacyInstructionsPath,
+  managedInstructionsPath,
+  migrateLegacyManagedBlock,
+} from './managed-instructions.js'
 
 const log = logger.child({ module: 'negative-memory-applicator' })
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-export const BLOCK_START = '<!-- SCNS:negative-memories:start -->'
-export const BLOCK_END = '<!-- SCNS:negative-memories:end -->'
+// Markers live in managed-instructions.ts now; re-exported for existing importers.
+export { BLOCK_START, BLOCK_END }
 
-const TARGET_FILE = '.github/copilot-instructions.md'
+const TARGET_FILE = MANAGED_INSTRUCTIONS_RELATIVE_PATH
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -122,10 +132,7 @@ export const NEGATIVE_MEMORY_SCAN_LIMIT = 1000
  * consumer so the managed AGENTS.md block and the live per-prompt injection can never disagree.
  */
 export type NegativeMemoryEligibility =
-  | 'eligible'
-  | 'suppressed-by-critic'
-  | 'pending-review'
-  | 'low-confidence'
+  'eligible' | 'suppressed-by-critic' | 'pending-review' | 'low-confidence'
 
 /** Just enough of a negative memory to judge its eligibility (structural, so route deps fit). */
 export interface ClassifiableNegativeMemory {
@@ -298,7 +305,7 @@ export function deriveEligibleRules(
 export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
   const { vault, projectRoot, minConfidence = 0.7, allowUnjudged = false } = config
   const errors: string[] = []
-  const targetPath = join(projectRoot, TARGET_FILE)
+  const targetPath = managedInstructionsPath(projectRoot)
 
   const { eligible, rules, skippedCount, suppressedByCriticCount, pendingReviewCount } =
     deriveEligibleRules(vault, { minConfidence, allowUnjudged })
@@ -347,15 +354,35 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
       }
     }
 
+    // Same refusal for a legacy block that has not migrated yet: those rules
+    // exist ONLY in .github/copilot-instructions.md until the first successful
+    // apply writes the standalone file, and a transiently-empty vault must not
+    // be the thing that erases them (same Phase 13.12.34 invariant as above).
+    if (fileHasNonEmptyBlock(legacyInstructionsPath(projectRoot))) {
+      log.warn(
+        { skippedCount, suppressedByCriticCount, pendingReviewCount },
+        'No eligible negative memories but legacy instructions block has content — refusing to erase (preserving guardrails)',
+      )
+      return {
+        appliedCount: 0,
+        skippedCount,
+        suppressedByCriticCount,
+        pendingReviewCount,
+        targetFile: TARGET_FILE,
+        errors,
+      }
+    }
+
     log.info(
       { skippedCount, suppressedByCriticCount, pendingReviewCount },
       'No eligible negative memories to apply',
     )
     // Even with zero eligible memories we still need to ensure the managed
-    // block in copilot-instructions.md is empty (so previously-applied but
+    // block in the instructions file is empty (so previously-applied but
     // now-suppressed rules disappear). Only reached when the file has no
     // existing block or the existing block was already empty.
     rewriteEmptyBlock(targetPath)
+    migrateLegacyManagedBlock(projectRoot)
     return {
       appliedCount: 0,
       skippedCount,
@@ -378,10 +405,11 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
   // Split existing content around the managed block
   const { before, after } = extractManagedBlock(existingContent)
 
-  // Reassemble: before + newBlock + after
+  // Reassemble: before + newBlock + after. A fresh file gets the standalone
+  // header (frontmatter + provenance comment) so Copilot applies it repo-wide.
   let finalContent: string
   if (existingContent === '') {
-    finalContent = newBlock + '\n'
+    finalContent = MANAGED_INSTRUCTIONS_HEADER + newBlock + '\n'
   } else {
     const sep = before.endsWith('\n') || before === '' ? '' : '\n'
     finalContent = before + sep + newBlock + after
@@ -394,6 +422,10 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
   }
   writeFileSync(targetPath, finalContent, 'utf-8')
 
+  // The standalone file now holds a non-empty block, so a legacy block in
+  // .github/copilot-instructions.md is safe to strip (issue #66 migration).
+  migrateLegacyManagedBlock(projectRoot)
+
   log.info(
     {
       appliedCount: eligible.length,
@@ -401,7 +433,7 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
       pendingReviewCount,
       targetFile: TARGET_FILE,
     },
-    'Applied negative memories to copilot-instructions.md',
+    'Applied negative memories to the managed instructions file',
   )
 
   // Mark all eligible memories as applied in the vault

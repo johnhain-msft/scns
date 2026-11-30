@@ -12,12 +12,7 @@
  */
 
 import { describe, it, expect, afterEach } from 'vitest'
-import {
-  mkdtempSync,
-  writeFileSync,
-  mkdirSync,
-  rmSync,
-} from 'node:fs'
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execSync } from 'node:child_process'
@@ -45,9 +40,7 @@ function err(code: number, stdout = '', stderr = ''): RunResult {
  * raw command string and returns a `RunResult`. Useful for asserting
  * gate-by-gate behavior without spawning real git.
  */
-function fakeRun(
-  router: (cmd: string) => RunResult,
-): (cmd: string, cwd: string) => RunResult {
+function fakeRun(router: (cmd: string) => RunResult): (cmd: string, cwd: string) => RunResult {
   return (cmd: string) => router(cmd)
 }
 
@@ -69,13 +62,11 @@ describe('evaluateSafetyGates (Phase 13.12.34)', () => {
         return ok('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n')
       if (cmd.startsWith('git ls-tree'))
         return ok(
-          '100644 blob deadbeef\tsrc/feature.ts\n' +
-            '100644 blob abc12345\ttest/feature.test.ts\n',
+          '100644 blob deadbeef\tsrc/feature.ts\n' + '100644 blob abc12345\ttest/feature.test.ts\n',
         )
       if (cmd.startsWith('git diff --name-only'))
         return ok('src/feature.ts\ntest/feature.test.ts\n')
-      if (cmd.includes('-- .github/copilot-instructions.md'))
-        return ok('')
+      if (cmd.includes('-- .github/copilot-instructions.md')) return ok('')
       if (cmd.startsWith('git diff --numstat'))
         return ok('5\t1\tsrc/feature.ts\n10\t0\ttest/feature.test.ts\n')
       return err(1, '', 'unexpected cmd: ' + cmd)
@@ -104,9 +95,7 @@ describe('evaluateSafetyGates (Phase 13.12.34)', () => {
   it('FAILS when `git rev-parse main` fails', () => {
     const result = evaluateSafetyGates(
       fakeRun((cmd) =>
-        cmd.startsWith('git rev-parse main')
-          ? err(128, '', 'fatal: unknown revision')
-          : ok(''),
+        cmd.startsWith('git rev-parse main') ? err(128, '', 'fatal: unknown revision') : ok(''),
       ),
       'scns/auto/abc',
       '/repo',
@@ -147,9 +136,7 @@ describe('evaluateSafetyGates (Phase 13.12.34)', () => {
     const result = evaluateSafetyGates(
       fakeRun((cmd) => {
         if (cmd.startsWith('git diff --name-only')) {
-          return ok(
-            'src/broker/services/auto-dispatch.ts\nsrc/feature.ts\ntest/feature.test.ts\n',
-          )
+          return ok('src/broker/services/auto-dispatch.ts\nsrc/feature.ts\ntest/feature.test.ts\n')
         }
         return router(cmd)
       }),
@@ -175,6 +162,28 @@ describe('evaluateSafetyGates (Phase 13.12.34)', () => {
         return router(cmd)
       }),
       'scns/auto/neg-mem',
+      '/repo',
+      DEFAULT_OPTS,
+    )
+    expect(result.ok).toBe(false)
+    const gate = result.outcomes.find((o) => o.gate === 'no-neg-mem-edit')
+    expect(gate?.passed).toBe(false)
+  })
+
+  it('FAILS when the diff command names the NEW managed instructions path and it carries the markers (force-add)', () => {
+    const router = passingRun()
+    const result = evaluateSafetyGates(
+      fakeRun((cmd) => {
+        // Responds ONLY when the diff command names the new path — pins that
+        // the gate actually widened to .github/instructions/ (issue #66).
+        if (cmd.includes('scns-learned.instructions.md')) {
+          return ok(
+            '@@ -0,0 +1,3 @@\n+<!-- SCNS:negative-memories:start -->\n+- sneaky forced rule\n+<!-- SCNS:negative-memories:end -->\n',
+          )
+        }
+        return router(cmd)
+      }),
+      'scns/auto/force-add',
       '/repo',
       DEFAULT_OPTS,
     )
@@ -293,9 +302,7 @@ describe('evaluateSafetyGates (Phase 13.12.34)', () => {
       DEFAULT_OPTS,
     )
     expect(result.ok).toBe(false)
-    const gate = result.outcomes.find(
-      (o) => o.gate === 'no-qg-infra-without-override',
-    )
+    const gate = result.outcomes.find((o) => o.gate === 'no-qg-infra-without-override')
     expect(gate).toBeDefined()
     expect(gate?.passed).toBe(false)
     expect(gate?.detail).toMatch(/QG-infrastructure change requires human review/)
@@ -307,9 +314,7 @@ describe('evaluateSafetyGates (Phase 13.12.34)', () => {
     const result = evaluateSafetyGates(
       fakeRun((cmd) => {
         if (cmd.startsWith('git diff --name-only')) {
-          return ok(
-            'src/broker/services/quality-gate-arbiter.ts\ntest/feature.test.ts\n',
-          )
+          return ok('src/broker/services/quality-gate-arbiter.ts\ntest/feature.test.ts\n')
         }
         if (cmd.startsWith('git ls-tree')) {
           return ok(
@@ -323,9 +328,7 @@ describe('evaluateSafetyGates (Phase 13.12.34)', () => {
       '/repo',
       { ...DEFAULT_OPTS, allowQgInfraMerge: true },
     )
-    const gate = result.outcomes.find(
-      (o) => o.gate === 'no-qg-infra-without-override',
-    )
+    const gate = result.outcomes.find((o) => o.gate === 'no-qg-infra-without-override')
     expect(gate?.passed).toBe(true)
     expect(gate?.detail).toMatch(/allowed via override/)
     // Note: `quality-gate-arbiter.ts` is also in DEFAULT_FORBIDDEN_FILES
@@ -341,9 +344,7 @@ describe('evaluateSafetyGates (Phase 13.12.34)', () => {
       '/repo',
       DEFAULT_OPTS,
     )
-    const gate = result.outcomes.find(
-      (o) => o.gate === 'no-qg-infra-without-override',
-    )
+    const gate = result.outcomes.find((o) => o.gate === 'no-qg-infra-without-override')
     expect(gate?.passed).toBe(true)
     expect(gate?.detail).toMatch(/no QG-infrastructure files modified/)
   })
@@ -357,8 +358,7 @@ describe('performMerge (Phase 13.12.34)', () => {
   it('refuses to merge when HEAD is not on main', () => {
     const result = performMerge(
       fakeRun((cmd) => {
-        if (cmd.includes('rev-parse --abbrev-ref HEAD'))
-          return ok('feature-branch\n')
+        if (cmd.includes('rev-parse --abbrev-ref HEAD')) return ok('feature-branch\n')
         return ok('')
       }),
       'scns/auto/abc',
@@ -386,19 +386,27 @@ describe('performMerge (Phase 13.12.34)', () => {
     }
   })
 
-  it('merges when the ONLY dirty path is the broker-managed negmem file (issue #5)', () => {
-    const result = performMerge(
-      fakeRun((cmd) => {
-        if (cmd.includes('rev-parse --abbrev-ref HEAD')) return ok('main\n')
-        if (cmd === 'git status --porcelain') return ok(' M .github/copilot-instructions.md\n')
-        if (cmd.includes('merge --no-ff')) return ok('Merge made\n')
-        if (cmd === 'git rev-parse HEAD') return ok('a'.repeat(40) + '\n')
-        return ok('')
-      }),
-      'scns/auto/abc',
-      '/repo',
-    )
-    expect(result.ok).toBe(true)
+  it('merges when the ONLY dirty path is the legacy negmem file (issue #5; kept for the #66 migration window)', () => {
+    // Steady-state the broker no longer edits this tracked file (issue #66),
+    // but the one-time legacy strip can leave it modified or deleted on
+    // installs whose HEAD still tracks it — that dirt must not wedge merges.
+    for (const porcelain of [
+      ' M .github/copilot-instructions.md\n',
+      ' D .github/copilot-instructions.md\n',
+    ]) {
+      const result = performMerge(
+        fakeRun((cmd) => {
+          if (cmd.includes('rev-parse --abbrev-ref HEAD')) return ok('main\n')
+          if (cmd === 'git status --porcelain') return ok(porcelain)
+          if (cmd.includes('merge --no-ff')) return ok('Merge made\n')
+          if (cmd === 'git rev-parse HEAD') return ok('a'.repeat(40) + '\n')
+          return ok('')
+        }),
+        'scns/auto/abc',
+        '/repo',
+      )
+      expect(result.ok).toBe(true)
+    }
   })
 
   it('still refuses when a real file is dirty alongside the managed file', () => {
@@ -446,8 +454,7 @@ describe('performMerge (Phase 13.12.34)', () => {
         if (cmd === 'git rev-parse --abbrev-ref HEAD') return ok('main\n')
         if (cmd === 'git status --porcelain') return ok('')
         if (cmd.includes('merge --no-ff')) return ok('Merge made by recursive\n')
-        if (cmd === 'git rev-parse HEAD')
-          return ok('abcdef0123456789abcdef0123456789abcdef01\n')
+        if (cmd === 'git rev-parse HEAD') return ok('abcdef0123456789abcdef0123456789abcdef01\n')
         return err(1, '', 'unexpected: ' + cmd)
       }),
       'scns/auto/abc',
@@ -518,195 +525,193 @@ function seedRepoWithAutoBranch(): {
  */
 const REAL_GIT_TIMEOUT_MS = 60_000
 
-describe('AutoMerger end-to-end with real git (Phase 13.12.34)', { timeout: REAL_GIT_TIMEOUT_MS }, () => {
-  it('merges a safe scns/auto branch and emits auto_merged event', () => {
-    const { repoDir, branch } = seedRepoWithAutoBranch()
-    const testDb = createBrokerTestDb()
-    try {
-      const dispatcher = createEventDispatcher()
-      const eventLog = createEventLog(testDb.db, dispatcher)
+describe(
+  'AutoMerger end-to-end with real git (Phase 13.12.34)',
+  { timeout: REAL_GIT_TIMEOUT_MS },
+  () => {
+    it('merges a safe scns/auto branch and emits auto_merged event', () => {
+      const { repoDir, branch } = seedRepoWithAutoBranch()
+      const testDb = createBrokerTestDb()
+      try {
+        const dispatcher = createEventDispatcher()
+        const eventLog = createEventLog(testDb.db, dispatcher)
 
-      const merger = createAutoMerger({
-        db: testDb.db,
-        eventLog,
-        dispatcher,
-        projectRoot: repoDir,
-        enabled: true,
-      })
+        const merger = createAutoMerger({
+          db: testDb.db,
+          eventLog,
+          dispatcher,
+          projectRoot: repoDir,
+          enabled: true,
+        })
 
-      // Dispatch a synthetic quality_gate_verdict
-      dispatcher.dispatch({
-        id: 1,
-        event_type: 'quality_gate_verdict',
-        session_id: null,
-        team_id: 'team-xyz',
-        payload: JSON.stringify({
+        // Dispatch a synthetic quality_gate_verdict
+        dispatcher.dispatch({
+          id: 1,
+          event_type: 'quality_gate_verdict',
+          session_id: null,
           team_id: 'team-xyz',
-          passed: true,
-          branch,
-          sourceSuggestionId: 'sugg-xyz',
-        }),
-        created_at: new Date().toISOString(),
-      })
-      merger.stop()
+          payload: JSON.stringify({
+            team_id: 'team-xyz',
+            passed: true,
+            branch,
+            sourceSuggestionId: 'sugg-xyz',
+          }),
+          created_at: new Date().toISOString(),
+        })
+        merger.stop()
 
-      // HEAD of main should have advanced
-      const log = execSync('git log --first-parent --oneline main', {
-        cwd: repoDir,
-        encoding: 'utf8',
-      })
-      expect(log.split('\n').length).toBeGreaterThanOrEqual(2)
-      expect(log).toContain("Merge")
+        // HEAD of main should have advanced
+        const log = execSync('git log --first-parent --oneline main', {
+          cwd: repoDir,
+          encoding: 'utf8',
+        })
+        expect(log.split('\n').length).toBeGreaterThanOrEqual(2)
+        expect(log).toContain('Merge')
 
-      // An auto_merged event should have been emitted
-      const events = eventLog.since(0)
-      const merged = events.find((e) => e.event_type === 'auto_merged')
-      expect(merged).toBeDefined()
-      const payload = JSON.parse(merged!.payload)
-      expect(payload.branch).toBe(branch)
-      expect(payload.team_id).toBe('team-xyz')
-      expect(typeof payload.merge_sha).toBe('string')
-    } finally {
-      testDb.close()
-    }
-  })
+        // An auto_merged event should have been emitted
+        const events = eventLog.since(0)
+        const merged = events.find((e) => e.event_type === 'auto_merged')
+        expect(merged).toBeDefined()
+        const payload = JSON.parse(merged!.payload)
+        expect(payload.branch).toBe(branch)
+        expect(payload.team_id).toBe('team-xyz')
+        expect(typeof payload.merge_sha).toBe('string')
+      } finally {
+        testDb.close()
+      }
+    })
 
-  it('refuses to merge a branch with no test files, emits auto_merge_rejected', () => {
-    const repoDir = mkdtempSync(join(tmpdir(), 'auto-merger-notest-'))
-    tmpDirs.push(repoDir)
+    it('refuses to merge a branch with no test files, emits auto_merge_rejected', () => {
+      const repoDir = mkdtempSync(join(tmpdir(), 'auto-merger-notest-'))
+      tmpDirs.push(repoDir)
 
-    execSync('git init -q -b main', { cwd: repoDir })
-    execSync('git config user.email t@t', { cwd: repoDir })
-    execSync('git config user.name t', { cwd: repoDir })
-    writeFileSync(join(repoDir, 'README.md'), '# seed\n')
-    execSync('git add -A && git commit -q -m seed', { cwd: repoDir })
+      execSync('git init -q -b main', { cwd: repoDir })
+      execSync('git config user.email t@t', { cwd: repoDir })
+      execSync('git config user.name t', { cwd: repoDir })
+      writeFileSync(join(repoDir, 'README.md'), '# seed\n')
+      execSync('git add -A && git commit -q -m seed', { cwd: repoDir })
 
-    const branch = 'scns/auto/no-tests'
-    execSync(`git checkout -q -b ${branch}`, { cwd: repoDir })
-    writeFileSync(join(repoDir, 'src.ts'), 'just code\n')
-    execSync('git add -A && git commit -q -m "feat: no tests"', { cwd: repoDir })
-    execSync('git checkout -q main', { cwd: repoDir })
+      const branch = 'scns/auto/no-tests'
+      execSync(`git checkout -q -b ${branch}`, { cwd: repoDir })
+      writeFileSync(join(repoDir, 'src.ts'), 'just code\n')
+      execSync('git add -A && git commit -q -m "feat: no tests"', { cwd: repoDir })
+      execSync('git checkout -q main', { cwd: repoDir })
 
-    const testDb = createBrokerTestDb()
-    try {
-      const dispatcher = createEventDispatcher()
-      const eventLog = createEventLog(testDb.db, dispatcher)
-      const merger = createAutoMerger({
-        db: testDb.db,
-        eventLog,
-        dispatcher,
-        projectRoot: repoDir,
-        enabled: true,
-      })
+      const testDb = createBrokerTestDb()
+      try {
+        const dispatcher = createEventDispatcher()
+        const eventLog = createEventLog(testDb.db, dispatcher)
+        const merger = createAutoMerger({
+          db: testDb.db,
+          eventLog,
+          dispatcher,
+          projectRoot: repoDir,
+          enabled: true,
+        })
 
-      dispatcher.dispatch({
-        id: 1,
-        event_type: 'quality_gate_verdict',
-        session_id: null,
-        team_id: 'team-x',
-        payload: JSON.stringify({ team_id: 'team-x', passed: true, branch }),
-        created_at: new Date().toISOString(),
-      })
-      merger.stop()
-
-      // main should NOT have advanced
-      const log = execSync('git log --first-parent --oneline main', {
-        cwd: repoDir,
-        encoding: 'utf8',
-      })
-      expect(log.trim().split('\n').length).toBe(1)
-
-      const events = eventLog.since(0)
-      const rejected = events.find((e) => e.event_type === 'auto_merge_rejected')
-      expect(rejected).toBeDefined()
-      const payload = JSON.parse(rejected!.payload)
-      expect(payload.branch).toBe(branch)
-      expect(
-        payload.failedGates.some(
-          (g: { gate: string }) => g.gate === 'has-test-coverage',
-        ),
-      ).toBe(true)
-    } finally {
-      testDb.close()
-    }
-  })
-
-  it('does NOT subscribe when enabled=false (flag-gated default)', () => {
-    const { repoDir, branch } = seedRepoWithAutoBranch()
-    const testDb = createBrokerTestDb()
-    try {
-      const dispatcher = createEventDispatcher()
-      const eventLog = createEventLog(testDb.db, dispatcher)
-      const merger = createAutoMerger({
-        db: testDb.db,
-        eventLog,
-        dispatcher,
-        projectRoot: repoDir,
-        enabled: false,
-      })
-      dispatcher.dispatch({
-        id: 1,
-        event_type: 'quality_gate_verdict',
-        session_id: null,
-        team_id: 'team-x',
-        payload: JSON.stringify({ team_id: 'team-x', passed: true, branch }),
-        created_at: new Date().toISOString(),
-      })
-      merger.stop()
-
-      // No merge should occur, no auto_* events emitted
-      const log = execSync('git log --first-parent --oneline main', {
-        cwd: repoDir,
-        encoding: 'utf8',
-      })
-      expect(log.trim().split('\n').length).toBe(1)
-      const events = eventLog.since(0)
-      expect(events.find((e) => e.event_type === 'auto_merged')).toBeUndefined()
-      expect(
-        events.find((e) => e.event_type === 'auto_merge_rejected'),
-      ).toBeUndefined()
-    } finally {
-      testDb.close()
-    }
-  })
-
-  it('ignores branches that do not start with scns/auto/', () => {
-    const { repoDir } = seedRepoWithAutoBranch()
-    const testDb = createBrokerTestDb()
-    try {
-      const dispatcher = createEventDispatcher()
-      const eventLog = createEventLog(testDb.db, dispatcher)
-      const merger = createAutoMerger({
-        db: testDb.db,
-        eventLog,
-        dispatcher,
-        projectRoot: repoDir,
-        enabled: true,
-      })
-      dispatcher.dispatch({
-        id: 1,
-        event_type: 'quality_gate_verdict',
-        session_id: null,
-        team_id: 'team-x',
-        payload: JSON.stringify({
+        dispatcher.dispatch({
+          id: 1,
+          event_type: 'quality_gate_verdict',
+          session_id: null,
           team_id: 'team-x',
-          passed: true,
-          branch: 'feature/manual',
-        }),
-        created_at: new Date().toISOString(),
-      })
-      merger.stop()
+          payload: JSON.stringify({ team_id: 'team-x', passed: true, branch }),
+          created_at: new Date().toISOString(),
+        })
+        merger.stop()
 
-      const events = eventLog.since(0)
-      expect(events.find((e) => e.event_type === 'auto_merged')).toBeUndefined()
-      expect(
-        events.find((e) => e.event_type === 'auto_merge_rejected'),
-      ).toBeUndefined()
-    } finally {
-      testDb.close()
-    }
-  })
-})
+        // main should NOT have advanced
+        const log = execSync('git log --first-parent --oneline main', {
+          cwd: repoDir,
+          encoding: 'utf8',
+        })
+        expect(log.trim().split('\n').length).toBe(1)
+
+        const events = eventLog.since(0)
+        const rejected = events.find((e) => e.event_type === 'auto_merge_rejected')
+        expect(rejected).toBeDefined()
+        const payload = JSON.parse(rejected!.payload)
+        expect(payload.branch).toBe(branch)
+        expect(
+          payload.failedGates.some((g: { gate: string }) => g.gate === 'has-test-coverage'),
+        ).toBe(true)
+      } finally {
+        testDb.close()
+      }
+    })
+
+    it('does NOT subscribe when enabled=false (flag-gated default)', () => {
+      const { repoDir, branch } = seedRepoWithAutoBranch()
+      const testDb = createBrokerTestDb()
+      try {
+        const dispatcher = createEventDispatcher()
+        const eventLog = createEventLog(testDb.db, dispatcher)
+        const merger = createAutoMerger({
+          db: testDb.db,
+          eventLog,
+          dispatcher,
+          projectRoot: repoDir,
+          enabled: false,
+        })
+        dispatcher.dispatch({
+          id: 1,
+          event_type: 'quality_gate_verdict',
+          session_id: null,
+          team_id: 'team-x',
+          payload: JSON.stringify({ team_id: 'team-x', passed: true, branch }),
+          created_at: new Date().toISOString(),
+        })
+        merger.stop()
+
+        // No merge should occur, no auto_* events emitted
+        const log = execSync('git log --first-parent --oneline main', {
+          cwd: repoDir,
+          encoding: 'utf8',
+        })
+        expect(log.trim().split('\n').length).toBe(1)
+        const events = eventLog.since(0)
+        expect(events.find((e) => e.event_type === 'auto_merged')).toBeUndefined()
+        expect(events.find((e) => e.event_type === 'auto_merge_rejected')).toBeUndefined()
+      } finally {
+        testDb.close()
+      }
+    })
+
+    it('ignores branches that do not start with scns/auto/', () => {
+      const { repoDir } = seedRepoWithAutoBranch()
+      const testDb = createBrokerTestDb()
+      try {
+        const dispatcher = createEventDispatcher()
+        const eventLog = createEventLog(testDb.db, dispatcher)
+        const merger = createAutoMerger({
+          db: testDb.db,
+          eventLog,
+          dispatcher,
+          projectRoot: repoDir,
+          enabled: true,
+        })
+        dispatcher.dispatch({
+          id: 1,
+          event_type: 'quality_gate_verdict',
+          session_id: null,
+          team_id: 'team-x',
+          payload: JSON.stringify({
+            team_id: 'team-x',
+            passed: true,
+            branch: 'feature/manual',
+          }),
+          created_at: new Date().toISOString(),
+        })
+        merger.stop()
+
+        const events = eventLog.since(0)
+        expect(events.find((e) => e.event_type === 'auto_merged')).toBeUndefined()
+        expect(events.find((e) => e.event_type === 'auto_merge_rejected')).toBeUndefined()
+      } finally {
+        testDb.close()
+      }
+    })
+  },
+)
 
 // ──────────────────────────────────────────────────────────────────────
 // Part 3 — P0.3: completeTaskOnMerge callback wiring

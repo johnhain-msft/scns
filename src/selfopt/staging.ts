@@ -2,7 +2,7 @@
  * SCNS selfopt — Phase 1 first wedge: staging + non-regression gate around the
  * negative-memory edit path (the smallest TrainableArtifact).
  *
- * The negative-memory applicator rewrites `.github/copilot-instructions.md` in
+ * The negative-memory applicator rewrites the managed instructions file in
  * place with no behavioural check — repo issue #5. This module wraps a single
  * candidate "don't" rule with a measured gate:
  *
@@ -19,15 +19,12 @@
  *      into the TEMP copy only.
  *
  * HARD isolation invariant: every write path is under the mkdtemp dir. The live
- * `.github/copilot-instructions.md` is only ever read.
+ * the live instructions file is only ever read.
  */
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
-import {
-  buildManagedBlock,
-  extractManagedBlock,
-} from '../memory/negative-memory-applicator.js'
+import { buildManagedBlock, extractManagedBlock } from '../memory/negative-memory-applicator.js'
 import { computeBaseline } from './baseline.js'
 import { evaluateGate } from './gate.js'
 import { MockBackend } from './replay.js'

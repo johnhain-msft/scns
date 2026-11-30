@@ -1,6 +1,6 @@
 /**
  * Tests for negative memory applicator — applies learned "don't do this"
- * rules to .github/copilot-instructions.md as a managed block.
+ * rules to the managed instructions file as a managed block.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
@@ -27,7 +27,7 @@ describe('negative-memory-applicator', () => {
     vaultDir = join(tmpDir, 'vault')
     projectDir = join(tmpDir, 'project')
     mkdirSync(vaultDir, { recursive: true })
-    mkdirSync(join(projectDir, '.github'), { recursive: true })
+    mkdirSync(join(projectDir, '.github', 'instructions'), { recursive: true })
   })
 
   afterEach(() => {
@@ -143,7 +143,7 @@ More content below.`
       expect(result.appliedCount).toBe(1)
       expect(result.skippedCount).toBe(0)
 
-      const filePath = join(projectDir, '.github', 'copilot-instructions.md')
+      const filePath = join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md')
       expect(existsSync(filePath)).toBe(true)
       const content = readFileSync(filePath, 'utf-8')
       expect(content).toContain('Do not skip manual tests')
@@ -153,7 +153,10 @@ More content below.`
 
     it('appends managed block to existing file preserving content', () => {
       const existingContent = '# Project Instructions\n\nUse TypeScript strict mode.\n'
-      writeFileSync(join(projectDir, '.github', 'copilot-instructions.md'), existingContent)
+      writeFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        existingContent,
+      )
 
       const vault = createVault({ rootDir: vaultDir })
       seedMemory(vault, { id: 'mem-2', dontRule: 'Never use console.log' })
@@ -165,7 +168,10 @@ More content below.`
         allowUnjudged: true,
       })
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('# Project Instructions')
       expect(content).toContain('Use TypeScript strict mode.')
       expect(content).toContain('Never use console.log')
@@ -195,7 +201,10 @@ More content below.`
       })
       expect(result.appliedCount).toBe(2)
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('Do not X')
       expect(content).toContain('Do not Y')
 
@@ -220,7 +229,10 @@ More content below.`
       expect(result.appliedCount).toBe(1)
       expect(result.skippedCount).toBe(1)
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('Do not X')
       expect(content).not.toContain('Maybe not Y')
     })
@@ -240,7 +252,9 @@ More content below.`
       const file = vault.read(`negative/${memId}.md`)
       expect(file).not.toBeNull()
       expect(file!.content).toContain('targetApplied: true')
-      expect(file!.content).toContain('appliedTo: .github/copilot-instructions.md')
+      expect(file!.content).toContain(
+        'appliedTo: .github/instructions/scns-learned.instructions.md',
+      )
     })
 
     it('handles all target types mapping to copilot-instructions.md', () => {
@@ -266,7 +280,10 @@ More content below.`
       })
       expect(result.appliedCount).toBe(4)
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('Rule from instructions')
       expect(content).toContain('Rule from custom-instruction')
       expect(content).toContain('Rule from general')
@@ -296,7 +313,7 @@ More content below.`
         allowUnjudged: true,
       })
 
-      const filePath = join(projectDir, '.github', 'copilot-instructions.md')
+      const filePath = join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md')
       expect(existsSync(filePath)).toBe(false)
     })
 
@@ -304,7 +321,10 @@ More content below.`
       const before = '# Instructions\n\nAbove.\n'
       const after = '\n\n## Other Section\n\nBelow content.'
       const existingContent = `${before}${BLOCK_START}\n## Things to AVOID (learned from experience)\n\n- Old rule\n${BLOCK_END}${after}`
-      writeFileSync(join(projectDir, '.github', 'copilot-instructions.md'), existingContent)
+      writeFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        existingContent,
+      )
 
       const vault = createVault({ rootDir: vaultDir })
       seedMemory(vault, { id: 'new-rule', dontRule: 'New rule' })
@@ -316,7 +336,10 @@ More content below.`
         allowUnjudged: true,
       })
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('# Instructions')
       expect(content).toContain('Above.')
       expect(content).toContain('New rule')
@@ -339,7 +362,10 @@ More content below.`
       // Both should be in the block (full regeneration includes all eligible)
       expect(result.appliedCount).toBe(2)
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('Already applied')
       expect(content).toContain('New one')
     })
