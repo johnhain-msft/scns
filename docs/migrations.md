@@ -3,6 +3,20 @@
 Operator-facing notes for changes that affect an existing install's on-disk
 state. Newest first.
 
+## 2026-12 — legacy-lesson migration rules are instance config
+
+`scns memory migrate` (the one-time migration of pre-13.12.11 flat-file
+lessons) no longer ships per-project prefix rules in engine code — only the
+generic `meta-lesson-` rule remains built in. If your `~/.scns/memory/` root
+still holds legacy flat files with project-specific prefixes, declare the
+mapping in `~/.scns/lesson-migration-rules.json` before running migrate:
+
+```json
+[{ "prefix": "myproject-", "scope": "project", "project": "myproject", "tags": ["myproject"] }]
+```
+
+Installs that already migrated (or never had legacy flat files) need nothing.
+
 ## 2026-11 — instance artifacts moved out of the work tree
 
 Instance-generated output no longer lands inside the clone

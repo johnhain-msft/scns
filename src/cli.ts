@@ -4609,15 +4609,33 @@ memory
   .description('Migrate legacy flat-file lessons into ~/.scns/memory/lessons/ (idempotent)')
   .option('--dry-run', 'show what would be migrated without touching files')
   .action(async (opts: { dryRun?: boolean }) => {
-    const { migrateLegacyLessons } = await import('./memory/lessons.js')
+    const { migrateLegacyLessons, loadInstanceMigrationRules, DEFAULT_MIGRATION_RULES } =
+      await import('./memory/lessons.js')
     const scnsDir = join(resolveScnsHome(), '.scns')
     const root = join(scnsDir, 'memory')
     const lessonsDir = join(root, 'lessons')
+    // Instance-specific rules (this install's own project prefixes) are
+    // config, not engine code — issue #67.
+    const rulesPath = join(scnsDir, 'lesson-migration-rules.json')
+    let instanceRules: Awaited<ReturnType<typeof loadInstanceMigrationRules>>
+    try {
+      instanceRules = loadInstanceMigrationRules(rulesPath)
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err))
+      process.exitCode = 1
+      return
+    }
+    if (instanceRules.length > 0) {
+      console.log(`Loaded ${instanceRules.length} instance rule(s) from ${rulesPath}`)
+    }
     if (opts.dryRun) {
       console.log(`(dry-run) Would migrate legacy lessons in ${root} → ${lessonsDir}`)
       return
     }
-    const result = migrateLegacyLessons(root, lessonsDir)
+    const result = migrateLegacyLessons(root, lessonsDir, [
+      ...DEFAULT_MIGRATION_RULES,
+      ...instanceRules,
+    ])
     console.log(`Migrated: ${result.migrated.length}`)
     for (const m of result.migrated) {
       console.log(
