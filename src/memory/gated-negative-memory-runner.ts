@@ -281,9 +281,21 @@ function markAdopted(
 }
 
 /**
- * Run the LIVE gated negative-memory apply honouring the (default-OFF) spawn
- * opt-in. Default-OFF + no `allowMockWrite` ⇒ refuses to mutate the target (no
- * write). Opted-in ⇒ exactly the gate's spawns in a throwaway worktree, reaped by
+ * Skip reason returned when the gated path is selected but the ACP spawn
+ * opt-in is absent (and no `allowMockWrite`): the runner refuses to mutate the
+ * live target. Exported so callers (the dream daemon) can fall back to the
+ * blind writer on exactly this reason instead of string-matching a literal.
+ */
+export const SKIP_REASON_MOCK_REFUSED_LIVE_WRITE = 'mock-backend-refused-live-write'
+
+/**
+ * Run the LIVE gated negative-memory apply honouring the ACP spawn opt-in
+ * (`SCNS_GATED_NEG_MEM_LIVE_ACP`, default-OFF). Note the gated PATH SELECTION
+ * itself (`SCNS_GATED_NEG_MEM_LIVE`) is default-ON in cli.ts — so without the
+ * ACP opt-in this runner refuses to mutate the target (no write) and returns
+ * `SKIP_REASON_MOCK_REFUSED_LIVE_WRITE`; the dream daemon then falls back to
+ * the blind writer so the managed file and legacy migration still happen.
+ * Opted-in ⇒ exactly the gate's spawns in a throwaway worktree, reaped by
  * PID, worktree removed in `finally`. NEVER erases the existing block (ADD-ONLY).
  */
 export async function runGatedNegativeMemoryApplyLive(
@@ -356,7 +368,7 @@ export async function runGatedNegativeMemoryApplyLive(
   // Q2 guard: a Mock/non-ACP backend must not mutate the (live) target unless an
   // isolated proof explicitly opts in. Only the real ACP path writes by default.
   if (!useAcp && !deps.allowMockWrite) {
-    return skipped('mock-backend-refused-live-write', {
+    return skipped(SKIP_REASON_MOCK_REFUSED_LIVE_WRITE, {
       candidateCount: candidateRules.length,
       currentRuleCount: currentRules.length,
     })

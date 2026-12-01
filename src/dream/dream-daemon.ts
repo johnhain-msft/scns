@@ -21,7 +21,10 @@ import { parseMemoryMd, serializeMemoryMd, resynthesizeMemoryEntries } from './m
 import { runHousekeeping, DEFAULT_HOUSEKEEPING_CONFIG } from './housekeeping.js'
 import { applyNegativeMemories } from '../memory/negative-memory-applicator.js'
 import { runShadowNegativeMemoryEval } from './shadow-negative-memory-eval.js'
-import { runGatedNegativeMemoryApplyLive } from '../memory/gated-negative-memory-runner.js'
+import {
+  runGatedNegativeMemoryApplyLive,
+  SKIP_REASON_MOCK_REFUSED_LIVE_WRITE,
+} from '../memory/gated-negative-memory-runner.js'
 import { runCausalEdgeInference } from '../memory/causal-runner.js'
 import type { CausalProvider } from '../memory/causal-provider.js'
 import { segmentStructuredEvents } from './event-segmenter.js'
@@ -247,8 +250,26 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
               'Dream: negative-memory critic pass complete',
             )
           }
+          const runBlindApply = () => {
+            const negResult = applyNegativeMemories({ vault, projectRoot })
+            if (
+              negResult.appliedCount > 0 ||
+              negResult.suppressedByCriticCount > 0 ||
+              negResult.pendingReviewCount > 0
+            ) {
+              logger.info(
+                {
+                  applied: negResult.appliedCount,
+                  skipped: negResult.skippedCount,
+                  suppressedByCritic: negResult.suppressedByCriticCount,
+                  pendingReview: negResult.pendingReviewCount,
+                },
+                'Dream: applied negative memories',
+              )
+            }
+          }
           if (config.gatedNegativeMemoriesLive) {
-            // Wedge C (default-OFF): route the live self-edit through the per-rule
+            // Wedge C: route the live self-edit through the per-rule
             // non-regression gate instead of the blind writer. The critic already
             // ran above (shared with the blind path) ⇒ pass a no-op criticRunner to
             // avoid a duplicate pass.
@@ -269,23 +290,18 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
               },
               'Dream: gated negative-memory apply (live)',
             )
-          } else {
-            const negResult = applyNegativeMemories({ vault, projectRoot })
-            if (
-              negResult.appliedCount > 0 ||
-              negResult.suppressedByCriticCount > 0 ||
-              negResult.pendingReviewCount > 0
-            ) {
-              logger.info(
-                {
-                  applied: negResult.appliedCount,
-                  skipped: negResult.skippedCount,
-                  suppressedByCritic: negResult.suppressedByCriticCount,
-                  pendingReview: negResult.pendingReviewCount,
-                },
-                'Dream: applied negative memories',
-              )
+            // Without the ACP spawn opt-in the gated runner refuses every live
+            // write, so on a default config (gated flag unset ⇒ ON, ACP unset)
+            // NO writer would ever create the managed instructions file or run
+            // the legacy-block migration — learned rules would silently drop
+            // out of the auto-loaded instructions channel (#85 review). Fall
+            // back to the blind writer in exactly that case: gated when opted
+            // in, blind otherwise, never neither.
+            if (!gated.ran && gated.skipReason === SKIP_REASON_MOCK_REFUSED_LIVE_WRITE) {
+              runBlindApply()
             }
+          } else {
+            runBlindApply()
           }
 
           // Opt-in shadow eval: run the gated applicator on a COPY of the live

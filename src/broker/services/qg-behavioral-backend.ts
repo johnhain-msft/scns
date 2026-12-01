@@ -151,22 +151,27 @@ function reapPid(
 
 /**
  * Read the guidance artifact from `cwd`, capped; '' when absent/unreadable.
- * Checks the legacy tracked `.github/copilot-instructions.md` first, then the
- * standalone managed instructions file (issue #66) — a cwd that carries either
- * supplies the guidance.
+ * CONCATENATES the standalone managed instructions file (issue #66) and the
+ * legacy `.github/copilot-instructions.md`, managed file first: under the
+ * shared cap the learned guardrails must survive truncation, and operator
+ * notes in the legacy file are supplementary. First-non-empty (the previous
+ * behavior) let any surviving legacy content — e.g. an operator's own notes,
+ * which the migration deliberately preserves — permanently shadow the learned
+ * rules after the #66 split (#85 review).
  */
 export function readGuidanceFile(cwd: string): string {
-  for (const rel of [QG_GUIDANCE_FILE, MANAGED_INSTRUCTIONS_RELATIVE_PATH]) {
+  const parts: string[] = []
+  for (const rel of [MANAGED_INSTRUCTIONS_RELATIVE_PATH, QG_GUIDANCE_FILE]) {
     const p = join(resolve(cwd), rel)
     if (!existsSync(p)) continue
     try {
-      const content = readFileSync(p, 'utf-8').slice(0, QG_GUIDANCE_MAX_CHARS)
-      if (content !== '') return content
+      const content = readFileSync(p, 'utf-8')
+      if (content.trim() !== '') parts.push(content)
     } catch {
-      // unreadable — try the next location
+      // unreadable — use whatever the other location supplies
     }
   }
-  return ''
+  return parts.join('\n\n').slice(0, QG_GUIDANCE_MAX_CHARS)
 }
 
 /**

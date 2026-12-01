@@ -326,6 +326,14 @@ export const InstanceMigrationRuleSchema = z
     message: 'project is required when scope=project',
     path: ['project'],
   })
+  // Mirror of LessonFrontmatterSchema's agent refinement. Without it a
+  // `scope: "agent"` rule with no `agent` validates here, migrates, and
+  // produces frontmatter the store then rejects on every read — the lesson
+  // is archived away and silently invisible (listAll skips malformed files).
+  .refine((v) => v.scope !== 'agent' || !!v.agent, {
+    message: 'agent is required when scope=agent',
+    path: ['agent'],
+  })
 export type InstanceMigrationRuleSpec = z.infer<typeof InstanceMigrationRuleSchema>
 
 /** Parse the instance rules file's content; throws with a clear message on bad shape. */

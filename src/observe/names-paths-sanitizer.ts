@@ -97,14 +97,18 @@ const BUILTIN_PATTERNS: readonly NamesPathsPattern[] = [
     ),
   },
   // mDNS / local-network hostnames: machine.local, nas.lan, box.internal, …
-  // The dot guards reject dotfile/extension forms (`.env.local`,
-  // `settings.local.json`) — near-universal strings in JS/TS diffs. Property
-  // access like `this.local` is inherently ambiguous and still matches; the
-  // gate treats it as a waivable hit.
+  // The leading lookbehind rejects dotfile/extension forms (`.env.local`,
+  // `settings.local.json`) — near-universal strings in JS/TS diffs — AND
+  // kills a quadratic blowup on dash floods (`x-x-x-…`): with `(?<!\.)\b`,
+  // every char after a `-` was a fresh start position whose greedy label
+  // scan consumed the rest of the run before failing — measured O(n²),
+  // ~23s on a 200k flood. A label may not begin mid-token. Property access
+  // like `this.local` is inherently ambiguous and still matches; the gate
+  // treats it as a waivable hit.
   {
     type: 'hostname',
     pattern:
-      /(?<!\.)\b[A-Za-z0-9][A-Za-z0-9-]*\.(?:local|lan|internal|intranet|localdomain|home\.arpa|corp)\b(?!\.\w)/g,
+      /(?<![\w.-])[A-Za-z0-9][A-Za-z0-9-]*\.(?:local|lan|internal|intranet|localdomain|home\.arpa|corp)\b(?!\.\w)/g,
   },
   // Private IPv4 literals (RFC 1918) — a home/office network address is
   // identifying. Loopback is deliberately NOT matched: 127.0.0.1 is the
@@ -120,10 +124,17 @@ const BUILTIN_PATTERNS: readonly NamesPathsPattern[] = [
   // asset names (`icon@2x.png` — the "TLD" is a file extension) and SSH
   // remotes for PUBLIC forges (`git@github.com` identifies nobody; a
   // private-host remote still hits via the hostname pass).
+  //
+  // The leading lookbehind (not `\b`) kills the same quadratic blowup the
+  // project-root pattern guards against: the local-part class contains
+  // non-word chars (`.`, `-`, `+`, `%`), so with `\b` every letter in a long
+  // `b.b.b…` or `x-x-x…` run is a fresh start position that scans to the end
+  // of the run hunting for `@` — measured O(n²), ~50s on a 200k flood. A
+  // match may not begin mid-run.
   {
     type: 'email',
     pattern:
-      /\b(?!git@(?:github|gitlab|bitbucket)\.(?:com|org)\b)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(?!(?:png|jpe?g|gif|svg|webp|ico|bmp|tiff?|ts|tsx|js|jsx|mjs|cjs|json|md|ya?ml|css|html|lock|txt|csv|pdf)\b)[A-Za-z]{2,}\b/g,
+      /(?<![A-Za-z0-9._%+-])(?!git@(?:github|gitlab|bitbucket)\.(?:com|org)\b)[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(?!(?:png|jpe?g|gif|svg|webp|ico|bmp|tiff?|ts|tsx|js|jsx|mjs|cjs|json|md|ya?ml|css|html|lock|txt|csv|pdf)\b)[A-Za-z]{2,}\b/g,
   },
 ]
 
