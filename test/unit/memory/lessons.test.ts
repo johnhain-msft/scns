@@ -10,6 +10,9 @@ import {
   lessonMatches,
   createLessonStore,
   migrateLegacyLessons,
+  parseInstanceMigrationRules,
+  loadInstanceMigrationRules,
+  DEFAULT_MIGRATION_RULES,
   type LessonFrontmatter,
 } from '../../../src/memory/lessons.js'
 
@@ -111,7 +114,11 @@ describe('lessonMatches', () => {
   }
 
   it('includes global regardless of filter', () => {
-    const l = { frontmatter: { id: 'g', scope: 'global' as const, ...base }, body: '', path: 'g.md' }
+    const l = {
+      frontmatter: { id: 'g', scope: 'global' as const, ...base },
+      body: '',
+      path: 'g.md',
+    }
     expect(lessonMatches(l, {})).toBe(true)
     expect(lessonMatches(l, { project: 'foo', agent: 'bar' })).toBe(true)
   })
@@ -212,31 +219,67 @@ describe('migrateLegacyLessons', () => {
 
   it('migrates legacy flat files into lessons dir with frontmatter', () => {
     writeFileSync(join(root, 'meta-lesson-foo'), 'meta body', 'utf-8')
-    writeFileSync(join(root, 'pdf-bar'), 'pdf body', 'utf-8')
-    writeFileSync(join(root, 'cosmere-baz'), 'cosmere body', 'utf-8')
+    writeFileSync(join(root, 'alpha-bar'), 'alpha body', 'utf-8')
     writeFileSync(join(root, 'MEMORY.md'), 'should skip', 'utf-8')
     writeFileSync(join(root, 'unrelated'), 'no rule', 'utf-8')
     const lessonsDir = join(root, 'lessons')
-    const result = migrateLegacyLessons(root, lessonsDir)
-    expect(result.migrated).toHaveLength(3)
+    // Project-prefix rules are instance config (issue #67), parsed from the
+    // same JSON shape `~/.scns/lesson-migration-rules.json` carries.
+    const instanceRules = parseInstanceMigrationRules(
+      JSON.stringify([
+        { prefix: 'alpha-', scope: 'project', project: 'project-alpha', tags: ['alpha'] },
+      ]),
+    )
+    const result = migrateLegacyLessons(root, lessonsDir, [
+      ...DEFAULT_MIGRATION_RULES,
+      ...instanceRules,
+    ])
+    expect(result.migrated).toHaveLength(2)
     const byFile = new Map(result.migrated.map((m) => [m.from, m]))
     expect(byFile.get('meta-lesson-foo')!.scope).toBe('global')
-    expect(byFile.get('pdf-bar')!.project).toBe('pdf-skill')
-    expect(byFile.get('cosmere-baz')!.project).toBe('cosmere-rpg')
+    expect(byFile.get('alpha-bar')!.project).toBe('project-alpha')
     // unrelated skipped
     expect(result.skipped.some((s) => s.file === 'unrelated')).toBe(true)
     // .md files not picked up
     expect(result.migrated.some((m) => m.from === 'MEMORY.md')).toBe(false)
 
     // files written with frontmatter
-    const pdfFile = readFileSync(join(lessonsDir, 'pdf-bar.md'), 'utf-8')
-    expect(pdfFile).toContain('scope: project')
-    expect(pdfFile).toContain('project: pdf-skill')
-    expect(pdfFile).toContain('pdf body')
+    const alphaFile = readFileSync(join(lessonsDir, 'alpha-bar.md'), 'utf-8')
+    expect(alphaFile).toContain('scope: project')
+    expect(alphaFile).toContain('project: project-alpha')
+    expect(alphaFile).toContain('alpha body')
 
     // legacy moved aside
     expect(existsSync(join(root, 'meta-lesson-foo'))).toBe(false)
     expect(existsSync(join(root, '.legacy-lessons', 'meta-lesson-foo'))).toBe(true)
+  })
+
+  it('engine defaults alone migrate only the generic meta-lesson prefix', () => {
+    writeFileSync(join(root, 'meta-lesson-foo'), 'meta body', 'utf-8')
+    writeFileSync(join(root, 'alpha-bar'), 'alpha body', 'utf-8')
+    const result = migrateLegacyLessons(root, join(root, 'lessons'))
+    expect(result.migrated.map((m) => m.from)).toEqual(['meta-lesson-foo'])
+    expect(result.skipped.some((s) => s.file === 'alpha-bar')).toBe(true)
+  })
+
+  it('parseInstanceMigrationRules rejects malformed specs with a clear error', () => {
+    // scope=project without a project name
+    expect(() =>
+      parseInstanceMigrationRules(JSON.stringify([{ prefix: 'x-', scope: 'project' }])),
+    ).toThrow(/project/)
+    // not an array
+    expect(() => parseInstanceMigrationRules('{}')).toThrow()
+    // empty prefix
+    expect(() =>
+      parseInstanceMigrationRules(JSON.stringify([{ prefix: '', scope: 'global' }])),
+    ).toThrow()
+  })
+
+  it('loadInstanceMigrationRules returns [] for an absent file and names the file on bad content', () => {
+    expect(loadInstanceMigrationRules(join(root, 'no-such-rules.json'))).toEqual([])
+    const bad = join(root, 'rules.json')
+    writeFileSync(bad, 'not json', 'utf-8')
+    expect(() => loadInstanceMigrationRules(bad)).toThrow(/rules\.json/)
   })
 
   it('is idempotent — second run is a no-op', () => {

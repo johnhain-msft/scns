@@ -100,7 +100,13 @@ export function parseFrontmatterYaml(text: string): Record<string, unknown> {
     }
     if (rest.startsWith('[') && rest.endsWith(']')) {
       const inner = rest.slice(1, -1).trim()
-      result[key] = inner === '' ? [] : inner.split(',').map((s) => s.trim()).filter(Boolean)
+      result[key] =
+        inner === ''
+          ? []
+          : inner
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
     } else {
       // strip surrounding quotes if present
       result[key] = rest.replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1')
@@ -292,17 +298,59 @@ export interface LegacyMigrationRule {
   readonly tags?: readonly string[]
 }
 
-/** Migration rules for the pre-13.12.11 lessons sitting in ~/.scns/memory/ root. */
+/**
+ * Migration rules for the pre-13.12.11 lessons sitting in ~/.scns/memory/ root.
+ * Only the generic engine rule lives here — rules naming an INSTANCE's own
+ * projects are instance config, loaded from `lesson-migration-rules.json`
+ * under `~/.scns/` (issue #67: the engine ships no install's project names).
+ */
 export const DEFAULT_MIGRATION_RULES: readonly LegacyMigrationRule[] = [
   { match: (n) => n.startsWith('meta-lesson-'), scope: 'global', tags: ['meta-lesson'] },
-  { match: (n) => n.startsWith('pdf-'), scope: 'project', project: 'pdf-skill', tags: ['pdf'] },
-  {
-    match: (n) => n.startsWith('cosmere-'),
-    scope: 'project',
-    project: 'cosmere-rpg',
-    tags: ['cosmere'],
-  },
 ]
+
+/**
+ * One instance-authored migration rule, as it appears in
+ * `~/.scns/lesson-migration-rules.json` — a JSON array of these:
+ *
+ *   [{ "prefix": "myproject-", "scope": "project", "project": "myproject" }]
+ */
+export const InstanceMigrationRuleSchema = z
+  .object({
+    prefix: z.string().min(1),
+    scope: LessonScope,
+    project: z.string().min(1).optional(),
+    agent: z.string().min(1).optional(),
+    tags: z.array(z.string()).optional(),
+  })
+  .refine((v) => v.scope !== 'project' || !!v.project, {
+    message: 'project is required when scope=project',
+    path: ['project'],
+  })
+export type InstanceMigrationRuleSpec = z.infer<typeof InstanceMigrationRuleSchema>
+
+/** Parse the instance rules file's content; throws with a clear message on bad shape. */
+export function parseInstanceMigrationRules(json: string): LegacyMigrationRule[] {
+  const specs = z.array(InstanceMigrationRuleSchema).parse(JSON.parse(json))
+  return specs.map((spec) => ({
+    match: (n: string) => n.startsWith(spec.prefix),
+    scope: spec.scope,
+    ...(spec.project !== undefined ? { project: spec.project } : {}),
+    ...(spec.agent !== undefined ? { agent: spec.agent } : {}),
+    ...(spec.tags !== undefined ? { tags: spec.tags } : {}),
+  }))
+}
+
+/** Load instance migration rules; an absent file means none (the common case). */
+export function loadInstanceMigrationRules(filePath: string): LegacyMigrationRule[] {
+  if (!existsSync(filePath)) return []
+  try {
+    return parseInstanceMigrationRules(readFileSync(filePath, 'utf-8'))
+  } catch (err) {
+    throw new Error(
+      `invalid lesson migration rules in ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  }
+}
 
 export interface MigrationResult {
   readonly migrated: readonly {
@@ -340,7 +388,12 @@ export function migrateLegacyLessons(
     if (!entry.isFile()) continue
     if (entry.name.startsWith('.')) continue
     if (entry.name.endsWith('.md')) continue // skip MEMORY.md, SOUL.md, USER.md, any .md
-    if (entry.name.endsWith('.db') || entry.name.endsWith('.db-wal') || entry.name.endsWith('.db-shm')) continue
+    if (
+      entry.name.endsWith('.db') ||
+      entry.name.endsWith('.db-wal') ||
+      entry.name.endsWith('.db-shm')
+    )
+      continue
 
     const rule = rules.find((r) => r.match(entry.name))
     if (!rule) {
