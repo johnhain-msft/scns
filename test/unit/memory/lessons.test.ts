@@ -267,12 +267,26 @@ describe('migrateLegacyLessons', () => {
     expect(() =>
       parseInstanceMigrationRules(JSON.stringify([{ prefix: 'x-', scope: 'project' }])),
     ).toThrow(/project/)
+    // scope=agent without an agent name — without this refinement the rule
+    // validates, migrates, and produces frontmatter the store rejects on
+    // every read: the lesson is archived away and silently invisible
+    expect(() =>
+      parseInstanceMigrationRules(JSON.stringify([{ prefix: 'x-', scope: 'agent' }])),
+    ).toThrow(/agent/)
     // not an array
     expect(() => parseInstanceMigrationRules('{}')).toThrow()
     // empty prefix
     expect(() =>
       parseInstanceMigrationRules(JSON.stringify([{ prefix: '', scope: 'global' }])),
     ).toThrow()
+  })
+
+  it('parseInstanceMigrationRules accepts a well-formed agent rule', () => {
+    const rules = parseInstanceMigrationRules(
+      JSON.stringify([{ prefix: 'brain-', scope: 'agent', agent: 'brain' }]),
+    )
+    expect(rules).toHaveLength(1)
+    expect(rules[0]!.match('brain-note')).toBe(true)
   })
 
   it('loadInstanceMigrationRules returns [] for an absent file and names the file on bad content', () => {

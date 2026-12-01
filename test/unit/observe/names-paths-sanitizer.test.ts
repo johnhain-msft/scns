@@ -136,6 +136,24 @@ describe('names-paths-sanitizer (issue #67)', () => {
       const s = createNamesPathsSanitizer()
       expect(s.detect('install @types/node and @scope/pkg')).toEqual([])
     })
+
+    it('full detection stays linear on adversarial dot and dash floods', () => {
+      // Runs ALL builtin patterns, so this pins two separate fixes: the email
+      // local-part class contains non-word chars (`.`, `-`, `+`, `%`), so a
+      // `\b` anchor made every letter in the dot flood a fresh start position
+      // scanning ahead for `@` (measured O(n²), ~50s at this size); the
+      // hostname pattern had the same blowup on the dash flood (every char
+      // after a `-` was a fresh `\b` start, ~23s). The lookbehind-guarded
+      // patterns finish instantly.
+      const s = createNamesPathsSanitizer()
+      const dotFlood = 'b.'.repeat(100_000) + ' end'
+      expect(s.detect(dotFlood)).toEqual([])
+      const dashFlood = 'x-'.repeat(100_000) + ' end'
+      expect(s.detect(dashFlood)).toEqual([])
+      // and the guards do not cost real matches mid-text
+      const d = s.detect(dotFlood + ' mail carol@example-corp.com on nas-box.local now')
+      expect(types(d)).toEqual(['email', 'hostname'])
+    })
   })
 
   describe('injected context', () => {
