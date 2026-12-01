@@ -6337,6 +6337,96 @@ home
     if (relevant.some((c) => c.status === 'fail')) process.exitCode = 1
   })
 
+// ── scns update (#65) — merge-down for taking an upstream update ─────
+// One wrapped command on the home topology (#57/#64): fetch + merge
+// upstream/main onto the local main, npm ci --include=dev, build, restart
+// via the installed supervision root. Falls back to origin on a plain
+// clone. Refuses on a dirty tree; stops with guidance on conflict; NEVER
+// pushes (publishing the home's main stays an explicit human git push).
+program
+  .command('update')
+  .description(
+    'take an upstream update: fetch + merge onto main, npm ci --include=dev, build, restart',
+  )
+  .option('--no-restart', 'leave running services on the old build')
+  .option(
+    '--rebuild',
+    'force install/build/restart even when nothing was merged (post-conflict rerun, stale dist)',
+    false,
+  )
+  .action(async (opts: { restart: boolean; rebuild: boolean }) => {
+    const { runUpdate } = await import('./cli/update.js')
+    const { execFile: execFileCb } = await import('node:child_process')
+    const { promisify: promisifyFn } = await import('node:util')
+    const execFileP = promisifyFn(execFileCb)
+
+    const run = async (
+      file: 'git' | 'npm' | 'launchctl' | 'systemctl',
+      args: readonly string[],
+      runOpts?: { env?: Readonly<Record<string, string>>; cwd?: string },
+    ): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
+      try {
+        const { stdout, stderr } = await execFileP(file, [...args], {
+          ...(runOpts?.cwd !== undefined ? { cwd: runOpts.cwd } : {}),
+          env: runOpts?.env ? { ...process.env, ...runOpts.env } : process.env,
+          windowsHide: true,
+          // npm ci output is normally small, but a cold cache narrates; the
+          // default 1 MB cap would turn that into a spurious failure.
+          maxBuffer: 8 * 1024 * 1024,
+        })
+        return { ok: true, stdout, stderr }
+      } catch (err) {
+        const e = err as { stdout?: string; stderr?: string; message?: string }
+        return { ok: false, stdout: e.stdout ?? '', stderr: e.stderr ?? e.message ?? String(err) }
+      }
+    }
+
+    // Discover the installed supervision-root services this machine actually
+    // has; the module restarts exactly what it is handed. On win32 the
+    // watchdog shim is the supervision root (#61) and relaunches on its own
+    // probe cycle, so an empty list (→ skip + guidance) is correct there.
+    const restartTargets: Array<
+      { kind: 'launchctl'; label: string; uid: number } | { kind: 'systemctl'; unit: string }
+    > = []
+    if (process.platform === 'darwin') {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null
+      if (uid !== null) {
+        const agents = join(homedir(), 'Library', 'LaunchAgents')
+        for (const label of ['com.scns.broker', 'com.scns.meta-broker']) {
+          if (existsSync(join(agents, `${label}.plist`))) {
+            restartTargets.push({ kind: 'launchctl', label, uid })
+          }
+        }
+      }
+    } else if (process.platform === 'linux') {
+      const paths = getServicePaths('linux')
+      if (existsSync(paths.installPath)) {
+        restartTargets.push({ kind: 'systemctl', unit: `${paths.serviceName}.service` })
+      }
+    }
+
+    const result = await runUpdate(
+      {
+        cwd: process.cwd(),
+        restart: opts.restart,
+        rebuild: opts.rebuild ?? false,
+        restartTargets,
+      },
+      { run },
+    )
+
+    console.log('update:')
+    for (const step of result.steps) console.log(`  - ${step}`)
+    if (!result.ok) {
+      console.error(`\nrefused: ${result.refusal}`)
+      process.exitCode = 1
+      return
+    }
+    if (result.mergedCount > 0) {
+      console.log(`\nupdated from ${result.source}: ${result.mergedCount} commit(s) taken`)
+    }
+  })
+
 // ── External health-watchdog (Gap 3) ─────────────────────────────────
 // A SEPARATE process from the broker, so it can catch event-loop hangs
 // the in-process self-heal cannot. Polls /api/health and restarts the
