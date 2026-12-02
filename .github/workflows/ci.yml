@@ -19,13 +19,13 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, preview]
     # Tags trigger the release job below. Without this the `refs/tags/v*`
     # condition on that job could never be true, because a `branches` filter
     # alone excludes tag pushes outright.
     tags: ['v*']
   pull_request:
-    branches: [main]
+    branches: [main, preview]
   workflow_dispatch:
 
 # A push storm on one ref should cost one run, not one run per push.

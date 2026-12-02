@@ -9,7 +9,7 @@ name: windows-smoke
 on:
   workflow_dispatch:
   pull_request:
-    branches: [main]
+    branches: [main, preview]
 
 jobs:
   windows-smoke:
