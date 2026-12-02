@@ -102,6 +102,25 @@ describe('affect routes (#104)', () => {
       const res = await request(server, 'GET', '/api/affect/s1')
       expect(res.status).toBe(404)
     })
+
+    it('never calls annotateAffect — no snapshot exists to record (#105 golden)', async () => {
+      const annotated: unknown[] = []
+      broker.setDashboardDeps({
+        memorySearch: {
+          search: async () => ({ results: [] }),
+          briefing: async () => ({ text: 'Relevant SCNS memories:\n- x', experienceId: 42 }),
+          annotateAffect: (...args: unknown[]) => {
+            annotated.push(args)
+          },
+        },
+      })
+      const res = await request(server, 'POST', '/api/extension/context', {
+        prompt: 'anything at all',
+        sessionId: 's1',
+      })
+      expect(res.status).toBe(200)
+      expect(annotated).toEqual([])
+    })
   })
 
   describe('enabled: affect store late-bound via setDashboardDeps', () => {
@@ -131,6 +150,44 @@ describe('affect routes (#104)', () => {
     it('an unknown session still answers 404', async () => {
       const res = await request(server, 'GET', '/api/affect/nope')
       expect(res.status).toBe(404)
+    })
+
+    it('annotates the retrieval-moment sample onto the experience row the briefing created (#105)', async () => {
+      const annotated: Array<{ experienceId: number; annotation: unknown }> = []
+      broker.setDashboardDeps({
+        memorySearch: {
+          search: async () => ({ results: [] }),
+          briefing: async () => ({ text: 'Relevant SCNS memories:\n- x', experienceId: 42 }),
+          annotateAffect: (experienceId: number, annotation: unknown) => {
+            annotated.push({ experienceId, annotation })
+          },
+        },
+      })
+
+      const res = await request(server, 'POST', '/api/extension/context', {
+        prompt: 'anything at all',
+        sessionId: 's1',
+      })
+      expect(res.status).toBe(200)
+      expect(annotated).toEqual([
+        {
+          experienceId: 42,
+          annotation: {
+            valence: SNAPSHOT.valence,
+            arousal: SNAPSHOT.arousal,
+            capturedAtMs: SNAPSHOT.updatedAtMs,
+            foldVersion: SNAPSHOT.foldVersion,
+          },
+        },
+      ])
+
+      // unknown session → no snapshot → no annotation, even with a row created
+      const before = annotated.length
+      await request(server, 'POST', '/api/extension/context', {
+        prompt: 'anything at all',
+        sessionId: 'nope',
+      })
+      expect(annotated.length).toBe(before)
     })
 
     it('the context response gains the snapshot rider for a known session only', async () => {

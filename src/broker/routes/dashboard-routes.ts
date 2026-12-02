@@ -214,6 +214,20 @@ export interface DashboardRouteDeps {
       topK: number,
       opts?: { sessionId?: string; cwd?: string },
     ): Promise<unknown>
+    /**
+     * #105 — annotate the retrieval-moment affect sample onto the experience
+     * row a briefing just created. Wired only alongside the affect service;
+     * the store side is first-write-wins and fail-safe.
+     */
+    annotateAffect?(
+      experienceId: number,
+      annotation: {
+        readonly valence: number
+        readonly arousal: number
+        readonly capturedAtMs: number
+        readonly foldVersion: number
+      },
+    ): void
   }
   readonly memoryStats?: {
     getStats(): unknown
@@ -1194,6 +1208,24 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
           }
         } catch {
           // Memory search failed, continue without
+        }
+      }
+
+      // #105 — annotate the retrieval-moment affect sample onto the
+      // experience row this request just created. The snapshot was taken at
+      // request arrival — BEFORE the briefing ran — so the capture point
+      // precedes anything the outcome could contaminate. Flag off → no
+      // affectStore → no snapshot → the columns stay NULL (golden-tested).
+      if (affectSnapshot && experienceId !== undefined && experienceId > 0) {
+        try {
+          deps.memorySearch?.annotateAffect?.(experienceId, {
+            valence: affectSnapshot.valence,
+            arousal: affectSnapshot.arousal,
+            capturedAtMs: affectSnapshot.updatedAtMs,
+            foldVersion: affectSnapshot.foldVersion,
+          })
+        } catch {
+          // an annotation must never affect the response
         }
       }
 
