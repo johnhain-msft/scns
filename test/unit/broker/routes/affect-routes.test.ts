@@ -1,0 +1,158 @@
+/**
+ * Affect exposure routes (#104) — the GOLDEN flag-off contract and the
+ * enabled read path. Without an affectStore (SCNS_AFFECT unset), the
+ * extension-context response is unchanged — no `affect` key anywhere —
+ * and GET /api/affect/:sessionId answers 404. With a store late-bound via
+ * setDashboardDeps (the production wiring), both surfaces expose the
+ * state read-only.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { createServer, type Server } from 'node:http'
+import http from 'node:http'
+import { openDatabase, closeDatabase } from '../../../../src/broker/storage/db.js'
+import { createEventLog } from '../../../../src/broker/services/event-log.js'
+import { createBrokerServer, type BrokerServer } from '../../../../src/broker/server.js'
+import { seedDefaultTasks } from '../../../../src/broker/storage/repositories/scheduler-repository.js'
+import type Database from 'better-sqlite3'
+
+function request(
+  server: Server,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; body: unknown }> {
+  return new Promise((resolve, reject) => {
+    const data = body ? JSON.stringify(body) : undefined
+    const req = http.request(
+      {
+        hostname: 'localhost',
+        port: (server.address() as { port: number }).port,
+        path,
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(data ? { 'Content-Length': Buffer.byteLength(data) } : {}),
+        },
+      },
+      (res) => {
+        let responseBody = ''
+        res.on('data', (chunk: Buffer) => {
+          responseBody += chunk.toString()
+        })
+        res.on('end', () => {
+          let parsed: unknown
+          try {
+            parsed = JSON.parse(responseBody)
+          } catch {
+            parsed = responseBody
+          }
+          resolve({ status: res.statusCode!, body: parsed })
+        })
+      },
+    )
+    req.on('error', reject)
+    if (data) req.write(data)
+    req.end()
+  })
+}
+
+const SNAPSHOT = {
+  sessionId: 's1',
+  valence: -0.4,
+  arousal: 0.6,
+  updatedAtMs: 1_700_000_000_000,
+  counts: { events: 7, failures: 2, denials: 1, errors: 0 },
+  foldVersion: 1,
+}
+
+describe('affect routes (#104)', () => {
+  let db: Database.Database
+  let broker: BrokerServer
+  let server: Server
+
+  beforeEach(async () => {
+    db = openDatabase(':memory:')
+    seedDefaultTasks(db)
+    const eventLog = createEventLog(db)
+    broker = createBrokerServer(db, eventLog, undefined, undefined, {
+      dashboardReadinessTimeoutMs: 0,
+    })
+    server = createServer(broker.app)
+    await new Promise<void>((resolve) => server.listen(0, resolve))
+  })
+
+  afterEach(async () => {
+    await broker.close()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    closeDatabase(db)
+  })
+
+  describe('golden: no affect store wired (flag off)', () => {
+    it('the extension-context response carries NO affect key', async () => {
+      const res = await request(server, 'POST', '/api/extension/context', {
+        prompt: 'anything at all',
+        sessionId: 's1',
+      })
+      expect(res.status).toBe(200)
+      expect(res.body as object).not.toHaveProperty('affect')
+    })
+
+    it('GET /api/affect/:sessionId answers 404', async () => {
+      const res = await request(server, 'GET', '/api/affect/s1')
+      expect(res.status).toBe(404)
+    })
+  })
+
+  describe('enabled: affect store late-bound via setDashboardDeps', () => {
+    beforeEach(() => {
+      broker.setDashboardDeps({
+        affectStore: {
+          get: (sessionId: string) => (sessionId === 's1' ? SNAPSHOT : null),
+        },
+      })
+    })
+
+    it('GET /api/affect/:sessionId returns the snapshot read-only', async () => {
+      const res = await request(server, 'GET', '/api/affect/s1')
+      expect(res.status).toBe(200)
+      expect(res.body).toMatchObject({
+        sessionId: 's1',
+        valence: -0.4,
+        arousal: 0.6,
+        counts: { events: 7, failures: 2, denials: 1, errors: 0 },
+        foldVersion: 1,
+      })
+      expect((res.body as { updatedAt: string }).updatedAt).toBe(
+        new Date(SNAPSHOT.updatedAtMs).toISOString(),
+      )
+    })
+
+    it('an unknown session still answers 404', async () => {
+      const res = await request(server, 'GET', '/api/affect/nope')
+      expect(res.status).toBe(404)
+    })
+
+    it('the context response gains the snapshot rider for a known session only', async () => {
+      const known = await request(server, 'POST', '/api/extension/context', {
+        prompt: 'anything at all',
+        sessionId: 's1',
+      })
+      expect(known.status).toBe(200)
+      expect(known.body).toMatchObject({
+        affect: { valence: -0.4, arousal: 0.6, updatedAtMs: SNAPSHOT.updatedAtMs },
+      })
+
+      const unknown = await request(server, 'POST', '/api/extension/context', {
+        prompt: 'anything at all',
+        sessionId: 'nope',
+      })
+      expect(unknown.body as object).not.toHaveProperty('affect')
+
+      const noSession = await request(server, 'POST', '/api/extension/context', {
+        prompt: 'anything at all',
+      })
+      expect(noSession.body as object).not.toHaveProperty('affect')
+    })
+  })
+})
