@@ -2256,6 +2256,22 @@ program
     })
     void northStarNudge
 
+    // #104 — per-session affect state folded from hook outcome signals.
+    // Dark by default and NOT part of the unattended family (it never acts
+    // outside the machine): SCNS_AFFECT=1 creates the hook_received
+    // subscriber, the affect_state table, and the read-only exposure
+    // (GET /api/affect/:sessionId + context snapshot). Absent, nothing is
+    // created or registered and behavior is identical.
+    if (process.env['SCNS_AFFECT'] === '1') {
+      const { createAffectStateService } = await import('./broker/services/affect-state.js')
+      const affectService = createAffectStateService({
+        db: broker.db,
+        dispatcher: broker.dispatcher,
+      })
+      broker.broker.setDashboardDeps({ affectStore: affectService })
+      console.log('  Affect state enabled (SCNS_AFFECT=1) — exposure only, gain zero')
+    }
+
     // Step 3 (anti-drift) M3 — daily staleness + deferral watchdog. The
     // specs tree lives OUTSIDE the repo (scns_root/specs), default
     // ../specs relative to projectRoot; override with SCNS_SPECS_DIR.

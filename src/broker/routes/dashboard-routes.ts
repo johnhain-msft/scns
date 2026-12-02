@@ -146,6 +146,28 @@ function listRecentRealMessages(
 export interface DashboardRouteDeps {
   readonly db: Database.Database
   readonly eventLog: EventLog
+  /**
+   * #104 — per-session affect state, late-bound (setDashboardDeps) and
+   * present only when the affect service is enabled (SCNS_AFFECT=1).
+   * Absent → GET /api/affect/:sessionId answers 404 and the context
+   * response carries no affect field; the flag-off context response is
+   * golden-tested as unchanged.
+   */
+  readonly affectStore?: {
+    get(sessionId: string): {
+      readonly sessionId: string
+      readonly valence: number
+      readonly arousal: number
+      readonly updatedAtMs: number
+      readonly counts: {
+        readonly events: number
+        readonly failures: number
+        readonly denials: number
+        readonly errors: number
+      }
+      readonly foldVersion: number
+    } | null
+  }
   /** WI-6 — execute a scheduled task's real handler (dashboard run-now). */
   readonly schedulerRunNow?: (taskId: string) => Promise<'ran' | 'no-task' | 'no-handler'>
   readonly dreamDaemon?: {
@@ -1065,6 +1087,33 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
     }
   })
 
+  // #104 — read-only affect snapshot. Answers 404 while the affect service
+  // is not enabled/wired; exposure only, nothing consumes this to change
+  // behavior (that is #106, gated on #105's offline validation).
+  app.get('/api/affect/:sessionId', (req: Request, res: Response, next) => {
+    try {
+      if (!deps.affectStore) {
+        res.status(404).json({ error: 'affect state not enabled (SCNS_AFFECT=1)' })
+        return
+      }
+      const snapshot = deps.affectStore.get(param(req, 'sessionId'))
+      if (!snapshot) {
+        res.status(404).json({ error: 'no affect state recorded for this session' })
+        return
+      }
+      res.json({
+        sessionId: snapshot.sessionId,
+        valence: snapshot.valence,
+        arousal: snapshot.arousal,
+        updatedAt: new Date(snapshot.updatedAtMs).toISOString(),
+        counts: snapshot.counts,
+        foldVersion: snapshot.foldVersion,
+      })
+    } catch (err) {
+      next(err)
+    }
+  })
+
   app.post('/api/extension/context', async (req: Request, res: Response, next) => {
     try {
       const parsed = ExtensionContextSchema.safeParse(req.body)
@@ -1072,6 +1121,23 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid request' })
         return
       }
+
+      // #104 — optional affect snapshot rider: present only when the affect
+      // service is enabled AND this session has recorded state. Exposure
+      // only; the extension consumes nothing from it yet.
+      const affectSnapshot =
+        deps.affectStore && parsed.data.sessionId
+          ? deps.affectStore.get(parsed.data.sessionId)
+          : null
+      const affectField = affectSnapshot
+        ? {
+            affect: {
+              valence: affectSnapshot.valence,
+              arousal: affectSnapshot.arousal,
+              updatedAtMs: affectSnapshot.updatedAtMs,
+            },
+          }
+        : {}
 
       const parts: string[] = []
       let memoriesUsed = 0
@@ -1198,6 +1264,7 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
           memoriesUsed: 0,
           suggestionsUsed: 0,
           ...(experienceId !== undefined ? { experienceId } : {}),
+          ...affectField,
         })
         return
       }
@@ -1207,6 +1274,7 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
         memoriesUsed,
         suggestionsUsed,
         ...(experienceId !== undefined ? { experienceId } : {}),
+        ...affectField,
       })
     } catch (err) {
       next(err)

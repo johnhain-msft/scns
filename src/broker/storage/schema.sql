@@ -531,3 +531,21 @@ CREATE TABLE IF NOT EXISTS kernel_audit (
 );
 CREATE INDEX IF NOT EXISTS idx_kernel_audit_session ON kernel_audit(session_id);
 CREATE INDEX IF NOT EXISTS idx_kernel_audit_gate ON kernel_audit(gate, allow);
+
+-- #104 — per-session affect state folded from hook_received outcome
+-- signals. Mirrors `ensureAffectStateTable` in
+-- src/broker/services/affect-state.ts (which covers pre-existing DBs).
+-- Written only when the affect service is enabled (SCNS_AFFECT=1); read
+-- back decay-applied. fold_version stamps which fold produced the row so
+-- later revisions never silently mix incomparable states.
+CREATE TABLE IF NOT EXISTS affect_state (
+  session_id TEXT PRIMARY KEY,
+  valence REAL NOT NULL,
+  arousal REAL NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  events INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0,
+  denials INTEGER NOT NULL DEFAULT 0,
+  errors INTEGER NOT NULL DEFAULT 0,
+  fold_version INTEGER NOT NULL
+);
