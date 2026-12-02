@@ -83,6 +83,13 @@ export function formatHookPayload(
       reason: input.reason,
       errorContext: input.errorContext,
       recoverable: input.recoverable,
+      // Outcome signals. The broker's hook route spreads metadata into the
+      // hook_received event payload, so these reach every subscriber; the
+      // text of the result already travels in toolResult above, but WHETHER
+      // the tool succeeded, failed, or was cancelled — and whether a
+      // permission ask was denied — used to be dropped right here.
+      resultType: input.toolResult?.resultType,
+      permissionDecision: input.permissionDecision,
     },
   }
 

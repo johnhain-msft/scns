@@ -62,6 +62,33 @@ describe('event-forwarder', () => {
       expect(payload.event).toBe('post-tool-use')
       expect(payload.tool).toBe('edit')
       expect(payload.toolResult).toBe('File edited')
+      // the OUTCOME travels too, not just the result text — the broker
+      // spreads metadata into the hook_received payload for subscribers
+      expect(payload.metadata?.resultType).toBe('success')
+    })
+
+    it('forwards failure and cancellation outcomes and permission decisions', () => {
+      const failed = formatHookPayload('onPostToolUse', {
+        toolName: 'bash',
+        toolResult: { resultType: 'failure', textResultForLlm: 'exit 1' },
+        timestamp: 1700000000000,
+      })
+      expect(failed.metadata?.resultType).toBe('failure')
+
+      const denied = formatHookPayload('onPreToolUse', {
+        toolName: 'bash',
+        permissionDecision: 'deny',
+        timestamp: 1700000000000,
+      })
+      expect(denied.metadata?.permissionDecision).toBe('deny')
+
+      // absent input leaves the fields absent, not null-ish strings
+      const bare = formatHookPayload('onPostToolUse', {
+        toolName: 'edit',
+        timestamp: 1700000000000,
+      })
+      expect(bare.metadata?.resultType).toBeUndefined()
+      expect(bare.metadata?.permissionDecision).toBeUndefined()
     })
 
     it('maps onErrorOccurred to error with error details', () => {

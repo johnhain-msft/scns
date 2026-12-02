@@ -948,6 +948,15 @@ function generateForwardFunction(): string {
       prompt: input.prompt ? input.prompt.slice(0, 500) : undefined,
       source: input.source,
       reason: input.reason,
+      // Outcome signals, mirrored from event-forwarder.ts: the broker
+      // spreads metadata into the hook_received payload, and WHETHER a tool
+      // succeeded, failed, or was cancelled (plus error texture and denied
+      // permission asks) used to be dropped right here in the installed
+      // extension.
+      errorContext: input.errorContext,
+      recoverable: input.recoverable,
+      resultType: input.toolResult?.resultType,
+      permissionDecision: input.permissionDecision,
     },
   });
 }
