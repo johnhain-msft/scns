@@ -35,6 +35,7 @@ import {
   recordFollowupRefusal,
   isFollowupDeferred,
   clearFollowupRefusal,
+  annotateAffectState,
   FOLLOWUP_REFUSAL_BACKOFF_BASE_MS,
   FOLLOWUP_REFUSAL_BACKOFF_CAP_MS,
   type ExperienceStore,
@@ -1445,5 +1446,104 @@ describe('T069 [US4] — recordFollowupRefusal / isFollowupDeferred / clearFollo
     ).not.toThrow()
     expect(isFollowupDeferred(store, { experienceId: id, currentTurnCount: 2 })).toBe(false)
     expect(() => clearFollowupRefusal(store, id)).not.toThrow()
+  })
+})
+
+// ── (#105) affect annotation — retrieval-moment state on the row ─────────────
+describe('annotateAffectState (#105)', () => {
+  let store: ExperienceStore
+  beforeEach(() => (store = openExperienceStore(':memory:')))
+  afterEach(() => store.close())
+
+  const SAMPLE = { valence: -0.4, arousal: 0.6, capturedAtMs: 1_700_000_000_000, foldVersion: 1 }
+
+  function affectRow(id: number) {
+    return store.db
+      .prepare(
+        `SELECT affect_valence, affect_arousal, affect_captured_at, affect_fold_version
+           FROM retrieval_experience WHERE id = ?`,
+      )
+      .get(id) as {
+      affect_valence: number | null
+      affect_arousal: number | null
+      affect_captured_at: number | null
+      affect_fold_version: number | null
+    }
+  }
+
+  it('the migration adds nullable columns — a fresh row carries NULLs, not neutrals', () => {
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    expect(affectRow(id)).toEqual({
+      affect_valence: null,
+      affect_arousal: null,
+      affect_captured_at: null,
+      affect_fold_version: null,
+    })
+  })
+
+  it('annotates the sample onto the row', () => {
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    annotateAffectState(store, id, SAMPLE)
+    expect(affectRow(id)).toEqual({
+      affect_valence: -0.4,
+      affect_arousal: 0.6,
+      affect_captured_at: 1_700_000_000_000,
+      affect_fold_version: 1,
+    })
+  })
+
+  it('FIRST write wins — a later annotation cannot move the capture point toward the outcome', () => {
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    annotateAffectState(store, id, SAMPLE)
+    annotateAffectState(store, id, {
+      valence: 0.9,
+      arousal: 0.9,
+      capturedAtMs: SAMPLE.capturedAtMs + 60_000,
+      foldVersion: 1,
+    })
+    expect(affectRow(id).affect_valence).toBe(-0.4)
+    expect(affectRow(id).affect_captured_at).toBe(SAMPLE.capturedAtMs)
+  })
+
+  it('settling the row preserves the annotation (annotate-only, never entangled with outcomes)', () => {
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    annotateAffectState(store, id, SAMPLE)
+    settleRetrievalExperience(store, id, { genAnswer: 'a', judgeScore: 0.8, dropped: false })
+    expect(affectRow(id).affect_valence).toBe(-0.4)
+    expect(
+      (
+        store.db.prepare('SELECT judge_score FROM retrieval_experience WHERE id = ?').get(id) as {
+          judge_score: number
+        }
+      ).judge_score,
+    ).toBe(0.8)
+  })
+
+  it('is fail-safe: id<0, unknown id, and a closed store never throw', () => {
+    expect(() => annotateAffectState(store, -1, SAMPLE)).not.toThrow()
+    expect(() => annotateAffectState(store, 99_999, SAMPLE)).not.toThrow()
+    const dir = mkdtempSync(join(tmpdir(), 'scns-exp-affect-'))
+    const path = join(dir, 'experience.db')
+    const s = openExperienceStore(path)
+    const id = logRetrievalExperience(s, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    s.close()
+    expect(() => annotateAffectState(s, id, SAMPLE)).not.toThrow()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('the migration is idempotent across re-opens and keeps annotated data', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'scns-exp-affect2-'))
+    const path = join(dir, 'experience.db')
+    const s1 = openExperienceStore(path)
+    const id = logRetrievalExperience(s1, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    annotateAffectState(s1, id, SAMPLE)
+    s1.close()
+    const s2 = openExperienceStore(path)
+    const row = s2.db
+      .prepare('SELECT affect_valence FROM retrieval_experience WHERE id = ?')
+      .get(id) as { affect_valence: number | null }
+    expect(row.affect_valence).toBe(-0.4)
+    s2.close()
+    rmSync(dir, { recursive: true, force: true })
   })
 })

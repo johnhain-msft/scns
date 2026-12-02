@@ -275,7 +275,66 @@ function migrateAdditiveColumns(db: Database.Database): void {
     db.exec('ALTER TABLE retrieval_experience ADD COLUMN prompt_origin TEXT')
   if (!cols.has('prompt_origin_rule'))
     db.exec('ALTER TABLE retrieval_experience ADD COLUMN prompt_origin_rule TEXT')
+
+  // #105 — the session's affect state AT THE RETRIEVAL MOMENT (#104 computes it), annotated onto the
+  // row right after creation. Deliberately captured at retrieval, NOT at settle: the validation
+  // question is "does degraded state BEFORE the outcome predict waste?", and a state sampled at settle
+  // time is contaminated by the very outcome it is supposed to predict. NULL on pre-feature rows and
+  // whenever the affect service is off (SCNS_AFFECT unset) — "never recorded", distinct from "neutral".
+  // affect_fold_version stamps which fold produced the numbers so later fold revisions never silently
+  // mix incomparable states in one analysis.
+  if (!cols.has('affect_valence'))
+    db.exec('ALTER TABLE retrieval_experience ADD COLUMN affect_valence REAL')
+  if (!cols.has('affect_arousal'))
+    db.exec('ALTER TABLE retrieval_experience ADD COLUMN affect_arousal REAL')
+  if (!cols.has('affect_captured_at'))
+    db.exec('ALTER TABLE retrieval_experience ADD COLUMN affect_captured_at INTEGER')
+  if (!cols.has('affect_fold_version'))
+    db.exec('ALTER TABLE retrieval_experience ADD COLUMN affect_fold_version INTEGER')
   backfillPromptOrigin(db)
+}
+
+/** The affect-state sample annotated onto a retrieval row (#105). */
+export interface AffectAnnotation {
+  readonly valence: number
+  readonly arousal: number
+  /** When the state was sampled (ms epoch) — the retrieval moment. */
+  readonly capturedAtMs: number
+  readonly foldVersion: number
+}
+
+/**
+ * Annotate the retrieval-moment affect state onto a row created by {@link logRetrievalExperience}.
+ * FIRST WRITE WINS (`affect_valence IS NULL` guard): the earliest sample is the one taken at the
+ * retrieval moment, and a later overwrite would quietly move the capture point toward the outcome.
+ * Annotate-only — never touches outcome or settle fields. FAIL-SAFE; no-op on `id < 0`.
+ */
+export function annotateAffectState(
+  store: ExperienceStore,
+  id: number,
+  annotation: AffectAnnotation,
+): void {
+  if (id < 0) return
+  try {
+    store.db
+      .prepare(
+        `UPDATE retrieval_experience
+            SET affect_valence      = @valence,
+                affect_arousal      = @arousal,
+                affect_captured_at  = @capturedAtMs,
+                affect_fold_version = @foldVersion
+          WHERE id = @id AND affect_valence IS NULL`,
+      )
+      .run({
+        id,
+        valence: annotation.valence,
+        arousal: annotation.arousal,
+        capturedAtMs: annotation.capturedAtMs,
+        foldVersion: annotation.foldVersion,
+      })
+  } catch {
+    /* fail-safe: an annotation must never affect retrieval or settle */
+  }
 }
 
 /**
@@ -575,8 +634,7 @@ export function isFollowupDeferred(
            FROM followup_refusal WHERE experience_id = ?`,
       )
       .get(input.experienceId) as
-      | { attempts: number; last_refused_at: string; turns_at_refusal: number | null }
-      | undefined
+      { attempts: number; last_refused_at: string; turns_at_refusal: number | null } | undefined
     if (!row || row.attempts <= 0) return false
     if (row.turns_at_refusal != null && input.currentTurnCount > row.turns_at_refusal) return false
     const lastMs = Date.parse(row.last_refused_at)

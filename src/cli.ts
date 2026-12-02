@@ -619,8 +619,13 @@ program
     const { retrieveContext } = await import('./memory/retrieval-context.js')
     const { classifyIntent } = await import('./memory/intent.js')
     const { isLearnedEntityQueryEnabled } = await import('./memory/entities/learned-vocab.js')
-    const { openExperienceStore, logRetrievalExperience, countExplorations24h, countSettledByArm } =
-      await import('./memory/experience-store.js')
+    const {
+      openExperienceStore,
+      logRetrievalExperience,
+      countExplorations24h,
+      countSettledByArm,
+      annotateAffectState,
+    } = await import('./memory/experience-store.js')
     // N1 — the REAL human accept/waste emitting surface: a verbatim same-session re-ask settles the
     // prior briefing's EXACT experienceId as `re-asked` (0.2 waste). Additive + fail-safe + no prod flip.
     const { findReaskPriorId } = await import('./memory/reask-detector.js')
@@ -1252,6 +1257,21 @@ program
             // back to the plain hybrid join with SCNS_LIVE_MEMORY_BRIEFING=hybrid (one env var). A
             // self-contained budgeted base search (keyword fallback on error/timeout) keeps this ISOLATED
             // from the working search() path above — a cold embedding-worker spawn never blocks the call.
+            // #105 — the context route annotates the retrieval-moment affect
+            // sample onto the experience row the briefing created. Only
+            // invoked when the affect service (#104, SCNS_AFFECT=1) produced
+            // a snapshot; store side is first-write-wins and fail-safe.
+            annotateAffect: (
+              experienceId: number,
+              annotation: {
+                valence: number
+                arousal: number
+                capturedAtMs: number
+                foldVersion: number
+              },
+            ) => {
+              if (experienceStore) annotateAffectState(experienceStore, experienceId, annotation)
+            },
             briefing: async (
               query: string,
               topK: number,
