@@ -83,6 +83,161 @@ describe('names-paths-sanitizer (issue #67)', () => {
     })
   })
 
+  describe('missed user-path forms (issue #92)', () => {
+    it('detects file:// URLs of home paths — the stack-trace form', () => {
+      const s = createNamesPathsSanitizer()
+      const text = 'at file:///Users/alice/project/src/index.ts:10:5'
+      const d = s.detect(text)
+      expect(types(d)).toEqual(['user-path'])
+      expect(matched(text, d)).toEqual(['file:///Users/alice/project/src/index.ts'])
+      expect(types(s.detect('open file:///home/builder/work/log.txt now'))).toEqual(['user-path'])
+    })
+
+    it('detects doubled-slash path-join output', () => {
+      const s = createNamesPathsSanitizer()
+      const text = 'wrote //Users/alice/secret.txt today'
+      const d = s.detect(text)
+      expect(types(d)).toEqual(['user-path'])
+      expect(matched(text, d)).toEqual(['//Users/alice/secret.txt'])
+    })
+
+    it('detects JSON-escaped forward-slash paths through their full span', () => {
+      const s = createNamesPathsSanitizer()
+      const text = String.raw`{"p":"\/Users\/alice\/repo"}`
+      const d = s.detect(text)
+      expect(types(d)).toEqual(['user-path'])
+      expect(matched(text, d)).toEqual([String.raw`\/Users\/alice\/repo`])
+    })
+
+    it('matches case-insensitively — macOS filesystems are case-insensitive', () => {
+      const s = createNamesPathsSanitizer()
+      expect(types(s.detect('ls /users/alice/documents'))).toEqual(['user-path'])
+      expect(types(s.detect('see /USERS/ALICE/REPO notes'))).toEqual(['user-path'])
+    })
+
+    it('still ignores protocol-relative and non-file scheme URLs', () => {
+      const s = createNamesPathsSanitizer()
+      expect(s.detect('script at //cdn.example.com/lib.js')).toEqual([])
+      expect(s.detect('intranet https://home/dashboard link')).toEqual([])
+    })
+
+    it('documented residual: URL-encoded paths are NOT detected — decode before the pass', () => {
+      const s = createNamesPathsSanitizer()
+      expect(s.detect('q=%2FUsers%2Falice%2Frepo')).toEqual([])
+    })
+
+    it('the #92 pattern changes stay linear on adversarial floods', () => {
+      // PR #89 lesson: every new/changed sanitizer regex gets a flood test —
+      // the second ReDoS (hostname dash flood) was only found AFTER review.
+      const s = createNamesPathsSanitizer()
+      expect(s.detect(String.raw`\/`.repeat(100_000) + ' end')).toEqual([])
+      expect(s.detect('\\'.repeat(200_000) + ' end')).toEqual([])
+      expect(s.detect('file:'.repeat(50_000) + ' end')).toEqual([])
+      expect(s.detect('file:///'.repeat(40_000) + ' end')).toEqual([])
+      expect(s.detect('/'.repeat(200_000) + ' end')).toEqual([])
+      expect(s.detect('//'.repeat(100_000) + 'Users end')).toEqual([])
+      // pathological continuations after a real match stay linear too
+      expect(types(s.detect('/Users/alice' + '/'.repeat(200_000)))).toEqual(['user-path'])
+      expect(types(s.detect('/Users/alice' + String.raw`\/`.repeat(100_000)))).toEqual([
+        'user-path',
+      ])
+      // and the new starts do not cost real matches mid-text
+      const tail = ' then file:///Users/dave/app.ts and ' + String.raw`{"p":"\/Users\/erin\/x"}`
+      expect(types(s.detect('file:'.repeat(50_000) + tail))).toEqual(['user-path', 'user-path'])
+    })
+  })
+
+  describe('waiver-tax exclusions (issue #94)', () => {
+    it('does NOT flag CI and container home dirs — they identify nobody', () => {
+      const s = createNamesPathsSanitizer()
+      expect(s.detect('/home/runner/work/engine/engine/src/cli.ts failed')).toEqual([])
+      expect(s.detect('WORKDIR /home/node')).toEqual([])
+      expect(s.detect('macOS runner at /Users/runner/work/repo/file.ts')).toEqual([])
+    })
+
+    it('still flags usernames that merely start with a carve-out name', () => {
+      const s = createNamesPathsSanitizer()
+      expect(types(s.detect('data in /home/nodejs/app'))).toEqual(['user-path'])
+      expect(types(s.detect('deploy user /home/runner-prod/x'))).toEqual(['user-path'])
+    })
+
+    it('does NOT flag quoted shallow web routes', () => {
+      const s = createNamesPathsSanitizer()
+      expect(s.detect('router.get("/home/dashboard")')).toEqual([])
+      expect(s.detect('<a href="/home/settings">Settings</a>')).toEqual([])
+      expect(s.detect('navigate(`/users/42`)')).toEqual([])
+      expect(s.detect("app.post('/users/sync')")).toEqual([])
+    })
+
+    it('still flags quoted real home paths — depth, env assignment, or a path-taking call', () => {
+      const s = createNamesPathsSanitizer()
+      expect(types(s.detect('fs.readFile("/home/alice/data.json")'))).toEqual(['user-path'])
+      expect(types(s.detect('HOME="/home/alice" in the env dump'))).toEqual(['user-path'])
+      expect(types(s.detect('"HOME": "/home/alice"'))).toEqual(['user-path'])
+      expect(types(s.detect('os.chdir("/home/alice")'))).toEqual(['user-path'])
+      expect(types(s.detect('cwd was /home/alice at the time'))).toEqual(['user-path'])
+    })
+
+    it('does NOT flag uppercase retina asset names', () => {
+      const s = createNamesPathsSanitizer()
+      expect(s.detect('added ICON@2X.PNG and Logo@3x.Png')).toEqual([])
+    })
+
+    it('documented residual: a ccTLD .md email is NOT detected (extension-list gap)', () => {
+      const s = createNamesPathsSanitizer()
+      expect(s.detect('mail user@corpmail.md for access')).toEqual([])
+    })
+  })
+
+  describe('span-helper hardening (issue #94)', () => {
+    it('mergeDetections drops zero- and negative-length spans', () => {
+      expect(mergeDetections([{ index: 3, length: 0 }], [{ index: 5, length: 2 }])).toEqual([
+        { index: 5, length: 2 },
+      ])
+      expect(mergeDetections([{ index: 3, length: -2 }])).toEqual([])
+    })
+
+    it('redactDetections throws on unsorted, overlapping, empty, or out-of-bounds spans', () => {
+      const text = '0123456789'
+      expect(() =>
+        redactDetections(text, [
+          { index: 4, length: 2 },
+          { index: 0, length: 2 },
+        ]),
+      ).toThrow(RangeError)
+      expect(() =>
+        redactDetections(text, [
+          { index: 0, length: 4 },
+          { index: 2, length: 4 },
+        ]),
+      ).toThrow(RangeError)
+      expect(() => redactDetections(text, [{ index: 3, length: 0 }])).toThrow(RangeError)
+      expect(() => redactDetections(text, [{ index: 8, length: 5 }])).toThrow(RangeError)
+      // a valid list still redacts
+      expect(
+        redactDetections(
+          text,
+          [
+            { index: 0, length: 2 },
+            { index: 4, length: 2 },
+          ],
+          '[X]',
+        ),
+      ).toBe('[X]23[X]6789')
+    })
+
+    it('sanitize is idempotent — a second pass changes nothing', () => {
+      const s = createNamesPathsSanitizer()
+      const text = [
+        'mail bob@example.com from /Users/bob/notes on nas.local',
+        'file:///home/carol/app.ts and ' + String.raw`{"p":"\/Users\/dave\/x"}` + ' at 192.168.1.4',
+        'router.get("/home/dashboard") stays, HOME="/home/erin" goes',
+      ].join('\n')
+      const once = s.sanitize(text)
+      expect(s.sanitize(once)).toBe(once)
+    })
+  })
+
   describe('hostnames and local network names', () => {
     it('detects mDNS and local-domain hostnames', () => {
       const s = createNamesPathsSanitizer()
@@ -231,6 +386,9 @@ describe('names-paths-sanitizer (issue #67)', () => {
       expect(s.contains('/Users/carol/x')).toBe(true)
       expect(s.contains('src/cli.ts only')).toBe(false)
       expect(s.contains('')).toBe(false)
+      // suppressions apply to contains() too — a contains() hit detect()
+      // cannot see would wedge a gate that renders detections for review
+      expect(s.contains('router.get("/home/dashboard")')).toBe(false)
     })
   })
 
