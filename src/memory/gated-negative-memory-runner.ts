@@ -338,7 +338,7 @@ export async function runGatedNegativeMemoryApplyLive(
 
   // Eligible "don't" rules — SAME source the blind/shadow paths use. Map rule
   // text → its source memory so only ADOPTED rules get marked applied.
-  const { eligible, rules } = deriveEligibleRules(deps.vault, {
+  const { eligible, rules, suppressedRules } = deriveEligibleRules(deps.vault, {
     ...(deps.minConfidence !== undefined ? { minConfidence: deps.minConfidence } : {}),
     ...(deps.allowUnjudged !== undefined ? { allowUnjudged: deps.allowUnjudged } : {}),
   })
@@ -354,7 +354,9 @@ export async function runGatedNegativeMemoryApplyLive(
   // once the first apply creates it — issue #66), not an error: baseline = [].
   // Deliberate mid-migration consequence: rules still projected only in the
   // LEGACY tracked file are not grandfathered — they re-pass the gate like any
-  // other candidate. The vault copy is untouched either way.
+  // other candidate, and until adopted (or critic-retired) they keep force
+  // from the legacy file, which the rule-level migration leaves in place for
+  // exactly that reason (issue #90). The vault copy is untouched either way.
   const targetPath = join(resolve(deps.projectRoot), TARGET_FILE)
   const currentRules = existsSync(targetPath)
     ? parseManagedBlockRules(readFileSync(targetPath, 'utf-8'))
@@ -383,6 +385,9 @@ export async function runGatedNegativeMemoryApplyLive(
     currentRules,
     valTasks,
     backupDir,
+    // Critic-suppressed rules may leave the legacy block without a managed
+    // copy; gate-rejected ones may not (issue #90).
+    droppableRules: suppressedRules,
     ...(deps.epsilon !== undefined ? { epsilon: deps.epsilon } : {}),
     ...(deps.metric ? { metric: deps.metric } : {}),
   }

@@ -71,6 +71,12 @@ export interface GatedApplyInput {
    * under root.
    */
   readonly backupDir?: string
+  /**
+   * Rule texts explicitly retired from force (critic-suppressed), forwarded
+   * to the legacy-block migration as droppable (issue #90). A gate REJECTION
+   * is not retirement — rejected rules never belong here.
+   */
+  readonly droppableRules?: readonly string[]
 }
 
 /** One accepted candidate, with the scores that cleared the gate. */
@@ -185,9 +191,12 @@ export async function gatedApplyNegativeMemories(
     })
   }
 
-  // The standalone file now reflects the adopted set; strip a legacy block in
-  // .github/copilot-instructions.md when that is loss-free (issue #66).
-  migrateLegacyManagedBlock(root)
+  // The standalone file now reflects the adopted set; excise adopted (and
+  // explicitly retired) rules from a legacy block in
+  // .github/copilot-instructions.md. REJECTED rules stay in force there until
+  // a later run adopts or retires them — rejection is a normal gate outcome,
+  // not a retirement (issues #66/#90).
+  migrateLegacyManagedBlock(root, { droppableRules: input.droppableRules ?? [] })
 
   return {
     targetFile: targetPath,

@@ -42,6 +42,7 @@ describe('negative-memory-applicator', () => {
       confidence?: number
       target?: string
       targetApplied?: boolean
+      criticStatus?: 'keep' | 'suppress' | 'revise'
     } = {},
   ) {
     const id = overrides.id ?? `test-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
@@ -49,6 +50,9 @@ describe('negative-memory-applicator', () => {
     const target = overrides.target ?? 'general'
     const applied = overrides.targetApplied ?? false
     const rule = overrides.dontRule ?? 'Do not mock the thing being tested'
+    const criticLines = overrides.criticStatus
+      ? `criticStatus: ${overrides.criticStatus}\ncriticSource: heuristic\ncriticReviewedAt: 2026-01-02T00:00:00.000Z\n`
+      : ''
 
     const content = `---
 id: ${id}
@@ -58,7 +62,7 @@ target: ${target}
 confidence: ${confidence}
 source: heuristic
 targetApplied: ${applied}
-createdAt: 2026-01-01T00:00:00.000Z
+${criticLines}createdAt: 2026-01-01T00:00:00.000Z
 ---
 Original feedback text`
 
@@ -368,6 +372,38 @@ More content below.`
       )
       expect(content).toContain('Already applied')
       expect(content).toContain('New one')
+    })
+  })
+
+  describe('legacy migration with suppressed rules (issue #90)', () => {
+    it('drops critic-suppressed legacy rules, keeps unknown ones, migrates adopted ones', () => {
+      const vault = createVault({ rootDir: vaultDir })
+      seedMemory(vault, { id: 'm-adopted', dontRule: 'adopted rule' })
+      seedMemory(vault, { id: 'm-retired', dontRule: 'retired rule', criticStatus: 'suppress' })
+
+      const legacyPath = join(projectDir, '.github', 'copilot-instructions.md')
+      writeFileSync(
+        legacyPath,
+        `${BLOCK_START}\n## Things to AVOID (learned from experience)\n\n` +
+          `- adopted rule\n- retired rule\n- rule from nowhere\n${BLOCK_END}\n`,
+        'utf-8',
+      )
+
+      const result = applyNegativeMemories({
+        vault,
+        projectRoot: projectDir,
+        allowUnjudged: true,
+      })
+      expect(result.appliedCount).toBe(1)
+      expect(result.suppressedByCriticCount).toBe(1)
+
+      const legacy = readFileSync(legacyPath, 'utf-8')
+      // migrated to the managed file
+      expect(legacy).not.toContain('- adopted rule')
+      // explicitly retired by the critic → allowed to leave force
+      expect(legacy).not.toContain('- retired rule')
+      // unknown provenance → keeps force in the legacy file (loss-free)
+      expect(legacy).toContain('- rule from nowhere')
     })
   })
 })
