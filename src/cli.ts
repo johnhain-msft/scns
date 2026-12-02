@@ -6427,6 +6427,141 @@ program
     }
   })
 
+// ── scns contribute (#68) — human-only sanitize-and-propose path ─────
+// A change born on a private home reaches upstream only through a person:
+// rebase onto upstream/main in a scratch worktree, run the secret +
+// names-and-paths sanitizers over the full diff and PR text (every hit
+// blocks until edited away or individually waived), enforce the path
+// allowlist, then push to the human's public fork and open the upstream
+// PR under their own gh account. Never schedulable: waive/propose require
+// an interactive terminal; only --dry-run works piped.
+program
+  .command('contribute')
+  .argument('<ref>', 'home branch name, or home PR number')
+  .description('sanitize a home branch and propose it upstream (human-only)')
+  .option('--dry-run', 'show the hits and sanitized diff, then stop — nothing leaves the machine')
+  .option('--title <title>', 'upstream PR title (a home PR number brings its own)')
+  .option('--body <body>', 'upstream PR body')
+  .option('--fork-remote <name>', 'remote pointing at your public fork of upstream', 'fork')
+  .action(
+    async (
+      ref: string,
+      opts: { dryRun?: boolean; title?: string; body?: string; forkRemote: string },
+    ) => {
+      const dryRun = opts.dryRun ?? false
+      // Structural human-only guard: the waive and propose stages exist only
+      // at a terminal a person is sitting at. A daemon piping "y" is exactly
+      // what this refuses; --dry-run (which cannot leak) stays scriptable.
+      if (!dryRun && (!process.stdin.isTTY || !process.stdout.isTTY)) {
+        console.error(
+          'refused: contribute is human-only — run it from an interactive terminal ' +
+            '(--dry-run works anywhere and never leaves the machine)',
+        )
+        process.exitCode = 1
+        return
+      }
+
+      const { runContribute } = await import('./cli/contribute.js')
+      const { createLinePrompt } = await import('./cli/line-prompt.js')
+      const { execFile: execFileCb } = await import('node:child_process')
+      const { promisify: promisifyFn } = await import('node:util')
+      const { mkdtempSync, rmSync } = await import('node:fs')
+      const { tmpdir } = await import('node:os')
+      const execFileP = promisifyFn(execFileCb)
+
+      const run = async (
+        file: 'git' | 'gh',
+        args: readonly string[],
+        runOpts?: { cwd?: string },
+      ): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
+        try {
+          const { stdout, stderr } = await execFileP(file, [...args], {
+            ...(runOpts?.cwd !== undefined ? { cwd: runOpts.cwd } : {}),
+            windowsHide: true,
+            // A full engine diff can be large; the default 1 MB cap would
+            // turn a big (legitimate) contribution into a spurious failure.
+            maxBuffer: 64 * 1024 * 1024,
+          })
+          return { ok: true, stdout, stderr }
+        } catch (err) {
+          const e = err as { stdout?: string; stderr?: string; message?: string }
+          return { ok: false, stdout: e.stdout ?? '', stderr: e.stderr ?? e.message ?? String(err) }
+        }
+      }
+
+      // Names-and-paths context: the account's other repos (identifying) and
+      // the registry's project rows. Both best-effort — a missing source
+      // narrows detection and says so, it never blocks the run.
+      const accountRepos: string[] = []
+      const ghRepos = await run('gh', ['api', '--paginate', 'user/repos', '--jq', '.[].full_name'])
+      if (ghRepos.ok) {
+        accountRepos.push(...ghRepos.stdout.split('\n').filter((l) => l.trim() !== ''))
+      } else {
+        console.error(
+          'warning: could not list your repositories (gh api failed) — ' +
+            'account-repo detection is off for this run',
+        )
+      }
+      const projectNames: string[] = []
+      const projectRoots: string[] = []
+      try {
+        const { readRegistryTargets } = await import('./cli/meta-supervision.js')
+        const rows = readRegistryTargets(join(resolveScnsHome(), '.scns', 'meta-broker.db')) ?? []
+        for (const row of rows) {
+          if (row.projectId === 'global') continue
+          if (row.projectId.trim() !== '') projectNames.push(row.projectId)
+          if (row.projectRoot.trim() !== '' && /^([A-Za-z]:[\\/]|\/)/.test(row.projectRoot)) {
+            projectRoots.push(row.projectRoot)
+          }
+        }
+      } catch {
+        console.error(
+          'warning: could not read the meta registry — project-name detection is off for this run',
+        )
+      }
+
+      const scratchDir = mkdtempSync(join(tmpdir(), 'scns-contribute-'))
+      const prompt = createLinePrompt({ input: process.stdin, output: process.stdout })
+      try {
+        const result = await runContribute(
+          {
+            cwd: process.cwd(),
+            ref,
+            dryRun,
+            title: opts.title,
+            body: opts.body,
+            forkRemote: opts.forkRemote,
+            scratchDir,
+            namesPathsContext: { accountRepos, projectNames, projectRoots },
+          },
+          { run, ask: (q) => prompt.ask(q) },
+        )
+
+        console.log('contribute:')
+        for (const step of result.steps) console.log(`  - ${step}`)
+        if (result.hits.length > 0) {
+          console.log(`\nblocking hits (${result.hits.length}):`)
+          for (const hit of result.hits) {
+            console.log(`  [${hit.source}:${hit.line}] ${hit.type}: "${hit.excerpt}"`)
+          }
+        }
+        if (dryRun && result.sanitizedDiff !== null) {
+          console.log('\nsanitized diff preview:')
+          console.log(result.sanitizedDiff)
+        }
+        if (!result.ok) {
+          console.error(`\nrefused: ${result.refusal}`)
+          process.exitCode = 1
+          return
+        }
+        if (result.proposedUrl) console.log(`\nproposed upstream: ${result.proposedUrl}`)
+      } finally {
+        prompt.close()
+        rmSync(scratchDir, { recursive: true, force: true })
+      }
+    },
+  )
+
 // ── External health-watchdog (Gap 3) ─────────────────────────────────
 // A SEPARATE process from the broker, so it can catch event-loop hangs
 // the in-process self-heal cannot. Polls /api/health and restarts the
