@@ -31,6 +31,7 @@ walks through the architecture, the retrieval math, and the learning loop in 16 
 - [How it works](#how-it-works)
 - [Why you'd want it](#why-youd-want-it)
 - [Safety: what SCNS will not do unless you ask](#safety-what-scns-will-not-do-unless-you-ask)
+- [Two tiers: plain clone, or a private home](#two-tiers-plain-clone-or-a-private-home) — install, update, contribute
 - [Install (Windows)](#install-windows)
 - [Install with an agent](#install-with-an-agent) — paste-into-a-reasoning-model prompt
 - [Install (macOS / Linux)](#install-macos--linux)
@@ -352,10 +353,12 @@ You do not have to take this on faith. `doctor` reports the posture directly:
 
 If you enable any of them, that line turns into a `[WARN]` naming exactly which ones.
 
-If you do opt in, the design for keeping a self-improving install's artifacts off the
+If you do opt in, the machinery for keeping a self-improving install's artifacts off the
 public upstream — a private home repository per install, updates merging down, deliberate
-human contributions going up — is in
-[docs/plans/public-private-split.md](docs/plans/public-private-split.md).
+human contributions going up — is built in: see
+[Two tiers: plain clone, or a private home](#two-tiers-plain-clone-or-a-private-home)
+below (design rationale in
+[docs/plans/public-private-split.md](docs/plans/public-private-split.md)).
 
 Two more things:
 
@@ -364,6 +367,105 @@ Two more things:
 - **`BROKER_TOKEN` is optional but recommended.** Setting it requires a bearer token on
   every broker route except `/health*` and `/api/hooks/*`. On a shared or managed machine,
   set it.
+
+---
+
+## Two tiers: plain clone, or a private home
+
+This repository is the **engine**. There are exactly two ways to run it, and the first
+one is complete on its own.
+
+### Tier 1 — plain clone (the default; a pure consumer)
+
+Clone, build, install, register your repos — the install sections below. That's it:
+
+- **Everything outward stays off.** The unattended writers are opt-in (see
+  [Safety](#safety-what-scns-will-not-do-unless-you-ask)), and the ones that file issues
+  refuse to run with no write target configured rather than guessing one.
+- **Updates are `git pull`** (then `npm ci --include=dev && npm run build`), or
+  equivalently `node dist/cli.js update`, which wraps exactly that plus a service
+  restart and works the same on both tiers.
+- **Declining the second tier costs nothing.** Memory, retrieval, context injection,
+  child brokers, teams — the whole utility layer — run entirely on this tier.
+
+### Tier 2 — the private home (opt-in self-improvement)
+
+A self-improving install generates artifacts: `scns/auto/*` branches, self-filed issues,
+learned guardrails. Those carry machine-local and private-project context, and they must
+never land on the public repository you cloned. So every install that opts in gets a
+**private home repository** of its own:
+
+```bash
+node dist/cli.js home setup              # home named <your-login>/<clone-dir-name>
+node dist/cli.js home setup --repo owner/name   # or name it yourself
+```
+
+One idempotent pass (safe to re-run on a half-converted clone) that:
+
+1. verifies `gh` is authenticated and the work tree is clean;
+2. creates the home as a **private** repository under your account — or adopts an
+   existing one, refusing anything public or not owned by you;
+3. re-points remotes: the public repo becomes `upstream` (fetch-only, where updates
+   come from), the home becomes `origin` (the one write surface — every GitHub writer
+   in the codebase acts on `origin` and nothing else);
+4. seeds the home with `main` (a one-time push carrying the pre-push guard's logged
+   escape hatch; the guard stays armed for everything else) and pins `gh repo
+   set-default` to the home;
+5. records the target graph in the meta registry: updates merge down from `upstream`,
+   writes go to the home. `doctor` verifies this graph from then on and **fails any
+   configuration whose write target is its own upstream** — even if you own it.
+
+The home is a detached private mirror, deliberately **not** a GitHub fork: a fork of a
+public repository can never be made private.
+
+### Updating a home install
+
+```bash
+node dist/cli.js update
+```
+
+Fetches `upstream`, merges `upstream/main` onto your `main`, then
+`npm ci --include=dev`, `npm run build`, and restarts the installed services. It
+refuses on a dirty tree or off `main`, stops with guidance on a genuine merge conflict
+(never resolves one silently), and **never pushes** — publishing your home's `main`
+stays an explicit human `git push`. `--no-restart` and `--rebuild` cover the edges;
+on a plain clone the same command simply updates from `origin`.
+
+### Contributing a change back upstream
+
+A change born on a private home reaches the public upstream only through a person:
+
+```bash
+node dist/cli.js contribute <branch|pr-number> --title "..."   # or --dry-run first
+```
+
+The command rebases your branch onto `upstream/main` in a scratch worktree, then puts
+three gates between your home and the public repo:
+
+- **Sanitizers.** The secret pass (keys, tokens, connection strings) and the
+  names-and-paths pass (home-directory paths, hostnames, emails, your other repository
+  names, registered project names) run over the full diff *and* the proposed PR text.
+  Every hit blocks until you edit it out of the branch or waive it at the prompt —
+  per hit, no bulk override, every waive recorded in the output.
+- **A path allowlist.** Engine surfaces (`src/`, `test/`, `docs/`, `scripts/`,
+  `.github/`, `config/`, `native/`, `dashboard/`, named root manifests) may go
+  upstream; evidence artifacts, probe output, and instance files are refused **by
+  path, regardless of content**.
+- **A human.** The waive and propose stages refuse to run without an interactive
+  terminal; only `--dry-run` (which shows the hits and the sanitized diff, then stops
+  before anything leaves the machine) works piped. The push goes to **your public fork**
+  of upstream (a `fork` remote you add once), and the PR opens under your own `gh`
+  account.
+
+### Migrating an existing install
+
+- **A plain clone that never opted in needs no action** — it is already the end state
+  for its choice, and `git pull` keeps working.
+- **Opting in later** is just running `home setup` on the clone you already have.
+- **Installs that predate the no-default-target change** (writers once defaulted to the
+  public upstream): after updating, those writers refuse until given a target, and
+  `doctor` names exactly what to set — `SCNS_SELF_ISSUE_REPO`, the registry row, or
+  simply running `home setup`.
 
 ---
 
@@ -780,6 +882,14 @@ target repository must be one the authenticated `gh` account owns. A missing,
 foreign, or unverifiable target is a `[FAIL]` — a misdirected writer would push
 branches or file issues on somebody else's repository, most likely the public
 upstream this install was cloned from. With everything off it stays `[info]`.
+
+The same check also verifies the **target graph** the meta registry declares: each
+broker row records where updates merge down from (`upstream`) and where that broker
+writes (its write target), with the reserved `global` row covering the singleton.
+Any row whose write target **is its own upstream** fails — ownership alone would
+bless a maintainer's daemons writing to the public repo, so upstream is fetch-only
+by rule, never a write target. `home setup` records this graph for you (see
+[Two tiers](#two-tiers-plain-clone-or-a-private-home)).
 
 The last three are *durability* checks, and they ask a different question from the rest.
 Everything above them asks "is it up now?"; they ask "will anything bring it back?" —

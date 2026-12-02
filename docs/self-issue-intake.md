@@ -7,11 +7,21 @@
 ## 1. How a child broker ingests GitHub issues (the recipe that exists today)
 
 The `self-issue-ingest` scheduled task (`src/cli.ts`, handler registered per broker) pulls
-open issues from the repo resolved by `resolveSelfIssueRepo` (`src/brain/self-issue-source.ts`):
-`SCNS_SELF_ISSUE_REPO` env wins; a meta-child with no explicit repo derives the repo from
-its own project's origin remote; the singleton with no explicit repo REFUSES to ingest
-(#58 — there is no default target, because the historical hardcoded default pointed every
-install at the public upstream repo).
+open issues from the repo resolved by `resolveSelfIssueRepo` (`src/brain/self-issue-source.ts`),
+in order: `SCNS_SELF_ISSUE_REPO` env wins; a meta-child with no explicit repo derives the
+repo from its own project's origin remote; the singleton with no explicit repo falls back
+to the meta registry's reserved `global` row (its declared write target, recorded by
+`home setup`); with none of those, it REFUSES to ingest (#58 — there is no default
+target, because the historical hardcoded default pointed every install at the public
+upstream repo).
+
+**The target graph (public/private split).** Registry rows declare two repos per broker:
+`upstream` (where updates merge down from; fetch-only) and the write target (where
+branches, PRs, and issues go — a home install's private home). `doctor`'s
+`unattended-target-repo` check fails any row whose write target is its own upstream,
+even when the authenticated account owns it: upstream is never a write target, which is
+what keeps a self-improving install's artifacts off the public repo structurally rather
+than by habit.
 
 **Allowlist gate.** A child ingests ONLY issues carrying at least one label from its
 `SCNS_SELF_ISSUE_LABELS` allowlist (comma-separated env). The Cosmere child's allowlist is
