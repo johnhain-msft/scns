@@ -121,6 +121,55 @@ describe('managed-instructions (issue #66)', () => {
     })
   })
 
+  describe('migrateLegacyManagedBlock — rule-level loss-free strip (issue #90)', () => {
+    const block = (...rules: string[]) =>
+      `${BLOCK_START}\n## Things to AVOID (learned from experience)\n\n${rules
+        .map((r) => `- ${r}`)
+        .join('\n')}\n${BLOCK_END}`
+
+    it('excises only the rules the managed file holds; the rest keep force in legacy', () => {
+      const p = writeLegacy(`# Upstream\n\n${block('rule alpha', 'rule beta', 'rule gamma')}\n`)
+      writeManaged(MANAGED_INSTRUCTIONS_HEADER + block('rule alpha') + '\n')
+      expect(migrateLegacyManagedBlock(root)).toBe(true)
+      const after = readFileSync(p, 'utf-8')
+      expect(after).not.toContain('- rule alpha')
+      expect(after).toContain('- rule beta')
+      expect(after).toContain('- rule gamma')
+      expect(after).toContain('## Things to AVOID')
+      expect(after).toContain(BLOCK_START)
+
+      // once every remaining rule is covered, the whole block strips
+      writeManaged(MANAGED_INSTRUCTIONS_HEADER + block('rule beta', 'rule gamma') + '\n')
+      expect(migrateLegacyManagedBlock(root)).toBe(true)
+      expect(readFileSync(p, 'utf-8')).not.toContain(BLOCK_START)
+      expect(readFileSync(p, 'utf-8')).toContain('# Upstream')
+    })
+
+    it('a managed block holding only DIFFERENT rules no longer strips the legacy block', () => {
+      // The file-level predecessor stripped here — the #90 failure: a gated
+      // run adopting 1 unrelated rule removed every legacy rule from force.
+      const p = writeLegacy(`${RULE_BLOCK}\n`)
+      writeManaged(MANAGED_INSTRUCTIONS_HEADER + block('some unrelated adopted rule') + '\n')
+      expect(migrateLegacyManagedBlock(root)).toBe(false)
+      expect(readFileSync(p, 'utf-8')).toContain('never do the thing')
+    })
+
+    it('droppableRules count as covered — explicit retirement may leave legacy', () => {
+      writeLegacy(`${block('kept rule', 'suppressed rule')}\n`)
+      writeManaged(MANAGED_INSTRUCTIONS_HEADER + block('kept rule') + '\n')
+      expect(migrateLegacyManagedBlock(root, { droppableRules: ['suppressed rule'] })).toBe(true)
+      // full coverage + block-only file → unlinked, same as before
+      expect(existsSync(legacyInstructionsPath(root))).toBe(false)
+    })
+
+    it('never strips a non-empty block that has no parseable bullets', () => {
+      const p = writeLegacy(`${BLOCK_START}\nhand-written guidance, not a bullet\n${BLOCK_END}\n`)
+      writeManaged(MANAGED_INSTRUCTIONS_HEADER + RULE_BLOCK + '\n')
+      expect(migrateLegacyManagedBlock(root)).toBe(false)
+      expect(readFileSync(p, 'utf-8')).toContain('hand-written guidance')
+    })
+  })
+
   describe('applyNegativeMemories end-to-end (acceptance: git status stays clean)', () => {
     function seedVaultWithRule(vaultDir: string) {
       const vault = createVault({ rootDir: vaultDir })

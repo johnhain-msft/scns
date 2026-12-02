@@ -113,6 +113,13 @@ export interface EligibleRulesResult {
   readonly skippedCount: number
   readonly suppressedByCriticCount: number
   readonly pendingReviewCount: number
+  /**
+   * Rule texts of critic-SUPPRESSED memories (original and revised spellings,
+   * either may be the one projected into an instructions block): the rules
+   * explicitly retired from force, fed to the legacy-block migration as
+   * droppable (issue #90).
+   */
+  readonly suppressedRules: readonly string[]
 }
 
 /**
@@ -262,6 +269,7 @@ export function deriveEligibleRules(
   const allMemories = store.list({ limit: NEGATIVE_MEMORY_SCAN_LIMIT })
 
   const eligible: NegativeMemory[] = []
+  const suppressedRules: string[] = []
   let skippedCount = 0
   let suppressedByCriticCount = 0
   let pendingReviewCount = 0
@@ -276,6 +284,8 @@ export function deriveEligibleRules(
         break
       case 'suppressed-by-critic':
         suppressedByCriticCount++
+        suppressedRules.push(mem.dontRule)
+        if (mem.criticVerdict?.revisedRule) suppressedRules.push(mem.criticVerdict.revisedRule)
         break
       case 'pending-review':
         pendingReviewCount++
@@ -290,7 +300,14 @@ export function deriveEligibleRules(
     return m.dontRule
   })
 
-  return { eligible, rules, skippedCount, suppressedByCriticCount, pendingReviewCount }
+  return {
+    eligible,
+    rules,
+    skippedCount,
+    suppressedByCriticCount,
+    pendingReviewCount,
+    suppressedRules,
+  }
 }
 
 // ── Main applicator ──────────────────────────────────────────────────────────
@@ -307,8 +324,14 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
   const errors: string[] = []
   const targetPath = managedInstructionsPath(projectRoot)
 
-  const { eligible, rules, skippedCount, suppressedByCriticCount, pendingReviewCount } =
-    deriveEligibleRules(vault, { minConfidence, allowUnjudged })
+  const {
+    eligible,
+    rules,
+    skippedCount,
+    suppressedByCriticCount,
+    pendingReviewCount,
+    suppressedRules,
+  } = deriveEligibleRules(vault, { minConfidence, allowUnjudged })
 
   if (eligible.length === 0) {
     // Phase 13.12.34 — refuse to erase a non-empty existing block.
@@ -382,7 +405,7 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
     // now-suppressed rules disappear). Only reached when the file has no
     // existing block or the existing block was already empty.
     rewriteEmptyBlock(targetPath)
-    migrateLegacyManagedBlock(projectRoot)
+    migrateLegacyManagedBlock(projectRoot, { droppableRules: suppressedRules })
     return {
       appliedCount: 0,
       skippedCount,
@@ -422,9 +445,11 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
   }
   writeFileSync(targetPath, finalContent, 'utf-8')
 
-  // The standalone file now holds a non-empty block, so a legacy block in
-  // .github/copilot-instructions.md is safe to strip (issue #66 migration).
-  migrateLegacyManagedBlock(projectRoot)
+  // The standalone file now holds the eligible rules — excise their legacy
+  // copies (plus any critic-suppressed stragglers) from
+  // .github/copilot-instructions.md; anything else in the legacy block keeps
+  // force there (issues #66/#90).
+  migrateLegacyManagedBlock(projectRoot, { droppableRules: suppressedRules })
 
   log.info(
     {

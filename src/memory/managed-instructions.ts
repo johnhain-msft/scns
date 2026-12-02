@@ -9,10 +9,11 @@
  * (gitignored): Copilot auto-loads `.github/instructions/*.instructions.md`,
  * so agents still see the rules, while the tracked file stays upstream's.
  *
- * Migration is handled here too: once the standalone file holds a non-empty
- * block, the legacy block is stripped out of `.github/copilot-instructions.md`.
- * The strip NEVER runs while the legacy block is the only copy of the rules —
- * the Phase 13.12.34 "never erase guardrails" invariant extends across the
+ * Migration is handled here too, judged RULE BY RULE (issue #90): a legacy
+ * rule leaves `.github/copilot-instructions.md` only once the standalone file
+ * holds it, or once the caller marks it explicitly retired (droppable). The
+ * strip NEVER removes a rule that would thereby leave force everywhere — the
+ * Phase 13.12.34 "never erase guardrails" invariant extends across the
  * relocation.
  */
 
@@ -87,6 +88,23 @@ export function fileHasNonEmptyBlock(filePath: string): boolean {
   return inner !== null && inner.length > 0
 }
 
+/**
+ * The `- rule` bullet texts inside a managed-block inner, trimmed. Non-bullet
+ * lines (the block heading) are not rules. This is the lowest-level home of
+ * bullet parsing — the applicator-side parsers sit above this module in the
+ * import graph and cannot be reused here.
+ */
+export function parseBlockRules(inner: string): string[] {
+  const rules: string[] = []
+  for (const raw of inner.split('\n')) {
+    const line = raw.trim()
+    if (!line.startsWith('- ')) continue
+    const rule = line.slice(2).trim()
+    if (rule.length > 0) rules.push(rule)
+  }
+  return rules
+}
+
 // ── Legacy strip / migration ─────────────────────────────────────────────────
 
 /**
@@ -121,22 +139,85 @@ export function stripLegacyManagedBlock(projectRoot: string): boolean {
   return true
 }
 
+export interface MigrateLegacyOptions {
+  /**
+   * Rule texts ALLOWED to leave force without a managed-file copy — rules the
+   * critic explicitly suppressed (or that were otherwise retired on purpose).
+   * The migration treats them as covered. Default: none.
+   */
+  readonly droppableRules?: readonly string[]
+}
+
+/** Excise only the covered bullet lines from the legacy block, byte-preserving
+ *  everything else (heading, uncovered bullets, surrounding upstream text). */
+function excludeCoveredLegacyRules(
+  legacyPath: string,
+  content: string,
+  covered: (rule: string) => boolean,
+): boolean {
+  const bounds = blockBounds(content)
+  if (!bounds) return false
+  const block = content.slice(bounds.start, bounds.end)
+  const pruned = block
+    .split('\n')
+    .filter((line) => {
+      const trimmed = line.trim()
+      return !trimmed.startsWith('- ') || !covered(trimmed.slice(2).trim())
+    })
+    .join('\n')
+  if (pruned === block) return false
+  writeFileSync(
+    legacyPath,
+    content.slice(0, bounds.start) + pruned + content.slice(bounds.end),
+    'utf-8',
+  )
+  return true
+}
+
 /**
- * Strip the legacy block IFF doing so cannot lose rules:
- *   - the legacy block is empty (nothing to lose), or
- *   - the standalone managed file already holds a non-empty block (the rules
- *     live at the new location).
- * Otherwise leaves the legacy file alone — the next successful apply writes
- * the standalone file and the strip happens then.
+ * Strip the legacy block IFF doing so cannot lose rules — judged RULE BY RULE
+ * (issue #90), not file by file:
+ *   - a legacy rule is "covered" when the standalone managed file holds the
+ *     same text, or when the caller lists it in `droppableRules` (explicitly
+ *     retired, e.g. critic-suppressed);
+ *   - empty legacy block, or every rule covered → the whole block is stripped;
+ *   - some rules covered → only those bullet lines are excised; the rest keep
+ *     force from the legacy file until adopted or explicitly retired;
+ *   - nothing covered (or the block holds hand-edited non-bullet prose) → the
+ *     file is left alone.
+ *
+ * The file-level predecessor stripped whenever the managed file held ANY
+ * non-empty block — so a gated run that adopted 1 of N legacy rules (rejection
+ * is a normal gate outcome, not a retirement) silently removed the other N−1
+ * from force in both auto-loaded files at once.
+ *
+ * Returns whether the legacy file changed on disk.
  */
-export function migrateLegacyManagedBlock(projectRoot: string): boolean {
+export function migrateLegacyManagedBlock(
+  projectRoot: string,
+  options?: MigrateLegacyOptions,
+): boolean {
   const legacyPath = legacyInstructionsPath(projectRoot)
   if (!existsSync(legacyPath)) return false
-  const legacyInner = managedBlockInner(readFileSync(legacyPath, 'utf-8'))
+  const content = readFileSync(legacyPath, 'utf-8')
+  const legacyInner = managedBlockInner(content)
   if (legacyInner === null) return false
+  if (legacyInner.length === 0) return stripLegacyManagedBlock(projectRoot)
 
-  const safe =
-    legacyInner.length === 0 || fileHasNonEmptyBlock(managedInstructionsPath(projectRoot))
-  if (!safe) return false
-  return stripLegacyManagedBlock(projectRoot)
+  const legacyRules = parseBlockRules(legacyInner)
+  // A non-empty block with no parseable bullets is hand-edited content the
+  // machine cannot vouch for — loss-free beats tidy, leave it alone.
+  if (legacyRules.length === 0) return false
+
+  const managedPath = managedInstructionsPath(projectRoot)
+  const managedRules = new Set(
+    existsSync(managedPath)
+      ? parseBlockRules(managedBlockInner(readFileSync(managedPath, 'utf-8')) ?? '')
+      : [],
+  )
+  const droppable = new Set((options?.droppableRules ?? []).map((r) => r.trim()))
+  const covered = (rule: string): boolean => managedRules.has(rule) || droppable.has(rule)
+
+  if (legacyRules.every(covered)) return stripLegacyManagedBlock(projectRoot)
+  return excludeCoveredLegacyRules(legacyPath, content, covered)
 }

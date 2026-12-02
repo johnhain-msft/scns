@@ -187,6 +187,52 @@ describe('gatedApplyNegativeMemories — mixed batch', () => {
   })
 })
 
+describe('gatedApplyNegativeMemories — populated legacy file (issue #90)', () => {
+  function writeLegacyFixture(rules: readonly string[]): string {
+    const legacyPath = join(root, '.github', 'copilot-instructions.md')
+    const block = `${BLOCK_START}\n## Things to AVOID (learned from experience)\n\n${rules
+      .map((r) => `- ${r}`)
+      .join('\n')}\n${BLOCK_END}`
+    writeFileSync(legacyPath, `# Copilot instructions\n\n${block}\n`, 'utf-8')
+    return legacyPath
+  }
+
+  it('keeps gate-REJECTED legacy rules in force and excises only the adopted one', async () => {
+    // The #90 failure shape: legacy holds N rules, the first gated run adopts
+    // one and rejects the rest. The file-level strip removed all N from the
+    // legacy file; rule-level migration must excise only the adopted rule.
+    const legacyPath = writeLegacyFixture([SAFE_RULE, HARMFUL_RULE])
+
+    const res = await gatedApplyNegativeMemories({
+      projectRoot: root,
+      candidateRules: [SAFE_RULE, HARMFUL_RULE],
+      valTasks,
+    })
+    expect(res.adopted.map((a) => a.rule)).toEqual([SAFE_RULE])
+    expect(res.rejections.map((r) => r.rule)).toEqual([HARMFUL_RULE])
+
+    const legacy = readFileSync(legacyPath, 'utf-8')
+    expect(legacy).not.toContain(`- ${SAFE_RULE}`)
+    expect(legacy).toContain(`- ${HARMFUL_RULE}`)
+    expect(legacy).toContain(BLOCK_START)
+  })
+
+  it('droppableRules let an explicitly retired rule leave; full coverage strips the block', async () => {
+    const legacyPath = writeLegacyFixture([SAFE_RULE, HARMFUL_RULE])
+
+    await gatedApplyNegativeMemories({
+      projectRoot: root,
+      candidateRules: [SAFE_RULE],
+      valTasks,
+      droppableRules: [HARMFUL_RULE],
+    })
+
+    const legacy = readFileSync(legacyPath, 'utf-8')
+    expect(legacy).not.toContain(BLOCK_START)
+    expect(legacy).toContain('# Copilot instructions')
+  })
+})
+
 describe('gatedApplyNegativeMemories — isolation invariant', () => {
   it('assertUnderRoot allows in-root targets and rejects escapes', () => {
     expect(() => assertUnderRoot(join(root, TARGET_FILE), root)).not.toThrow()
