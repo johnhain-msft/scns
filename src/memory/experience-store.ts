@@ -144,8 +144,27 @@ export interface RetrievalExperienceRow {
   readonly tokens: number | null
 }
 
+/** What {@link settleHumanOutcome} tells the optional settle listener. */
+export interface SettledOutcomeNotice {
+  readonly experienceId: number
+  /** The 6-pt gradient value that was written. */
+  readonly value: number
+  readonly conversationId: string | null
+  readonly answerSource: string | null
+}
+
 export interface ExperienceStore {
   readonly db: Database.Database
+  /**
+   * #112 — optional settle listener, fired AFTER a settle actually lands
+   * (first-signal-wins refusals never fire it). The broker wires this to
+   * emit an `affect_input {kind: 'settled-outcome'}` event, which is the
+   * ONE seam that keeps settlements replayable for the affect fold: every
+   * settle path funnels through {@link settleHumanOutcome}. FAIL-SAFE both
+   * ways — a throwing listener never breaks the settle, and a missing one
+   * is the normal CLI/one-shot case.
+   */
+  onSettle?: (notice: SettledOutcomeNotice) => void
   close(): void
 }
 
@@ -551,6 +570,24 @@ export function settleHumanOutcome(
     // refusal record is cleared here — at the ONE seam every settle path flows through — which is
     // what keeps `followup_refusal` bounded by the unsettled frontier rather than by total history.
     clearFollowupRefusal(store, id)
+    // #112 — notify the optional settle listener (the affect_input emitter).
+    // After the label landed, outside its statement, and swallowing any
+    // listener error: a broken listener must never un-succeed a settle.
+    if (store.onSettle) {
+      try {
+        const row = store.db
+          .prepare('SELECT conversation_id FROM retrieval_experience WHERE id = ?')
+          .get(id) as { conversation_id: string | null } | undefined
+        store.onSettle({
+          experienceId: id,
+          value,
+          conversationId: row?.conversation_id ?? null,
+          answerSource: source,
+        })
+      } catch {
+        /* listener errors are the listener's problem */
+      }
+    }
     return true
   } catch {
     return false

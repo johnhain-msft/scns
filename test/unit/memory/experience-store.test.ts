@@ -597,6 +597,60 @@ describe('settleHumanOutcome — Phase D: the human accept-vs-waste write (6-pt 
     expect(settleHumanOutcome(store, 99999, 0.5)).toBe(false)
     store.close()
   })
+
+  // #112 — the settle listener: the ONE seam that makes settlements
+  // replayable for the affect fold (every settle path funnels through
+  // settleHumanOutcome, so one listener covers re-ask, gate, chain,
+  // follow-up reader, and sweep alike).
+  it('fires onSettle exactly once, with the landed value and the row conversation key', () => {
+    const store = openExperienceStore(':memory:')
+    const id = logRetrievalExperience(store, {
+      queryText: 'q',
+      levers: {},
+      retrievedChunkIds: [],
+      conversationId: 'conv-1',
+    })
+    const notices: unknown[] = []
+    store.onSettle = (n) => notices.push(n)
+    expect(settleHumanOutcome(store, id, 0.2, 'human-reask:exact-match')).toBe(true)
+    expect(notices).toEqual([
+      {
+        experienceId: id,
+        value: 0.2,
+        conversationId: 'conv-1',
+        answerSource: 'human-reask:exact-match',
+      },
+    ])
+    // first-signal-wins refusal does NOT fire the listener again
+    expect(settleHumanOutcome(store, id, 1.0)).toBe(false)
+    expect(notices).toHaveLength(1)
+    store.close()
+  })
+
+  it('never fires onSettle for a refused settle (invalid value, missing row)', () => {
+    const store = openExperienceStore(':memory:')
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    let fired = 0
+    store.onSettle = () => fired++
+    expect(settleHumanOutcome(store, id, NaN)).toBe(false)
+    expect(settleHumanOutcome(store, 99999, 0.5)).toBe(false)
+    expect(fired).toBe(0)
+    store.close()
+  })
+
+  it('a throwing listener never un-succeeds the settle', () => {
+    const store = openExperienceStore(':memory:')
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    store.onSettle = () => {
+      throw new Error('listener bug')
+    }
+    expect(settleHumanOutcome(store, id, 0.8)).toBe(true)
+    const r = store.db
+      .prepare('SELECT human_outcome FROM retrieval_experience WHERE id = ?')
+      .get(id) as { human_outcome: number | null }
+    expect(r.human_outcome).toBe(0.8)
+    store.close()
+  })
 })
 
 // ── T005 (Foundational, specs/001-learning-memory-loop) — schema deltas ──────────────────────────
