@@ -45,6 +45,30 @@ describe('extension-template', () => {
       expect(postToolBlock).toContain('resultType === "failure"')
     })
 
+    // ── #107 pre-tool check-in — generated wiring contract ──
+    it('pre-tool check-in is opt-in, interactive-only, consequential-only, neutral', () => {
+      const source = generateExtensionSource(defaultConfig)
+      // its own flag, independent of the recall flag
+      expect(source).toContain('process.env.SCNS_AFFECT_ASK === "1"')
+      const preToolBlock = source.slice(
+        source.indexOf('onPreToolUse: async'),
+        source.indexOf('onPostToolUse: async'),
+      )
+      // interactive only: team mode never asks
+      expect(preToolBlock).toContain('!IS_TEAM_MODE')
+      // consequential tools only
+      expect(preToolBlock).toContain('SCNS_CONSEQUENTIAL_TOOL.test')
+      // the reason is a plain confirmation request with no agent-state
+      // language (same banned list as the recall wrapper contract)
+      const reasonMatch = /result\.reason = "([^"]+)"/.exec(preToolBlock)
+      expect(reasonMatch).not.toBeNull()
+      expect(reasonMatch![1]).not.toMatch(
+        /\b(you are|you're|you seem|failing|struggl|desperat|frustrat|alarm|stuck|panic|stress|pressure|going badly|emergency|consecutive)\b/i,
+      )
+      // still no broker call on the pre-tool path
+      expect(preToolBlock).not.toContain('postBroker(')
+    })
+
     it('includes broker URL in source', () => {
       const source = generateExtensionSource({ brokerUrl: 'http://custom:9999' })
       expect(source).toContain('const BROKER_URL = "http://custom:9999"')
