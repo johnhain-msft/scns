@@ -1837,3 +1837,53 @@ describe('issue #70 — forwardHook captures identity from any invocation', () =
     expect(rt.headers()['Authorization']).toBe('Bearer tok')
   })
 })
+
+describe('P2 — forwardHook extracts the command exit code (structural only)', () => {
+  function runForward(input: unknown): any[] {
+    const sent: any[] = []
+    const source = generateExtensionSource({ brokerUrl: 'http://localhost:3456' })
+    const start = source.indexOf('function forwardHook')
+    const end = source.indexOf('let extensionSessionId')
+    const factory = new Function(
+      'fireAndForget',
+      `let extensionSessionId = null;
+       let extensionCwd = null;
+       ${source.slice(start, end)}
+       return forwardHook;`,
+    )
+    const forwardHook = factory((_path: string, body: any) => sent.push(body))
+    forwardHook('onPostToolUse', input, 'sid-1')
+    return sent
+  }
+
+  it('prefers the structured toolTelemetry metric', () => {
+    const sent = runForward({
+      toolName: 'bash',
+      toolResult: {
+        resultType: 'success',
+        textResultForLlm: 'fail.sh: simulated failure\n<shellId: 1 completed with exit code 2>',
+        toolTelemetry: { metrics: { exit_code: 2 } },
+      },
+    })
+    expect(sent[0].exitCode).toBe(2)
+  })
+
+  it('parses the trailing shellId line as fallback', () => {
+    const sent = runForward({
+      toolName: 'bash',
+      toolResult: {
+        resultType: 'success',
+        textResultForLlm: 'grep: no matches\n<shellId: 3 completed with exit code 1>',
+      },
+    })
+    expect(sent[0].exitCode).toBe(1)
+  })
+
+  it('omits exitCode when nothing structural is available', () => {
+    const sent = runForward({
+      toolName: 'view',
+      toolResult: { resultType: 'success', textResultForLlm: 'file contents' },
+    })
+    expect(sent[0].exitCode).toBeUndefined()
+  })
+})

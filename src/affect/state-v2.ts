@@ -312,6 +312,70 @@ function foldToolOutcome(
   }
 }
 
+/** Expected zero-exit rate for a command class never seen before — lower
+ *  than RATE_SEED on purpose: non-zero exits are ordinary shell life
+ *  (greps with no match, probes, tests meant to fail), so the first one
+ *  should surprise less than a first tool failure does. */
+export const EXIT_RATE_SEED = 0.85
+
+/** Exit-code expectations live in the SAME capped rate maps as tool
+ *  expectations, under a key no host tool name can collide with (tool
+ *  names never contain NUL). Kept out of the tool's own key on purpose:
+ *  `toolExpectation` feeds the #113 recall surprise gate, and a healthy
+ *  bash tool whose COMMANDS fail often must not silently switch recall
+ *  off for genuine bash TOOL failures. */
+const EXIT_RATE_KEY_PREFIX = 'exit\u0000'
+
+/**
+ * P2 — fold one command-level exit code. A bash tool reports SUCCESS even
+ * when the command exits non-zero (verified live: exit 2 → resultType
+ * "success"), so the most common failure experience — a red build, a
+ * failing test — never reaches the tool-outcome appraisal. The exit code
+ * arrives as structural hook metadata and folds as a WEAKER,
+ * expectation-gated reading:
+ *
+ *  - surprise feeds arousal more than valence — a surprising non-zero is
+ *    activating, not (much) unpleasant: John's rule that a failure is not
+ *    necessarily distress;
+ *  - its own rate series habituates at the session's fast alpha, so a
+ *    command that has been failing stops reading as anything at all;
+ *  - a zero exit only settles the expectation (no reading — the tool
+ *    outcome already credited the success);
+ *  - never counted as a tool failure (`counts.failures` stays honest).
+ */
+function foldExitOutcome(state: AffectV2, tool: string, ok: boolean, nowMs: number): AffectV2 {
+  const { session, repo } = state
+  const key = EXIT_RATE_KEY_PREFIX + tool
+  const repoExpected = repo.toolRates.get(key) ?? EXIT_RATE_SEED
+  const expected = session.toolRates.get(key) ?? repoExpected
+  const surprise = Math.abs((ok ? 1 : 0) - clamp01(expected))
+
+  const toolRates = setCapped(
+    new Map(session.toolRates),
+    key,
+    clamp01(expected + FAST_RATE_ALPHA * ((ok ? 1 : 0) - expected)),
+    SESSION_RATES_CAP,
+  )
+  const repoRates = setCapped(
+    new Map(repo.toolRates),
+    key,
+    clamp01(repoExpected + REPO_RATE_ALPHA * ((ok ? 1 : 0) - repoExpected)),
+    REPO_RATES_CAP,
+  )
+  const nextRepo = { ...repo, toolRates: repoRates }
+
+  if (ok) {
+    return { session: { ...session, toolRates }, repo: nextRepo }
+  }
+  const next = step(
+    session,
+    repo,
+    { valence: -0.25 * surprise, arousal: 0.5 * surprise, weight: 0.2 + 0.4 * surprise },
+    nowMs,
+  )
+  return { session: { ...next, toolRates }, repo: nextRepo }
+}
+
 function asString(value: unknown): string | null {
   return typeof value === 'string' ? value : null
 }
@@ -387,14 +451,27 @@ export function foldHookEventV2(
     }
 
     case 'post-tool-use': {
+      // P2 — the command-level exit code, folded FIRST and independently of
+      // the resultType dedup below: the exit code only ever rides the
+      // post-tool-use hook (the listener stream cannot carry it), so it is
+      // not a double-count surface, and in live streams the dedup parks
+      // this branch on plain activity — a reading placed after the guard
+      // would be dead code.
+      const exitCode = asNumber(payload['exitCode'])
+      const base =
+        exitCode !== null && Number.isInteger(exitCode)
+          ? foldExitOutcome(state, asString(payload['tool']) ?? 'unknown', exitCode === 0, nowMs)
+          : state
+      const { session: s, repo: r } = base
+
       const resultType = asString(payload['resultType'])
       if (
         resultType === 'cancellation' ||
         resultType === 'cancelled' ||
         resultType === 'canceled'
       ) {
-        const next = step(session, repo, fixedReading('tool-cancellation')!, nowMs)
-        return { session: { ...next, counts: bumpCounts(session.counts, null) }, repo }
+        const next = step(s, r, fixedReading('tool-cancellation')!, nowMs)
+        return { session: { ...next, counts: bumpCounts(s.counts, null) }, repo: r }
       }
       const outcome =
         resultType === 'success'
@@ -403,11 +480,11 @@ export function foldHookEventV2(
             ? false
             : null
       // Dedup: execution_complete is authoritative once seen (see header).
-      if (outcome !== null && !session.sawExecutionComplete) {
-        return foldToolOutcome(state, asString(payload['tool']) ?? 'unknown', outcome, nowMs, {})
+      if (outcome !== null && !s.sawExecutionComplete) {
+        return foldToolOutcome(base, asString(payload['tool']) ?? 'unknown', outcome, nowMs, {})
       }
-      const next = step(session, repo, fixedReading('activity')!, nowMs)
-      return { session: { ...next, counts: bumpCounts(session.counts, null) }, repo }
+      const next = step(s, r, fixedReading('activity')!, nowMs)
+      return { session: { ...next, counts: bumpCounts(s.counts, null) }, repo: r }
     }
 
     case 'pre-tool-use': {

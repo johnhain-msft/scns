@@ -372,3 +372,50 @@ describe('event-forwarder', () => {
     })
   })
 })
+
+describe('P2 — exit-code extraction (client-side; only a number crosses the wire)', () => {
+  it('reads the structured metrics.exit_code when the telemetry bag carries it', () => {
+    const payload = formatHookPayload('onPostToolUse', {
+      toolName: 'bash',
+      toolResult: {
+        resultType: 'success',
+        textResultForLlm: 'fail.sh: simulated failure\n<shellId: 1 completed with exit code 2>',
+        toolTelemetry: { metrics: { exit_code: 2 } },
+      },
+      timestamp: 1700000000000,
+    })
+    expect(payload.exitCode).toBe(2)
+  })
+
+  it('falls back to the trailing shellId line of the text result', () => {
+    const payload = formatHookPayload('onPostToolUse', {
+      toolName: 'bash',
+      toolResult: {
+        resultType: 'success',
+        textResultForLlm: 'some output\n<shellId: 7 completed with exit code 130>',
+      },
+      timestamp: 1700000000000,
+    })
+    expect(payload.exitCode).toBe(130)
+  })
+
+  it('leaves exitCode absent for non-shell results and junk telemetry', () => {
+    const noShell = formatHookPayload('onPostToolUse', {
+      toolName: 'edit',
+      toolResult: { resultType: 'success', textResultForLlm: 'File edited' },
+      timestamp: 1700000000000,
+    })
+    expect(noShell.exitCode).toBeUndefined()
+
+    const junk = formatHookPayload('onPostToolUse', {
+      toolName: 'bash',
+      toolResult: {
+        resultType: 'success',
+        textResultForLlm: 'output with no marker',
+        toolTelemetry: { metrics: { exit_code: 'two' as unknown as number } },
+      },
+      timestamp: 1700000000000,
+    })
+    expect(junk.exitCode).toBeUndefined()
+  })
+})
