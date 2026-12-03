@@ -892,7 +892,10 @@ async function postBrokerVerbose(path, body) {
 }
 
 async function fireAndForget(path, body) {
-  postBroker(path, body).catch(() => {});
+  // Returns the (error-swallowed) promise so the one caller that must
+  // outlive process teardown — session-end — can await delivery; every
+  // other caller keeps ignoring it, which preserves fire-and-forget.
+  return postBroker(path, body).catch(() => {});
 }`
 }
 
@@ -934,6 +937,7 @@ function generateForwardFunction(): string {
     onSessionEnd: "session-end",
     onPreToolUse: "pre-tool-use",
     onPostToolUse: "post-tool-use",
+    onPostToolUseFailure: "post-tool-use",
     onUserPromptSubmitted: "user-prompt",
     onErrorOccurred: "error",
   };
@@ -942,7 +946,7 @@ function generateForwardFunction(): string {
     ? new Date(input.timestamp).toISOString()
     : new Date().toISOString();
 
-  fireAndForget("/api/hooks/" + event, {
+  return fireAndForget("/api/hooks/" + event, {
     event,
     sessionId,
     timestamp,
@@ -963,7 +967,12 @@ function generateForwardFunction(): string {
       // extension.
       errorContext: input.errorContext,
       recoverable: input.recoverable,
-      resultType: input.toolResult?.resultType,
+      // The failure hook's input carries no ToolResultObject — only the
+      // extracted error string — so the result type is implied by the
+      // hook itself.
+      resultType:
+        input.toolResult?.resultType ??
+        (hookName === "onPostToolUseFailure" ? "failure" : undefined),
       permissionDecision: input.permissionDecision,
     },
   });
@@ -972,12 +981,11 @@ function generateForwardFunction(): string {
 let extensionSessionId = null;
 let extensionCwd = null;
 
-// #113 — one cached lesson from the broker's recall-on-failure lookup,
-// handed to the agent on the NEXT pre-tool hook. Cache-only on the
+// #107 — one armed check-in from the failure consult: the next
+// CONSEQUENTIAL tool returns permissionDecision "ask". Cache-only on the
 // pre-tool path: the common path never waits on the broker for this.
-let pendingAffectRecall = null;
-// #107 — one armed check-in from the same failure consult: the next
-// CONSEQUENTIAL tool returns permissionDecision "ask". Cache-only too.
+// (#113's recall text needs no cache — the failure hook delivers it
+// directly alongside the failed result.)
 let pendingAffectCheckIn = false;
 
 // The id the broker knows this session by: env-pinned in team mode,
@@ -1030,7 +1038,12 @@ function generateHooks(contextInjection: boolean): string {
       }
     },
     onSessionEnd: async (input, invocation) => {
-      forwardHook("onSessionEnd", input, invocation.sessionId);
+      // AWAITED, unlike every other forward: on interactive exit the host
+      // tears the extension fork down as soon as this handler resolves, so
+      // a fire-and-forget session-end dies with the process and the broker
+      // never hears the session close. postBroker is timeout-bounded, so
+      // this holds teardown for at most one bounded request.
+      await forwardHook("onSessionEnd", input, invocation.sessionId);
       if (heartbeatInterval) clearInterval(heartbeatInterval);
       if (IS_TEAM_MODE) {
         await postBroker('/api/deregister/' + SCNS_SESSION_ID, {});
@@ -1071,13 +1084,9 @@ ${contextHook}
     },
     onPreToolUse: async (input, invocation) => {
       forwardHook("onPreToolUse", input, invocation.sessionId);
-      // #113/#107 — hand over cached results, synchronously from memory:
+      // #107 — hand over the cached check-in, synchronously from memory:
       // no broker call on this path, so pre-tool latency is unchanged.
       const result = {};
-      if (SCNS_AFFECT_RECALL && pendingAffectRecall) {
-        result.additionalContext = pendingAffectRecall;
-        pendingAffectRecall = null;
-      }
       // #107 — one confirmation on the next CONSEQUENTIAL tool while a
       // check-in is armed. Interactive only: team mode never asks. The
       // reason is a plain confirmation request — never a status report
@@ -1095,26 +1104,34 @@ ${contextHook}
       if (Object.keys(result).length) return result;
     },
     onPostToolUse: async (input, invocation) => {
+      // Fires for SUCCESSFUL results only on this SDK — failed tool calls
+      // arrive via onPostToolUseFailure below, never here. Successes stay
+      // pure fire-and-forget.
       forwardHook("onPostToolUse", input, invocation.sessionId);
+    },
+    onPostToolUseFailure: async (input, invocation) => {
+      forwardHook("onPostToolUseFailure", input, invocation.sessionId);
       // #113/#107 — a FAILED tool call (the rare path) briefly consults
       // the broker; postBroker is timeout-bounded and degrades to null,
       // so a slow or absent broker costs one bounded wait and changes
-      // nothing (fail-open). Successes stay pure fire-and-forget above.
+      // nothing (fail-open). Rejected, denied, and timed-out results fire
+      // no post hook at all on this SDK, so only genuine tool failures
+      // reach the consult.
       if (SCNS_AFFECT_RECALL || SCNS_AFFECT_ASK) {
-        const resultType = input.toolResult?.resultType;
-        if (resultType === "failure" || resultType === "error") {
-          const sid = effectiveSessionId() || invocation.sessionId;
-          if (sid) {
-            const r = await postBroker("/api/affect/recall", {
-              sessionId: sid,
-              tool: input.toolName,
-            });
-            if (r && SCNS_AFFECT_RECALL && typeof r.recall === "string" && r.recall) {
-              pendingAffectRecall = r.recall;
-            }
-            if (r && SCNS_AFFECT_ASK && r.checkIn === true) {
-              pendingAffectCheckIn = true;
-            }
+        const sid = effectiveSessionId() || invocation.sessionId;
+        if (sid) {
+          const r = await postBroker("/api/affect/recall", {
+            sessionId: sid,
+            tool: input.toolName,
+          });
+          if (r && SCNS_AFFECT_ASK && r.checkIn === true) {
+            pendingAffectCheckIn = true;
+          }
+          // This hook's additionalContext is appended alongside the failed
+          // tool result itself — the lesson lands at the moment of failure,
+          // so no next-pre-tool cache is needed on this path.
+          if (r && SCNS_AFFECT_RECALL && typeof r.recall === "string" && r.recall) {
+            return { additionalContext: r.recall };
           }
         }
       }
