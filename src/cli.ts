@@ -762,6 +762,29 @@ program
         } catch {
           experienceStore = null
         }
+        // #112 — settled outcomes become affect_input events at the ONE seam
+        // every settle path funnels through (settleHumanOutcome fires this
+        // only when a label actually lands). Unconditional like the #102
+        // signal forwarding: the event is observability in the log; only the
+        // SCNS_AFFECT-gated service ever folds it. A conversation key that is
+        // a cwd fallback (path-shaped) is not a hook session id, so those
+        // emit session-less — the fold then moves only the repository mood.
+        if (experienceStore) {
+          experienceStore.onSettle = (notice) => {
+            try {
+              const conv = notice.conversationId
+              const isSessionKey = conv !== null && !conv.includes('/') && !conv.includes('\\')
+              broker.eventLog.affectInput(isSessionKey ? conv : null, {
+                kind: 'settled-outcome',
+                value: notice.value,
+                experienceId: notice.experienceId,
+                ...(notice.answerSource ? { source: notice.answerSource } : {}),
+              })
+            } catch {
+              /* an affect emission must never break a settle */
+            }
+          }
+        }
         // Open the transcript oracle once, read-only, for the life of the broker. Degradation is
         // ANNOUNCED rather than silent: a quiet fallback is how weak labels get mistaken for strong ones.
         try {
@@ -1543,6 +1566,15 @@ program
                       reason: decision.reason,
                       maxPriorSimilarity: maxSim,
                     })
+                    // #112 — the gate's OOS/novelty signal becomes an affect_input
+                    // event when it was actually measured AND the briefing carried a
+                    // real session key (the cwd fallback is not a hook session id).
+                    // Emission is observability in the log; only the SCNS_AFFECT-
+                    // gated service folds it. Inside this try: a logging failure
+                    // degrades to the existing warn, never gates anything.
+                    if (maxSim !== null && sessionId) {
+                      broker.eventLog.affectInput(sessionId, { kind: 'novelty', maxSim })
+                    }
                     if (!decision.ask) return
                     await withTemporaryDirectory('scns-gate-', async (dir) => {
                       const provider = createAcpGateQuestionProvider({ cwd: dir })
