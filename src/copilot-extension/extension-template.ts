@@ -341,7 +341,12 @@ const SCNS_BROKER_URL = process.env.SCNS_BROKER_URL;
 const IS_TEAM_MODE = !!(SCNS_SESSION_ID && SCNS_TEAM_ID && SCNS_BROKER_URL);
 // #113 — recall on failure, dark unless the operator sets the flag. With it
 // unset every hook below behaves byte-identically to the pre-#113 extension.
-const SCNS_AFFECT_RECALL = process.env.SCNS_AFFECT_RECALL === "1";`
+const SCNS_AFFECT_RECALL = process.env.SCNS_AFFECT_RECALL === "1";
+// #107 — pre-tool check-in, STRICTLY opt-in via its own flag. Interactive
+// only: team mode never asks, whatever the flag says.
+const SCNS_AFFECT_ASK = process.env.SCNS_AFFECT_ASK === "1";
+// Tools whose next use is worth one confirmation while a check-in is armed.
+const SCNS_CONSEQUENTIAL_TOOL = /write|edit|create|replace|delete|remove|push|commit|merge|exec|shell|bash|run|apply/i;`
 }
 
 function generateBrokerResolution(): string {
@@ -971,6 +976,9 @@ let extensionCwd = null;
 // handed to the agent on the NEXT pre-tool hook. Cache-only on the
 // pre-tool path: the common path never waits on the broker for this.
 let pendingAffectRecall = null;
+// #107 — one armed check-in from the same failure consult: the next
+// CONSEQUENTIAL tool returns permissionDecision "ask". Cache-only too.
+let pendingAffectCheckIn = false;
 
 // The id the broker knows this session by: env-pinned in team mode,
 // hook-captured otherwise (null until any hook has fired).
@@ -1063,22 +1071,36 @@ ${contextHook}
     },
     onPreToolUse: async (input, invocation) => {
       forwardHook("onPreToolUse", input, invocation.sessionId);
-      // #113 — hand over a cached lesson, synchronously from memory: no
-      // broker call on this path, so pre-tool latency is unchanged.
+      // #113/#107 — hand over cached results, synchronously from memory:
+      // no broker call on this path, so pre-tool latency is unchanged.
+      const result = {};
       if (SCNS_AFFECT_RECALL && pendingAffectRecall) {
-        const text = pendingAffectRecall;
+        result.additionalContext = pendingAffectRecall;
         pendingAffectRecall = null;
-        return { additionalContext: text };
       }
+      // #107 — one confirmation on the next CONSEQUENTIAL tool while a
+      // check-in is armed. Interactive only: team mode never asks. The
+      // reason is a plain confirmation request — never a status report
+      // about the agent or the session.
+      if (
+        SCNS_AFFECT_ASK &&
+        !IS_TEAM_MODE &&
+        pendingAffectCheckIn &&
+        SCNS_CONSEQUENTIAL_TOOL.test(String(input.toolName || ""))
+      ) {
+        pendingAffectCheckIn = false;
+        result.permissionDecision = "ask";
+        result.reason = "SCNS check-in: please confirm this tool use before it runs.";
+      }
+      if (Object.keys(result).length) return result;
     },
     onPostToolUse: async (input, invocation) => {
       forwardHook("onPostToolUse", input, invocation.sessionId);
-      // #113 — a FAILED tool call (the rare path) briefly consults the
-      // broker for a matching lesson; postBroker is timeout-bounded and
-      // degrades to null, so a slow or absent broker costs one bounded
-      // wait and injects nothing (fail-open). Successes stay pure
-      // fire-and-forget above.
-      if (SCNS_AFFECT_RECALL) {
+      // #113/#107 — a FAILED tool call (the rare path) briefly consults
+      // the broker; postBroker is timeout-bounded and degrades to null,
+      // so a slow or absent broker costs one bounded wait and changes
+      // nothing (fail-open). Successes stay pure fire-and-forget above.
+      if (SCNS_AFFECT_RECALL || SCNS_AFFECT_ASK) {
         const resultType = input.toolResult?.resultType;
         if (resultType === "failure" || resultType === "error") {
           const sid = effectiveSessionId() || invocation.sessionId;
@@ -1087,8 +1109,11 @@ ${contextHook}
               sessionId: sid,
               tool: input.toolName,
             });
-            if (r && typeof r.recall === "string" && r.recall) {
+            if (r && SCNS_AFFECT_RECALL && typeof r.recall === "string" && r.recall) {
               pendingAffectRecall = r.recall;
+            }
+            if (r && SCNS_AFFECT_ASK && r.checkIn === true) {
+              pendingAffectCheckIn = true;
             }
           }
         }

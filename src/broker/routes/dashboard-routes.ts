@@ -190,6 +190,13 @@ export interface DashboardRouteDeps {
   }
   /** #106 — the affect gain resolved at startup (0 = every dial at base). */
   readonly affectGain?: number
+  /**
+   * #107 — pre-tool check-in, STRICTLY OPT-IN (SCNS_AFFECT_ASK=1).
+   * Absent → the failure-consult response never carries checkIn: true.
+   */
+  readonly pretoolCheckin?: {
+    shouldCheckIn(sessionId: string): boolean
+  }
   /** WI-6 — execute a scheduled task's real handler (dashboard run-now). */
   readonly schedulerRunNow?: (taskId: string) => Promise<'ran' | 'no-task' | 'no-handler'>
   readonly dreamDaemon?: {
@@ -1153,28 +1160,42 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
     }
   })
 
-  // #113 — recall on failure: the extension calls this on a FAILED tool
-  // (the rare path; successes keep fire-and-forget) and caches the text
-  // for its next pre-tool hook. 404 while the feature is not enabled —
-  // the extension's fetch helper degrades that to null, which is the
+  // #113/#107 — the failure consult: the extension calls this on a FAILED
+  // tool (the rare path; successes keep fire-and-forget). The response
+  // carries the recall text (#113, SCNS_AFFECT_RECALL=1) and the pre-tool
+  // check-in arm (#107, SCNS_AFFECT_ASK=1) — each field gated by its own
+  // service, both strictly opt-in. 404 while NEITHER is enabled — the
+  // extension's fetch helper degrades that to null, which is the
   // fail-open posture end to end.
   app.post('/api/affect/recall', (req: Request, res: Response, next) => {
     try {
-      if (!deps.failureRecall) {
-        res.status(404).json({ error: 'recall on failure not enabled (SCNS_AFFECT_RECALL=1)' })
+      if (!deps.failureRecall && !deps.pretoolCheckin) {
+        res.status(404).json({
+          error: 'failure consult not enabled (SCNS_AFFECT_RECALL=1 / SCNS_AFFECT_ASK=1)',
+        })
         return
       }
       const body = req.body as { sessionId?: unknown; tool?: unknown }
       const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
       const tool = typeof body?.tool === 'string' ? body.tool : ''
       if (!sessionId || !tool) {
-        res.json({ recall: null })
+        res.json({ recall: null, checkIn: false })
+        return
+      }
+      let checkIn = false
+      try {
+        checkIn = deps.pretoolCheckin?.shouldCheckIn(sessionId) ?? false
+      } catch {
+        checkIn = false
+      }
+      if (!deps.failureRecall) {
+        res.json({ recall: null, checkIn })
         return
       }
       deps.failureRecall
         .recallForFailure(sessionId, tool)
-        .then((recall) => res.json({ recall }))
-        .catch(() => res.json({ recall: null }))
+        .then((recall) => res.json({ recall, checkIn }))
+        .catch(() => res.json({ recall: null, checkIn }))
     } catch (err) {
       next(err)
     }

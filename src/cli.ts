@@ -2421,6 +2421,19 @@ program
         broker.broker.setDashboardDeps({ failureRecall })
         console.log('  Affect recall-on-failure enabled (SCNS_AFFECT_RECALL=1) — capped, fail-open')
       }
+
+      // #107 — pre-tool check-in, STRICTLY OPT-IN behind its own flag.
+      // Alarm-share hysteresis + a per-session cap live in the service;
+      // the extension enforces interactive-only (team mode never asks)
+      // and applies the ask to consequential tools only.
+      if (process.env['SCNS_AFFECT_ASK'] === '1') {
+        const { createPretoolCheckinService } = await import('./broker/services/pretool-checkin.js')
+        const pretoolCheckin = createPretoolCheckinService({
+          getAlarmShare: (sessionId) => affectService.get(sessionId)?.shares.alarm ?? null,
+        })
+        broker.broker.setDashboardDeps({ pretoolCheckin })
+        console.log('  Affect pre-tool check-in enabled (SCNS_AFFECT_ASK=1) — capped, opt-in')
+      }
     }
 
     // Step 3 (anti-drift) M3 — daily staleness + deferral watchdog. The

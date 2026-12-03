@@ -242,6 +242,34 @@ describe('affect routes (#104)', () => {
       expect((junk.body as { recall: null }).recall).toBeNull()
     })
 
+    it('#107: checkIn rides the consult, gated by its own service', async () => {
+      // check-in service alone (recall off): recall null, checkIn true
+      broker.setDashboardDeps({
+        pretoolCheckin: { shouldCheckIn: () => true },
+      })
+      const askOnly = await request(server, 'POST', '/api/affect/recall', {
+        sessionId: 's1',
+        tool: 'shell',
+      })
+      expect(askOnly.status).toBe(200)
+      expect(askOnly.body).toEqual({ recall: null, checkIn: true })
+
+      // both wired: both fields carried; a throwing check-in degrades to false
+      broker.setDashboardDeps({
+        failureRecall: { recallForFailure: async () => 'lesson text' },
+        pretoolCheckin: {
+          shouldCheckIn: () => {
+            throw new Error('boom')
+          },
+        },
+      })
+      const both = await request(server, 'POST', '/api/affect/recall', {
+        sessionId: 's1',
+        tool: 'shell',
+      })
+      expect(both.body).toEqual({ recall: 'lesson text', checkIn: false })
+    })
+
     it('a rejecting service degrades to {recall: null}, never an error', async () => {
       broker.setDashboardDeps({
         failureRecall: {
