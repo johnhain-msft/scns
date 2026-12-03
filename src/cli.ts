@@ -258,6 +258,11 @@ program
     const affectStoreHolder: {
       store: import('./broker/services/affect-state.js').AffectStateService | null
     } = { store: null }
+    // #106 — the affect gain, resolved ONCE at startup. 0 (the default,
+    // and anything unparseable) keeps every dial at its base value.
+    const { applyDial, resolveGain, BRIEFING_BUDGET_DIAL, GATE_OOS_THRESHOLD_DIAL } =
+      await import('./affect/dials.js')
+    const affectGain = resolveGain(process.env['SCNS_AFFECT_GAIN'])
     try {
       broker = await startBroker({
         port,
@@ -1371,19 +1376,56 @@ program
                 processCount: exploreProcessCount,
               })
               if (armDecision.explore) exploreProcessCount++
-              const cfg =
-                armDecision.servedArm === 'multihop-iter'
-                  ? { intentRouting: false, multiHop: true, synthesize: true, maxTokens, topK }
-                  : magmaOn
-                    ? { intentRouting: false, traverse: true, synthesize: true, maxTokens, topK }
-                    : { intentRouting: false, synthesize: false, topK }
               // ROBUST session key: prefer the Copilot sessionId; fall back to cwd (reliably present at
               // the hook). Observed live: `invocation.sessionId` is undefined at onUserPromptSubmitted, so
               // sessionId-only scoping left conversation_id NULL on every row and the accept/waste loop
               // never fired. The cwd fallback makes the loop live for both N1 (re-ask) and GATE.
+              // (Derived BEFORE cfg since #106: the budget dial needs the session key.)
               const sessionId = opts?.sessionId?.trim() || undefined
               const cwd = opts?.cwd?.trim() || undefined
               const convKey = sessionId ?? cwd
+              // #106 — state-driven dials, DARK by default: with the gain at
+              // 0 (or no state) every dialed value IS the base value and the
+              // decisions below are byte-identical. The dial moves the LIVE
+              // default (env overrides included), bounded by the five-point
+              // span declared in src/affect/dials.ts.
+              const affectShares =
+                affectGain > 0 && sessionId
+                  ? (affectStoreHolder.store?.get(sessionId)?.shares ?? null)
+                  : null
+              const dialedMaxTokens = affectShares
+                ? Math.round(applyDial(maxTokens, BRIEFING_BUDGET_DIAL, affectShares, affectGain))
+                : maxTokens
+              if (affectShares && dialedMaxTokens !== maxTokens) {
+                logger.info(
+                  {
+                    sessionId,
+                    dial: 'briefing-token-budget',
+                    base: maxTokens,
+                    dialed: dialedMaxTokens,
+                    shares: affectShares,
+                  },
+                  'affect dial applied',
+                )
+              }
+              const cfg =
+                armDecision.servedArm === 'multihop-iter'
+                  ? {
+                      intentRouting: false,
+                      multiHop: true,
+                      synthesize: true,
+                      maxTokens: dialedMaxTokens,
+                      topK,
+                    }
+                  : magmaOn
+                    ? {
+                        intentRouting: false,
+                        traverse: true,
+                        synthesize: true,
+                        maxTokens: dialedMaxTokens,
+                        topK,
+                      }
+                    : { intentRouting: false, synthesize: false, topK }
               // Detect-BEFORE-log (a match is necessarily an EARLIER turn): N1 re-ask (→WASTE) and the GATE
               // answer (→ACCEPT) are mutually exclusive; a delivered pending question is surfaced below.
               const reaskPriorId =
@@ -1563,10 +1605,34 @@ program
                         /* embedding unavailable ⇒ underspecification-only trigger */
                       }
                     }
+                    // #106 — the OOS-threshold dial: a degraded state lowers
+                    // the bar for asking (threshold rises toward the measured
+                    // p10). Null shares (gain 0 / no state) omit the option,
+                    // so the default-threshold path is byte-identical.
+                    const dialedOos = affectShares
+                      ? applyDial(
+                          GATE_OOS_THRESHOLD_DIAL.settings.rest,
+                          GATE_OOS_THRESHOLD_DIAL,
+                          affectShares,
+                          affectGain,
+                        )
+                      : null
+                    if (dialedOos !== null && dialedOos !== GATE_OOS_THRESHOLD_DIAL.settings.rest) {
+                      logger.info(
+                        {
+                          sessionId,
+                          dial: 'gate-oos-threshold',
+                          dialed: dialedOos,
+                          shares: affectShares,
+                        },
+                        'affect dial applied',
+                      )
+                    }
                     const decision = shouldElicit({
                       prompt: query,
                       maxPriorSimilarity: maxSim,
                       sessionAskCount: countSessionGateAsks(store, conv),
+                      ...(dialedOos !== null ? { oosThreshold: dialedOos } : {}),
                     })
                     // Phase A — RECORD the decision (ask or decline) before acting on it, so the
                     // funnel is observed rather than inferred. Fail-safe; never gates the response.
@@ -2328,7 +2394,7 @@ program
         db: broker.db,
         dispatcher: broker.dispatcher,
       })
-      broker.broker.setDashboardDeps({ affectStore: affectService })
+      broker.broker.setDashboardDeps({ affectStore: affectService, affectGain })
       // #114 — let the hooks route stamp negative memories at capture.
       affectStoreHolder.store = affectService
       console.log('  Affect state enabled (SCNS_AFFECT=1) — exposure only, gain zero')
