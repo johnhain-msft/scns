@@ -164,7 +164,15 @@ const SCHEMA = `
     action      TEXT,
     outcome     TEXT,
     source_ref  TEXT NOT NULL,                   -- provenance: 'events#<id>' | 'proposal_outcomes#<id>'
-    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    -- #114 — state at capture (nullable: absent = never recorded, distinct from neutral) and
+    -- the re-appraisal mark: resolved_at set when a lesson was extracted and linked, so the
+    -- memory keeps its negative valence and is READ as having lost its arousal.
+    affect_valence      REAL,
+    affect_arousal      REAL,
+    affect_captured_at  INTEGER,
+    affect_fold_version INTEGER,
+    resolved_at TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_event_nodes_tau ON event_nodes(tau);
   CREATE INDEX IF NOT EXISTS idx_event_nodes_entity ON event_nodes(entity);

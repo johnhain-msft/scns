@@ -26,6 +26,19 @@ export interface CriticVerdict {
   readonly consecutiveSuppressCount?: number
 }
 
+/**
+ * #114 — the session's affect state AT THE CAPTURE MOMENT, recorded in the
+ * memory's frontmatter so the during–after gap can be computed on read
+ * (src/affect/gap.ts). Optional everywhere: absent whenever the affect
+ * service was off, which is "never recorded", distinct from "neutral".
+ */
+export interface AffectAtCapture {
+  readonly valence: number
+  readonly arousal: number
+  readonly capturedAtMs: number
+  readonly foldVersion: number
+}
+
 /** A stored negative memory — represents a "don't do this" learning. */
 export interface NegativeMemory {
   readonly id: string
@@ -54,6 +67,8 @@ export interface NegativeMemory {
   readonly criticVerdict?: CriticVerdict | null
   /** Manual override: user-vouched memories bypass the critic. */
   readonly pinned?: boolean
+  /** #114 — state at capture; absent when the affect service was off. */
+  readonly affect?: AffectAtCapture | null
 }
 
 /** Input for creating a negative memory via the Copilot tool (primary path). */
@@ -71,6 +86,8 @@ export interface NegativeMemoryInput {
    * defaults to `human` and must not let agent feedback mint High tasks.
    */
   readonly transportOrigin?: 'team-agent' | 'interactive'
+  /** #114 — state at capture, when the affect service is on. */
+  readonly affect?: AffectAtCapture
 }
 
 /** Input for creating a negative memory from heuristic detection (secondary path). */
@@ -81,4 +98,6 @@ export interface HeuristicNegativeMemoryInput {
   readonly recommendedTarget: RecommendedTarget
   readonly confidence: number
   readonly sessionId?: string
+  /** #114 — state at capture, when the affect service is on. */
+  readonly affect?: AffectAtCapture
 }

@@ -203,8 +203,28 @@ export interface RouteDeps {
       recommendedTarget: string
       confidence: number
       sessionId?: string
+      /** #114 — state at capture, when the affect service is on. */
+      affect?: {
+        valence: number
+        arousal: number
+        capturedAtMs: number
+        foldVersion: number
+      }
     }): { id: string }
   }
+  /**
+   * #114 — late-bound affect store accessor (the service is created after
+   * the broker starts, only under SCNS_AFFECT=1). Returns null until then;
+   * the capture below degrades to "never recorded".
+   */
+  readonly getAffectStore?: () => {
+    get(sessionId: string): {
+      readonly valence: number
+      readonly arousal: number
+      readonly updatedAtMs: number
+      readonly foldVersion: number
+    } | null
+  } | null
   readonly onSessionCompleted?: () => void
   /**
    * Phase 13.12.24 — completion gate. Returns true when `git -C <cwd> diff
@@ -1375,6 +1395,13 @@ export function registerRoutes(app: express.Express, deps: RouteDeps): void {
             try {
               const analysis = deps.sentimentAnalyzer!(promptText)
               if (analysis.isNegative && analysis.overallScore >= 0.7) {
+                // #114 — state at capture: the hook above already folded this
+                // prompt into the state, so the snapshot INCLUDES the
+                // correction being stored. Absent service ⇒ never recorded.
+                const affectSnapshot =
+                  parsed.sessionId && deps.getAffectStore
+                    ? deps.getAffectStore()?.get(parsed.sessionId)
+                    : null
                 deps.negativeMemoryStore!.storeFromHeuristic({
                   originalText: promptText.slice(0, 2000),
                   dontRule:
@@ -1385,6 +1412,16 @@ export function registerRoutes(app: express.Express, deps: RouteDeps): void {
                   recommendedTarget: analysis.recommendedTarget ?? 'general',
                   confidence: analysis.overallScore,
                   sessionId: parsed.sessionId,
+                  ...(affectSnapshot
+                    ? {
+                        affect: {
+                          valence: affectSnapshot.valence,
+                          arousal: affectSnapshot.arousal,
+                          capturedAtMs: affectSnapshot.updatedAtMs,
+                          foldVersion: affectSnapshot.foldVersion,
+                        },
+                      }
+                    : {}),
                 })
                 logger.info(
                   { score: analysis.overallScore, category: analysis.signals[0]?.type },
@@ -1631,8 +1668,7 @@ export function registerRoutes(app: express.Express, deps: RouteDeps): void {
         throw new NotFoundError('Team', task.team_id)
       }
       const archivedRow = db.prepare('SELECT archived_at FROM teams WHERE id = ?').get(team.id) as
-        | { archived_at: string | null }
-        | undefined
+        { archived_at: string | null } | undefined
       if (archivedRow?.archived_at != null || team.status === 'disbanded') {
         res.status(410).json({
           error: `Team '${team.id}' is archived or disbanded`,
