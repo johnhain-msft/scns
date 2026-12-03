@@ -20,29 +20,36 @@ describe('extension-template', () => {
     })
 
     // ── #113 recall on failure — generated wiring contract ──
-    it('recall on failure is env-gated, cache-only on pre-tool, bounded on post-tool', () => {
+    it('recall on failure is env-gated, consults only on the failure hook, delivers in place', () => {
       const source = generateExtensionSource(defaultConfig)
       // dark unless the operator sets the flag
       expect(source).toContain('process.env.SCNS_AFFECT_RECALL === "1"')
       // the failure path consults the bounded, fail-soft postBroker helper
       expect(source).toContain('postBroker("/api/affect/recall"')
-      // the PRE-TOOL path is cache-only: between the pre-tool hook's
-      // opening and its closing there must be NO broker call — the cached
-      // text is returned synchronously from memory.
+      // the PRE-TOOL path stays broker-free: between the pre-tool hook's
+      // opening and its closing there must be NO broker call.
       const preToolBlock = source.slice(
         source.indexOf('onPreToolUse: async'),
         source.indexOf('onPostToolUse: async'),
       )
-      expect(preToolBlock).toContain('pendingAffectRecall')
       expect(preToolBlock).not.toContain('postBroker(')
       expect(preToolBlock).not.toContain('fetchBroker(')
-      // only failures consult the broker on post-tool; the success path
-      // stays fire-and-forget
+      // the SUCCESS post-tool hook stays pure fire-and-forget — on this
+      // SDK it never sees failures, so it must never consult the broker.
       const postToolBlock = source.slice(
         source.indexOf('onPostToolUse: async'),
+        source.indexOf('onPostToolUseFailure: async'),
+      )
+      expect(postToolBlock).not.toContain('postBroker(')
+      // the consult lives in the SDK's dedicated failure hook, and the
+      // recall text is returned as that hook's additionalContext so it
+      // lands alongside the failed result itself.
+      const failureBlock = source.slice(
+        source.indexOf('onPostToolUseFailure: async'),
         source.indexOf('onErrorOccurred: async'),
       )
-      expect(postToolBlock).toContain('resultType === "failure"')
+      expect(failureBlock).toContain('postBroker("/api/affect/recall"')
+      expect(failureBlock).toContain('return { additionalContext: r.recall }')
     })
 
     // ── #107 pre-tool check-in — generated wiring contract ──
@@ -84,13 +91,14 @@ describe('extension-template', () => {
       expect(source).toContain('const TIMEOUT_MS = 1000')
     })
 
-    it('includes all 6 hooks', () => {
+    it('includes all 7 hooks', () => {
       const source = generateExtensionSource(defaultConfig)
       expect(source).toContain('onSessionStart:')
       expect(source).toContain('onSessionEnd:')
       expect(source).toContain('onUserPromptSubmitted:')
       expect(source).toContain('onPreToolUse:')
       expect(source).toContain('onPostToolUse:')
+      expect(source).toContain('onPostToolUseFailure:')
       expect(source).toContain('onErrorOccurred:')
     })
 
@@ -299,8 +307,52 @@ describe('extension-template', () => {
       expect(source).toContain('onSessionEnd: "session-end"')
       expect(source).toContain('onPreToolUse: "pre-tool-use"')
       expect(source).toContain('onPostToolUse: "post-tool-use"')
+      // the failure hook forwards as a post-tool-use event too, with
+      // resultType implied by the hook itself
+      expect(source).toContain('onPostToolUseFailure: "post-tool-use"')
       expect(source).toContain('onUserPromptSubmitted: "user-prompt"')
       expect(source).toContain('onErrorOccurred: "error"')
+    })
+
+    it('awaits the session-end forward so interactive exits deliver it', () => {
+      const source = generateExtensionSource(defaultConfig)
+      // On interactive exit the host kills the extension fork as soon as
+      // the session-end handler resolves; only an awaited forward survives
+      // long enough to reach the broker (the mood fold depends on it).
+      expect(source).toContain('await forwardHook("onSessionEnd"')
+    })
+
+    it('failure-hook forward implies resultType failure at runtime', () => {
+      const source = generateExtensionSource(defaultConfig)
+      const start = source.indexOf('function forwardHook')
+      const end = source.indexOf('let extensionSessionId')
+      const forwardSrc = source.slice(start, end)
+
+      const sent: Array<{ path: string; body: any }> = []
+      const factory = new Function(
+        'fireAndForget',
+        `let extensionSessionId = null;
+         let extensionCwd = null;
+         ${forwardSrc}
+         return { forwardHook };`,
+      )
+      const rt = factory((path: string, body: any) => sent.push({ path, body }))
+
+      // The failure hook's input has no ToolResultObject — only the error
+      // string — yet the forwarded event must still carry the outcome.
+      rt.forwardHook('onPostToolUseFailure', { toolName: 'view', error: 'boom' }, 'sid-1')
+      expect(sent[0].path).toBe('/api/hooks/post-tool-use')
+      expect(sent[0].body.metadata.resultType).toBe('failure')
+      expect(sent[0].body.errorMessage).toBe('boom')
+
+      // A success post-tool forward keeps reading the real resultType and
+      // never inherits the implied one.
+      rt.forwardHook(
+        'onPostToolUse',
+        { toolName: 'bash', toolResult: { resultType: 'success', textResultForLlm: 'ok' } },
+        'sid-1',
+      )
+      expect(sent[1].body.metadata.resultType).toBe('success')
     })
 
     it('does not import from src/ (standalone)', () => {

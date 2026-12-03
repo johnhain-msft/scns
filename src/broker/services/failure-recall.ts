@@ -6,10 +6,11 @@
  * Mechanism: a SURPRISING tool failure (the tool's expected success rate
  * was still high — a tool that has been failing all session is habituated,
  * and "stuck" is not an emergency) looks up ONE matching learned lesson.
- * The extension caches the text and hands it to the agent on the NEXT
- * pre-tool hook via additionalContext — memory arriving mid-turn, at the
- * moment it is useful (FLARE's retrieve-when-confidence-drops, with the
- * session state as the confidence signal).
+ * The extension returns the text from its failure hook via
+ * additionalContext, so it lands alongside the failed result itself —
+ * memory arriving mid-turn, at the moment it is useful (FLARE's
+ * retrieve-when-confidence-drops, with the session state as the
+ * confidence signal).
  *
  * Posture, all load-bearing:
  *  - FAIL-OPEN everywhere: slow lookup (bounded by a race), a throwing
