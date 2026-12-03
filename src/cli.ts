@@ -2332,6 +2332,29 @@ program
       // #114 — let the hooks route stamp negative memories at capture.
       affectStoreHolder.store = affectService
       console.log('  Affect state enabled (SCNS_AFFECT=1) — exposure only, gain zero')
+
+      // #113 — recall on failure, DARK behind its OWN flag so SCNS_AFFECT=1
+      // alone stays exposure-only: enabling the state never silently starts
+      // injecting text. Reads the existing negative-memory surface, writes
+      // nothing, capped per session, fail-open end to end.
+      if (process.env['SCNS_AFFECT_RECALL'] === '1') {
+        const { createFailureRecallService } = await import('./broker/services/failure-recall.js')
+        const failureRecall = createFailureRecallService({
+          searchLessons: (tool) =>
+            negMemStore.search(tool, 5).map((m) => ({
+              rule:
+                m.criticVerdict?.status === 'revise' && m.criticVerdict.revisedRule
+                  ? m.criticVerdict.revisedRule
+                  : m.dontRule,
+              confidence: m.confidence,
+              pinned: m.pinned ?? false,
+              suppressed: m.criticVerdict?.status === 'suppress',
+            })),
+          getToolExpectation: (sessionId, tool) => affectService.toolExpectation(sessionId, tool),
+        })
+        broker.broker.setDashboardDeps({ failureRecall })
+        console.log('  Affect recall-on-failure enabled (SCNS_AFFECT_RECALL=1) — capped, fail-open')
+      }
     }
 
     // Step 3 (anti-drift) M3 — daily staleness + deferral watchdog. The

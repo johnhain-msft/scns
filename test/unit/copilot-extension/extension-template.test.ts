@@ -19,6 +19,32 @@ describe('extension-template', () => {
       expect(source).toContain('import { joinSession } from "@github/copilot-sdk/extension"')
     })
 
+    // ── #113 recall on failure — generated wiring contract ──
+    it('recall on failure is env-gated, cache-only on pre-tool, bounded on post-tool', () => {
+      const source = generateExtensionSource(defaultConfig)
+      // dark unless the operator sets the flag
+      expect(source).toContain('process.env.SCNS_AFFECT_RECALL === "1"')
+      // the failure path consults the bounded, fail-soft postBroker helper
+      expect(source).toContain('postBroker("/api/affect/recall"')
+      // the PRE-TOOL path is cache-only: between the pre-tool hook's
+      // opening and its closing there must be NO broker call — the cached
+      // text is returned synchronously from memory.
+      const preToolBlock = source.slice(
+        source.indexOf('onPreToolUse: async'),
+        source.indexOf('onPostToolUse: async'),
+      )
+      expect(preToolBlock).toContain('pendingAffectRecall')
+      expect(preToolBlock).not.toContain('postBroker(')
+      expect(preToolBlock).not.toContain('fetchBroker(')
+      // only failures consult the broker on post-tool; the success path
+      // stays fire-and-forget
+      const postToolBlock = source.slice(
+        source.indexOf('onPostToolUse: async'),
+        source.indexOf('onErrorOccurred: async'),
+      )
+      expect(postToolBlock).toContain('resultType === "failure"')
+    })
+
     it('includes broker URL in source', () => {
       const source = generateExtensionSource({ brokerUrl: 'http://custom:9999' })
       expect(source).toContain('const BROKER_URL = "http://custom:9999"')

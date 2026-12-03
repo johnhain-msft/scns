@@ -200,6 +200,21 @@ describe('affect-state service (#104 service, #112 fold)', () => {
     expect(service.get('s1')).toBeNull()
   })
 
+  it('toolExpectation: session fast rate, else repo slow rate, else the seed (#113)', () => {
+    // unseen everywhere → seed
+    expect(service.toolExpectation('s1', 'never-seen')).toBe(0.9)
+    // one failure drives the SESSION fast rate below the repo rate
+    dispatcher.dispatch(
+      hookEvent('s1', { hookEvent: 'post-tool-use', tool: 'flaky', resultType: 'failure' }),
+    )
+    const fast = service.toolExpectation('s1', 'flaky')
+    expect(fast).toBeLessThan(0.9)
+    // another session falls back to the REPO slow rate (moved less)
+    const repo = service.toolExpectation('other-session', 'flaky')
+    expect(repo).toBeLessThan(0.9)
+    expect(repo).toBeGreaterThan(fast)
+  })
+
   it('a broken payload never throws into the dispatch path', () => {
     expect(() => dispatcher.dispatch(hookEvent('s1', '{truncated', 1))).not.toThrow()
     dispatcher.dispatch(hookEvent('s1', { hookEvent: 'user-prompt', prompt: 'keep going' }, 2))

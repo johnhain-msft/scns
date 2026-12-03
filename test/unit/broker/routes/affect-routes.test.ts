@@ -212,4 +212,71 @@ describe('affect routes (#104)', () => {
       expect(noSession.body as object).not.toHaveProperty('affect')
     })
   })
+  // ── #113 — recall on failure ─────────────────────────────────────────
+
+  describe('#113 recall route', () => {
+    it('golden: without a failureRecall service the route answers 404', async () => {
+      const res = await request(server, 'POST', '/api/affect/recall', {
+        sessionId: 's1',
+        tool: 'shell',
+      })
+      expect(res.status).toBe(404)
+    })
+
+    it('returns the lesson text when enabled, null for junk bodies', async () => {
+      broker.setDashboardDeps({
+        failureRecall: {
+          recallForFailure: async (sessionId: string, tool: string) =>
+            `Prior lesson from this repository's memory, relevant to ${tool}: read the log. [${sessionId}]`,
+        },
+      })
+      const ok = await request(server, 'POST', '/api/affect/recall', {
+        sessionId: 's1',
+        tool: 'shell',
+      })
+      expect(ok.status).toBe(200)
+      expect(String((ok.body as { recall: string }).recall)).toContain('shell')
+
+      const junk = await request(server, 'POST', '/api/affect/recall', { tool: 42 })
+      expect(junk.status).toBe(200)
+      expect((junk.body as { recall: null }).recall).toBeNull()
+    })
+
+    it('a rejecting service degrades to {recall: null}, never an error', async () => {
+      broker.setDashboardDeps({
+        failureRecall: {
+          recallForFailure: async () => {
+            throw new Error('lookup exploded')
+          },
+        },
+      })
+      const res = await request(server, 'POST', '/api/affect/recall', {
+        sessionId: 's1',
+        tool: 'shell',
+      })
+      expect(res.status).toBe(200)
+      expect((res.body as { recall: null }).recall).toBeNull()
+    })
+
+    it('MEASURED: the hooks route never waits on recall — a 3s-slow service leaves it fast', async () => {
+      broker.setDashboardDeps({
+        failureRecall: {
+          recallForFailure: () =>
+            new Promise<string | null>((resolve) => setTimeout(() => resolve('late'), 3_000)),
+        },
+      })
+      const t0 = Date.now()
+      const res = await request(server, 'POST', '/api/hooks/post-tool-use', {
+        event: 'post-tool-use',
+        sessionId: 's1',
+        timestamp: new Date().toISOString(),
+        tool: 'shell',
+        metadata: { hookName: 'onPostToolUse', resultType: 'failure' },
+      })
+      const elapsed = Date.now() - t0
+      expect(res.status).toBe(200)
+      // generous bound for slow CI runners; the point is "not 3 seconds"
+      expect(elapsed).toBeLessThan(1_500)
+    })
+  })
 })
