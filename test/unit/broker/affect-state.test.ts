@@ -414,10 +414,7 @@ describe('P1 — fold-once session closure and the idle reaper', () => {
   it('a recent heartbeat vetoes the reap (open-but-quiet is not dead)', () => {
     db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, last_heartbeat DATETIME)`)
     accumulateFailures('s1', 2)
-    const freshBeat = new Date(nowMs + 30 * 60 * 1000)
-      .toISOString()
-      .slice(0, 19)
-      .replace('T', ' ')
+    const freshBeat = new Date(nowMs + 30 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ')
     db.prepare('INSERT INTO sessions (id, last_heartbeat) VALUES (?, ?)').run('s1', freshBeat)
 
     nowMs += 31 * 60 * 1000
@@ -478,13 +475,19 @@ describe('P1 — marker column birth backfills pre-existing rows as folded', () 
       .run(T0)
     ensureAffectStateTable(bare)
     const row = bare
-      .prepare("SELECT folded_at_ms FROM affect_state WHERE session_id = 'already-folded-by-handler'")
+      .prepare(
+        "SELECT folded_at_ms FROM affect_state WHERE session_id = 'already-folded-by-handler'",
+      )
       .get() as { folded_at_ms: number | null }
     expect(row.folded_at_ms).toBe(T0)
 
     // And a reaper over this database folds nothing.
     const dispatcher2 = createEventDispatcher()
-    const svc = createAffectStateService({ db: bare, dispatcher: dispatcher2, now: () => T0 + 60 * 60 * 1000 })
+    const svc = createAffectStateService({
+      db: bare,
+      dispatcher: dispatcher2,
+      now: () => T0 + 60 * 60 * 1000,
+    })
     expect(svc.reapIdleSessions().folded).toBe(0)
     svc.stop()
     bare.close()
