@@ -245,8 +245,18 @@ export interface BrokerServerOptions {
       recommendedTarget: string
       confidence: number
       sessionId?: string
+      affect?: { valence: number; arousal: number; capturedAtMs: number; foldVersion: number }
     }): { id: string }
   }
+  /** #114 — late-bound affect store accessor for the hooks route's capture. */
+  readonly getAffectStore?: () => {
+    get(sessionId: string): {
+      readonly valence: number
+      readonly arousal: number
+      readonly updatedAtMs: number
+      readonly foldVersion: number
+    } | null
+  } | null
   readonly onSessionCompleted?: () => void
   readonly orchestrator?: import('./a2a/team-orchestrator.js').TeamOrchestrator
   readonly rateMonitor?: ReturnType<
@@ -533,6 +543,7 @@ export function createBrokerServer(
     costTracker: options?.costTracker,
     sentimentAnalyzer: options?.sentimentAnalyzer,
     negativeMemoryStore: options?.negativeMemoryStore,
+    getAffectStore: options?.getAffectStore,
     onSessionCompleted: options?.onSessionCompleted,
     gitDiffChecker: options?.gitDiffChecker,
   })

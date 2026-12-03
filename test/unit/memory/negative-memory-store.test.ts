@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createVault } from '../../../src/memory/vault.js'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { createNegativeMemoryStore } from '../../../src/memory/negative-memory-store.js'
 import type { NegativeMemoryStore } from '../../../src/memory/negative-memory-store.js'
 
@@ -265,5 +266,56 @@ describe('transportOrigin gate (blind-review finding 1)', () => {
       transportOrigin: 'interactive',
     })
     expect(machine.promptOrigin).toBe('machine')
+  })
+})
+
+// ── #114 — state at capture in frontmatter ──────────────────────────
+
+describe('#114 affect at capture', () => {
+  const AFFECT = { valence: -0.55, arousal: 0.65, capturedAtMs: 1_700_000_000_000, foldVersion: 2 }
+
+  it('round-trips the capture sample through frontmatter (heuristic path)', () => {
+    const mem = store.storeFromHeuristic({
+      originalText: 'stop doing that',
+      dontRule: "Don't do that",
+      category: 'prohibition',
+      recommendedTarget: 'general',
+      confidence: 0.8,
+      sessionId: 'sess-1',
+      affect: AFFECT,
+    })
+    expect(mem.affect).toEqual(AFFECT)
+    const reread = store.getById(mem.id)
+    expect(reread?.affect).toEqual(AFFECT)
+  })
+
+  it('round-trips through the tool path too', () => {
+    const mem = store.storeFromTool({
+      feedback: 'never push directly to main',
+      severity: 'high',
+      affect: AFFECT,
+    })
+    expect(store.getById(mem.id)?.affect).toEqual(AFFECT)
+  })
+
+  it('absent stays absent — never recorded is distinct from neutral', () => {
+    const mem = store.storeFromHeuristic({
+      originalText: 'stop doing that',
+      dontRule: "Don't do that",
+      category: 'prohibition',
+      recommendedTarget: 'general',
+      confidence: 0.8,
+    })
+    expect(store.getById(mem.id)?.affect).toBeNull()
+  })
+
+  it('a partial/junk frontmatter record parses as never-recorded', () => {
+    const id = '00000000-0000-4000-8000-00000000a114'
+    mkdirSync(join(tmpDir, 'negative'), { recursive: true })
+    writeFileSync(
+      join(tmpDir, 'negative', `${id}.md`),
+      `---\nid: ${id}\ndontRule: partial affect\ncategory: frustration\ntarget: general\nconfidence: 0.8\nsource: manual\ntargetApplied: false\ncreatedAt: 2026-01-01T00:00:00Z\npromptOrigin: human\naffectValence: -0.5\naffectArousal: not-a-number\n---\nbody text`,
+    )
+    expect(store.getById(id)?.affect).toBeNull()
   })
 })

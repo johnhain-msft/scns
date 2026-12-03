@@ -128,6 +128,8 @@ export interface BrokerStartupConfig extends Partial<BrokerConfig> {
   readonly costTracker?: BrokerServerOptions['costTracker']
   readonly sentimentAnalyzer?: BrokerServerOptions['sentimentAnalyzer']
   readonly negativeMemoryStore?: BrokerServerOptions['negativeMemoryStore']
+  /** #114 — late-bound affect store accessor (created after the broker, under SCNS_AFFECT=1). */
+  readonly getAffectStore?: BrokerServerOptions['getAffectStore']
   readonly onSessionCompleted?: BrokerServerOptions['onSessionCompleted']
   /** OTel env vars to inject into spawned agents */
   readonly otelEnv?: Readonly<Record<string, string>>
@@ -164,6 +166,7 @@ export async function startBroker(config?: BrokerStartupConfig): Promise<BrokerH
     costTracker,
     sentimentAnalyzer,
     negativeMemoryStore,
+    getAffectStore,
     onSessionCompleted,
     otelEnv,
     enableRecovery,
@@ -474,8 +477,7 @@ export async function startBroker(config?: BrokerStartupConfig): Promise<BrokerH
     getDispatchDiffBytes: (sessionId, attribution) => {
       try {
         const row = db.prepare(`SELECT working_dir FROM sessions WHERE id = ?`).get(sessionId) as
-          | { working_dir?: string | null }
-          | undefined
+          { working_dir?: string | null } | undefined
         const cwd = row?.working_dir
         if (!cwd) return 0
         if (attribution) {
@@ -783,6 +785,7 @@ export async function startBroker(config?: BrokerStartupConfig): Promise<BrokerH
     costTracker,
     sentimentAnalyzer,
     negativeMemoryStore,
+    getAffectStore,
     onSessionCompleted,
     secretStore,
     internalToken,

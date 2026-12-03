@@ -12,6 +12,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Vault } from './vault.js'
 import type {
+  AffectAtCapture,
   NegativeMemory,
   NegativeMemoryInput,
   HeuristicNegativeMemoryInput,
@@ -91,6 +92,24 @@ function parseNegativeMemoryFile(_path: string, content: string): NegativeMemory
       ? fields['promptOrigin']
       : 'unknown'
 
+  // #114 — revive the capture-moment state; all four fields or nothing
+  // (a partial record is junk, and junk parses as "never recorded").
+  let affect: AffectAtCapture | null = null
+  if (fields['affectValence'] !== undefined) {
+    const valence = Number.parseFloat(fields['affectValence'])
+    const arousal = Number.parseFloat(fields['affectArousal'] ?? '')
+    const capturedAtMs = Number.parseInt(fields['affectCapturedAt'] ?? '', 10)
+    const foldVersion = Number.parseInt(fields['affectFoldVersion'] ?? '', 10)
+    if (
+      Number.isFinite(valence) &&
+      Number.isFinite(arousal) &&
+      Number.isFinite(capturedAtMs) &&
+      Number.isFinite(foldVersion)
+    ) {
+      affect = { valence, arousal, capturedAtMs, foldVersion }
+    }
+  }
+
   return {
     id: fields['id'],
     originalText: body,
@@ -108,6 +127,7 @@ function parseNegativeMemoryFile(_path: string, content: string): NegativeMemory
     updatedAt: fields['updatedAt'] || fields['createdAt'] || undefined,
     criticVerdict,
     pinned: fields['pinned'] === 'true',
+    affect,
   }
 }
 
@@ -141,6 +161,13 @@ function serializeNegativeMemory(mem: NegativeMemory): string {
   if (mem.sessionId) fields.push(`sessionId: ${mem.sessionId}`)
   if (mem.appliedTo) fields.push(`appliedTo: ${mem.appliedTo}`)
   if (mem.pinned) fields.push(`pinned: true`)
+  // #114 — state at capture, written only when it was actually measured.
+  if (mem.affect) {
+    fields.push(`affectValence: ${mem.affect.valence}`)
+    fields.push(`affectArousal: ${mem.affect.arousal}`)
+    fields.push(`affectCapturedAt: ${mem.affect.capturedAtMs}`)
+    fields.push(`affectFoldVersion: ${mem.affect.foldVersion}`)
+  }
   if (mem.criticVerdict) {
     fields.push(`criticStatus: ${mem.criticVerdict.status}`)
     if (mem.criticVerdict.rationale) {
@@ -192,6 +219,7 @@ export function createNegativeMemoryStore(vault: Vault): NegativeMemoryStore {
       createdAt: now,
       promptOrigin: authorship.author,
       promptOriginRule: authorship.rule,
+      affect: input.affect ?? null,
     }
 
     const content = serializeNegativeMemory(mem)
@@ -223,6 +251,7 @@ export function createNegativeMemoryStore(vault: Vault): NegativeMemoryStore {
       // entries must never create human-origin tasks (W5.3).
       promptOrigin: 'machine',
       promptOriginRule: 'heuristic-pipeline',
+      affect: input.affect ?? null,
     }
 
     const content = serializeNegativeMemory(mem)

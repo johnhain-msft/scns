@@ -252,6 +252,12 @@ program
     const internalToken = ensureInternalToken({
       path: join(scnsDir, '.internal-token'),
     })
+    // #114 — holder for the late-created affect service (SCNS_AFFECT=1 block
+    // below), so the hooks route can stamp negative memories with the state
+    // at capture. Same late-bind pattern as ideateMemoryHolder.
+    const affectStoreHolder: {
+      store: import('./broker/services/affect-state.js').AffectStateService | null
+    } = { store: null }
     try {
       broker = await startBroker({
         port,
@@ -261,6 +267,7 @@ program
         costTracker,
         sentimentAnalyzer: analyzeSentiment,
         negativeMemoryStore: negMemStore,
+        getAffectStore: () => affectStoreHolder.store,
         onSessionCompleted: () => onSessionCompletedFn?.(),
         otelEnv,
         secretStore,
@@ -2321,6 +2328,8 @@ program
         dispatcher: broker.dispatcher,
       })
       broker.broker.setDashboardDeps({ affectStore: affectService })
+      // #114 — let the hooks route stamp negative memories at capture.
+      affectStoreHolder.store = affectService
       console.log('  Affect state enabled (SCNS_AFFECT=1) — exposure only, gain zero')
     }
 
