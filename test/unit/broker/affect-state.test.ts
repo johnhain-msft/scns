@@ -266,6 +266,7 @@ describe('affect-state service (#104 service, #112 fold)', () => {
     expect(cols).toContain('corrections')
     expect(cols).toContain('tool_rates')
     expect(cols).toContain('saw_execution_complete')
+    expect(cols).toContain('folded_at_ms')
     // the v1 row survived the upgrade untouched
     const row = bare
       .prepare("SELECT valence, fold_version FROM affect_state WHERE session_id = 'old'")
@@ -278,5 +279,172 @@ describe('affect-state service (#104 service, #112 fold)', () => {
       .get() as { n: number }
     expect(tables.n).toBe(1)
     bare.close()
+  })
+})
+
+/**
+ * P1 — fold-once session closure and the idle reaper. Interactive
+ * session-ends are not reliably delivered (reproduced live 2026-12-03:
+ * clean /exit, kill-pane, and Ctrl-C all left the fold undelivered), so
+ * the handler path and a scheduler sweep now share one marker-guarded
+ * fold: exactly once per session-lifetime, reset-to-rest afterwards.
+ */
+describe('P1 — fold-once session closure and the idle reaper', () => {
+  let db: Database.Database
+  let dispatcher: EventDispatcher
+  let service: AffectStateService
+  let nowMs: number
+
+  const hook = (sessionId: string | null, payload: unknown, id = 1): TypedEvent => ({
+    id,
+    event_type: 'hook_received',
+    session_id: sessionId,
+    payload: JSON.stringify(payload),
+    created_at: new Date(nowMs).toISOString(),
+  })
+
+  function moodRow(): { mood_valence: number; sessions_folded: number } | undefined {
+    return db
+      .prepare('SELECT mood_valence, sessions_folded FROM affect_repo_state WHERE id = 1')
+      .get() as { mood_valence: number; sessions_folded: number } | undefined
+  }
+
+  function sessionRow(
+    id: string,
+  ): { valence: number; folded_at_ms: number | null; events: number } | undefined {
+    return db
+      .prepare('SELECT valence, folded_at_ms, events FROM affect_state WHERE session_id = ?')
+      .get(id) as { valence: number; folded_at_ms: number | null; events: number } | undefined
+  }
+
+  beforeEach(() => {
+    db = new DatabaseCtor(':memory:')
+    dispatcher = createEventDispatcher()
+    nowMs = T0
+    service = createAffectStateService({ db, dispatcher, now: () => nowMs })
+  })
+
+  afterEach(() => {
+    service.stop()
+    db.close()
+  })
+
+  function accumulateFailures(sessionId: string, n: number, startId = 1): void {
+    for (let i = 0; i < n; i++) {
+      dispatcher.dispatch(
+        hook(
+          sessionId,
+          { hookEvent: 'post-tool-use', tool: 'x', resultType: 'failure' },
+          startId + i,
+        ),
+      )
+      nowMs += 1000
+    }
+  }
+
+  it('a duplicate session-end delivery folds the mood exactly once', () => {
+    accumulateFailures('s1', 4)
+    dispatcher.dispatch(hook('s1', { hookEvent: 'session-end', reason: 'exit' }, 10))
+    const after = moodRow()!
+    expect(after.sessions_folded).toBe(1)
+    expect(after.mood_valence).toBeLessThan(0)
+
+    // The extension has two client-side session-end paths; a second
+    // delivery must be a no-op.
+    nowMs += 500
+    dispatcher.dispatch(hook('s1', { hookEvent: 'session-end', reason: 'exit' }, 11))
+    const again = moodRow()!
+    expect(again.sessions_folded).toBe(1)
+    expect(again.mood_valence).toBe(after.mood_valence)
+  })
+
+  it('the fold resets the session row to rest and stamps the marker', () => {
+    accumulateFailures('s1', 4)
+    dispatcher.dispatch(hook('s1', { hookEvent: 'session-end', reason: 'exit' }, 10))
+    const row = sessionRow('s1')!
+    expect(row.folded_at_ms).toBe(nowMs)
+    // Rest point = the (now negative) mood valence, fresh counters.
+    expect(row.valence).toBeCloseTo(moodRow()!.mood_valence, 10)
+    expect(row.events).toBe(0)
+  })
+
+  it('activity after a fold clears the marker and the session can fold again', () => {
+    accumulateFailures('s1', 4)
+    dispatcher.dispatch(hook('s1', { hookEvent: 'session-end', reason: 'exit' }, 10))
+    expect(sessionRow('s1')!.folded_at_ms).not.toBeNull()
+
+    // A resumed session accumulates FRESH from rest (the old accumulation
+    // was already folded; re-folding it would double-count).
+    nowMs += 1000
+    accumulateFailures('s1', 2, 20)
+    const row = sessionRow('s1')!
+    expect(row.folded_at_ms).toBeNull()
+    expect(row.events).toBe(2)
+
+    dispatcher.dispatch(hook('s1', { hookEvent: 'session-end', reason: 'exit' }, 30))
+    expect(moodRow()!.sessions_folded).toBe(2)
+  })
+
+  it('a session-end for a session with no row never mints one', () => {
+    dispatcher.dispatch(hook('ghost', { hookEvent: 'session-end', reason: 'exit' }, 1))
+    expect(sessionRow('ghost')).toBeUndefined()
+  })
+
+  it('reaps an idle unfolded session at its OWN last-activity time', () => {
+    accumulateFailures('s1', 4)
+    const lastActivity = nowMs - 1000
+
+    // 31 minutes later the fold never arrived. A sweep-time fold would see
+    // a fully decayed state (half-life 10 min → ~12% left); folding at the
+    // session's own timestamp recovers the real signal.
+    nowMs = lastActivity + 31 * 60 * 1000
+    const result = service.reapIdleSessions()
+    expect(result.folded).toBe(1)
+    const mood = moodRow()!
+    expect(mood.sessions_folded).toBe(1)
+    expect(mood.mood_valence).toBeLessThan(-0.05)
+    expect(sessionRow('s1')!.folded_at_ms).toBe(lastActivity)
+
+    // The second sweep finds nothing.
+    const again = service.reapIdleSessions()
+    expect(again.folded).toBe(0)
+    expect(moodRow()!.sessions_folded).toBe(1)
+  })
+
+  it('a recent heartbeat vetoes the reap (open-but-quiet is not dead)', () => {
+    db.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, last_heartbeat DATETIME)`)
+    accumulateFailures('s1', 2)
+    const freshBeat = new Date(nowMs + 30 * 60 * 1000)
+      .toISOString()
+      .slice(0, 19)
+      .replace('T', ' ')
+    db.prepare('INSERT INTO sessions (id, last_heartbeat) VALUES (?, ?)').run('s1', freshBeat)
+
+    nowMs += 31 * 60 * 1000
+    expect(service.reapIdleSessions().folded).toBe(0)
+
+    // Once the heartbeat goes stale too, the reap proceeds.
+    db.prepare('UPDATE sessions SET last_heartbeat = ? WHERE id = ?').run(
+      '2020-01-01 00:00:00',
+      's1',
+    )
+    expect(service.reapIdleSessions().folded).toBe(1)
+  })
+
+  it('stays exactly-once across a service restart (marker is persisted)', () => {
+    accumulateFailures('s1', 3)
+    dispatcher.dispatch(hook('s1', { hookEvent: 'session-end', reason: 'exit' }, 10))
+    expect(moodRow()!.sessions_folded).toBe(1)
+    service.stop()
+
+    service = createAffectStateService({ db, dispatcher, now: () => nowMs })
+    expect(service.foldSessionEnd('s1', nowMs)).toBe('already-folded')
+    nowMs += 31 * 60 * 1000
+    expect(service.reapIdleSessions().folded).toBe(0)
+    expect(moodRow()!.sessions_folded).toBe(1)
+  })
+
+  it('foldSessionEnd reports no-row for unknown sessions', () => {
+    expect(service.foldSessionEnd('never-seen', nowMs)).toBe('no-row')
   })
 })

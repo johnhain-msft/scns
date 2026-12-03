@@ -2436,6 +2436,29 @@ program
         broker.broker.setDashboardDeps({ pretoolCheckin })
         console.log('  Affect pre-tool check-in enabled (SCNS_AFFECT_ASK=1) — capped, opt-in')
       }
+
+      // P1 — the affect session reaper: interactive session-ends are not
+      // reliably delivered (the host tears the extension process down
+      // before the hook flushes — reproduced 2026-12-03: clean /exit,
+      // kill-pane, and Ctrl-C all left the fold undelivered), so a
+      // scheduler sweep folds idle, never-folded sessions through the
+      // same marker-guarded path the handler uses. Registered inside the
+      // SCNS_AFFECT block: flag off → no handler → the seeded task is
+      // silently skipped by the scheduler.
+      broker.registerTaskHandler('affect-session-reaper', async () => {
+        try {
+          const { examined, folded } = affectService.reapIdleSessions()
+          if (folded > 0) {
+            return { status: 'success', detail: `folded ${folded} of ${examined} idle sessions` }
+          }
+          return { status: 'skipped', detail: `no idle unfolded sessions (examined ${examined})` }
+        } catch (err) {
+          return {
+            status: 'failure',
+            detail: err instanceof Error ? err.message : 'reaper failed',
+          }
+        }
+      })
     }
 
     // Step 3 (anti-drift) M3 — daily staleness + deferral watchdog. The

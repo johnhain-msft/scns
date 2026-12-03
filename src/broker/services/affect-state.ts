@@ -80,6 +80,31 @@ export interface AffectStore {
 }
 
 export interface AffectStateService extends AffectStore {
+  /**
+   * Fold one session's closing state into the repository mood exactly once
+   * (#P1 — interactive session-ends are not reliably delivered, so the
+   * reaper shares this path with the session-end handler).
+   *
+   * Semantics: the mood takes the session's state decayed to `atMs`; the
+   * session row is reset to the repository rest point and stamped
+   * `folded_at_ms`, so a later duplicate delivery is a no-op and a session
+   * that RESUMES afterwards accumulates fresh from rest. Sessions with no
+   * v2 row are ignored (never minted — their closing state would be the
+   * rest point, a near-no-op fold).
+   */
+  foldSessionEnd(sessionId: string, atMs: number): 'folded' | 'already-folded' | 'no-row'
+  /**
+   * Sweep for sessions whose fold never arrived: a v2 row, not yet folded,
+   * idle past `idleMs` by its own `updated_at_ms`, AND without a recent
+   * sessions.last_heartbeat (live sessions heartbeat every ~15s even when
+   * quiet, so a fresh heartbeat vetoes the reap). Each hit is folded AT ITS
+   * OWN last-activity time — folding at sweep time would hand the mood a
+   * fully-decayed, information-free state.
+   */
+  reapIdleSessions(opts?: { idleMs?: number; heartbeatGraceMs?: number; limit?: number }): {
+    examined: number
+    folded: number
+  }
   stop(): void
 }
 
@@ -115,6 +140,7 @@ export function ensureAffectStateTable(db: Database.Database): void {
   if (!cols.has('pending_tools')) db.exec('ALTER TABLE affect_state ADD COLUMN pending_tools TEXT')
   if (!cols.has('saw_execution_complete'))
     db.exec('ALTER TABLE affect_state ADD COLUMN saw_execution_complete INTEGER NOT NULL DEFAULT 0')
+  if (!cols.has('folded_at_ms')) db.exec('ALTER TABLE affect_state ADD COLUMN folded_at_ms INTEGER')
   db.exec(`
     CREATE TABLE IF NOT EXISTS affect_repo_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -142,6 +168,7 @@ interface SessionRow {
   readonly pending_tools: string | null
   readonly saw_execution_complete: number
   readonly fold_version: number
+  readonly folded_at_ms: number | null
 }
 
 interface RepoRow {
@@ -225,8 +252,9 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
   const upsertSession = deps.db.prepare(
     `INSERT INTO affect_state
        (session_id, valence, arousal, updated_at_ms, events, failures, denials, errors,
-        corrections, tool_rates, pending_tools, saw_execution_complete, fold_version)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        corrections, tool_rates, pending_tools, saw_execution_complete, fold_version,
+        folded_at_ms)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(session_id) DO UPDATE SET
        valence = excluded.valence,
        arousal = excluded.arousal,
@@ -239,7 +267,8 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
        tool_rates = excluded.tool_rates,
        pending_tools = excluded.pending_tools,
        saw_execution_complete = excluded.saw_execution_complete,
-       fold_version = excluded.fold_version`,
+       fold_version = excluded.fold_version,
+       folded_at_ms = excluded.folded_at_ms`,
   )
   const selectRepo = deps.db.prepare<[], RepoRow>('SELECT * FROM affect_repo_state WHERE id = 1')
   const upsertRepo = deps.db.prepare(
@@ -268,9 +297,17 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
     return rowToSession(row)
   }
 
-  function persist(sessionId: string | null, state: AffectV2, repoChanged: boolean): void {
+  function persist(
+    sessionId: string | null,
+    state: AffectV2,
+    repoChanged: boolean,
+    foldedAtMs: number | null = null,
+  ): void {
     if (sessionId !== null) {
       const s = state.session
+      // A normal (informative) persist always CLEARS the fold marker: new
+      // state means there is something to fold again later. Only the
+      // session-end/reap path passes a timestamp here.
       upsertSession.run(
         sessionId,
         s.valence,
@@ -285,6 +322,7 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
         JSON.stringify([...s.pendingTools]),
         s.sawExecutionComplete ? 1 : 0,
         AFFECT_FOLD_VERSION_V2,
+        foldedAtMs,
       )
     }
     if (!repoChanged) return
@@ -297,6 +335,36 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
       JSON.stringify([...r.toolRates]),
       AFFECT_FOLD_VERSION_V2,
     )
+  }
+
+  /**
+   * The ONE session-closure fold both delivery paths share (#P1). Loads the
+   * session row, folds its decayed state into the mood at `atMs`, resets the
+   * row to the repository rest point, and stamps `folded_at_ms`. Guarded by
+   * the marker so handler-then-reaper (or a duplicate session-end delivery —
+   * the extension has two client-side paths) folds exactly once.
+   */
+  function foldSessionEndOnce(
+    sessionId: string,
+    atMs: number,
+  ): 'folded' | 'already-folded' | 'no-row' {
+    const row = selectSession.get(sessionId)
+    // No row (or a v1 row) — nothing accumulated, so the closing state IS
+    // the rest point and the fold would be a near-no-op. Never mint.
+    if (!row || row.fold_version !== AFFECT_FOLD_VERSION_V2) return 'no-row'
+    if (row.folded_at_ms !== null) return 'already-folded'
+
+    const repo = loadRepo(atMs)
+    const state: AffectV2 = { session: rowToSession(row), repo }
+    const next = foldHookEventV2(state, { hookEvent: 'session-end' }, atMs)
+    // Reset the session to rest so a resumed session accumulates fresh —
+    // re-folding the old accumulation would double-count it into the mood.
+    const reset: AffectV2 = {
+      session: initialSessionAffect(next.repo, atMs),
+      repo: next.repo,
+    }
+    persist(sessionId, reset, next.repo !== state.repo, atMs)
+    return 'folded'
   }
 
   const unsubscribe = deps.dispatcher.subscribe(
@@ -316,6 +384,21 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
 
         const t = now()
         const sessionId = event.session_id
+
+        // Session-end for a KNOWN session routes through the shared
+        // fold-once path (#P1): marker-guarded against the duplicate
+        // client delivery paths, and shared with the idle reaper. A
+        // session-less session-end keeps the legacy throwaway-session
+        // fold below (its closing state is the rest point — near-no-op).
+        if (
+          event.event_type !== 'affect_input' &&
+          sessionId !== null &&
+          payload['hookEvent'] === 'session-end'
+        ) {
+          foldSessionEndOnce(sessionId, t)
+          return
+        }
+
         const repo = loadRepo(t)
         // A session-less `affect_input` (e.g. a settlement landing after
         // its session closed) folds through a throwaway session: only the
@@ -342,7 +425,85 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
     },
   )
 
+  // Prepared lazily: the sessions table belongs to the broker schema and a
+  // bare test database may not have it — then the heartbeat veto simply
+  // has nothing to veto with.
+  let reapStmt: Database.Statement<
+    [number, string, number],
+    { session_id: string; updated_at_ms: number }
+  > | null = null
+  function reapCandidates(
+    idleCutoffMs: number,
+    heartbeatCutoff: string,
+    limit: number,
+  ): Array<{ session_id: string; updated_at_ms: number }> {
+    if (reapStmt === null) {
+      const hasSessions = deps.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
+        .get()
+      reapStmt = hasSessions
+        ? deps.db.prepare(
+            `SELECT a.session_id, a.updated_at_ms
+               FROM affect_state a
+               LEFT JOIN sessions s ON s.id = a.session_id
+              WHERE a.fold_version = ${AFFECT_FOLD_VERSION_V2}
+                AND a.folded_at_ms IS NULL
+                AND a.updated_at_ms < ?
+                AND (s.last_heartbeat IS NULL OR s.last_heartbeat < ?)
+              ORDER BY a.updated_at_ms ASC
+              LIMIT ?`,
+          )
+        : deps.db.prepare(
+            `SELECT a.session_id, a.updated_at_ms
+               FROM affect_state a
+              WHERE a.fold_version = ${AFFECT_FOLD_VERSION_V2}
+                AND a.folded_at_ms IS NULL
+                AND a.updated_at_ms < ?
+                AND ? != ''
+              ORDER BY a.updated_at_ms ASC
+              LIMIT ?`,
+          )
+    }
+    return reapStmt.all(idleCutoffMs, heartbeatCutoff, limit)
+  }
+
+  /** Default idle threshold: 3× the session half-life — long enough that a
+   *  genuinely open-but-quiet session (whose heartbeat vetoes anyway) is
+   *  never a candidate on timing alone. */
+  const REAP_IDLE_MS = 30 * 60 * 1000
+  /** ~8 missed 15s heartbeats — one network blip never reaps (the probe-
+   *  hysteresis instinct from #48/#51). */
+  const REAP_HEARTBEAT_GRACE_MS = 120 * 1000
+  const REAP_LIMIT = 50
+
   return {
+    foldSessionEnd(sessionId: string, atMs: number): 'folded' | 'already-folded' | 'no-row' {
+      return foldSessionEndOnce(sessionId, Number.isFinite(atMs) ? atMs : now())
+    },
+    reapIdleSessions(opts?: { idleMs?: number; heartbeatGraceMs?: number; limit?: number }): {
+      examined: number
+      folded: number
+    } {
+      const t = now()
+      const idleMs = opts?.idleMs ?? REAP_IDLE_MS
+      const graceMs = opts?.heartbeatGraceMs ?? REAP_HEARTBEAT_GRACE_MS
+      const limit = opts?.limit ?? REAP_LIMIT
+      // sessions.last_heartbeat is a sqlite datetime('now') string (UTC,
+      // second granularity) — compare against the same shape.
+      const heartbeatCutoff = new Date(t - graceMs).toISOString().slice(0, 19).replace('T', ' ')
+      const candidates = reapCandidates(t - idleMs, heartbeatCutoff, limit)
+      let folded = 0
+      for (const c of candidates) {
+        try {
+          // Fold at the session's OWN last-activity time: folding at sweep
+          // time hands the mood a fully-decayed, information-free state.
+          if (foldSessionEndOnce(c.session_id, c.updated_at_ms) === 'folded') folded++
+        } catch (err) {
+          log.debug({ err, sessionId: c.session_id }, 'affect reap skipped one session')
+        }
+      }
+      return { examined: candidates.length, folded }
+    },
     get(sessionId: string): AffectSnapshot | null {
       const row = selectSession.get(sessionId)
       if (!row || row.fold_version !== AFFECT_FOLD_VERSION_V2) return null
