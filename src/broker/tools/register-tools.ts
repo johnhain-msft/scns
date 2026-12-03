@@ -27,6 +27,7 @@ import {
   setMessageDisposition,
 } from '../storage/repositories/message-repository.js'
 import { createTeam, joinTeam } from '../services/team-orchestration.js'
+import { isPathInside } from '../path-containment.js'
 import { registerRole, listRoles } from '../role-registry.js'
 import { appendEvent } from '../storage/repositories/event-repository.js'
 import type { SafetyKernel } from '../services/safety-kernel/safety-kernel.js'
@@ -76,6 +77,7 @@ export function registerTools(
   eventLog: EventLog,
   projectId?: string,
   safetyKernel?: SafetyKernel,
+  projectRoot?: string | null,
 ): void {
   // T056 [US5] (specs/001-learning-memory-loop) — the two OUTWARD actions, registered only when the
   // immutable safety kernel is wired (every call routes through its single check chokepoint and is
@@ -175,6 +177,16 @@ export function registerTools(
     },
     async (args) => {
       try {
+        // Write guard (global-fallback fix): mirror the HTTP routes — a
+        // session claiming a working_dir this broker does not serve is
+        // refused instead of silently landing in the shared brain.
+        if (projectRoot && args.working_dir && !isPathInside(args.working_dir, projectRoot)) {
+          return errorResult(
+            `broker for project '${projectId ?? 'unknown'}' does not serve working_dir ` +
+              `'${args.working_dir}' (outside '${projectRoot}') — register the directory ` +
+              `(scns meta-broker register <root>) or address its own broker`,
+          )
+        }
         // Issue #70: mirror POST /api/register — a known id revives instead
         // of failing on the primary key; interim mail stays in its inbox.
         const existing = findSessionById(db, args.id)

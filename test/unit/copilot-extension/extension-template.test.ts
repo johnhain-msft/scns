@@ -601,8 +601,8 @@ describe('WI-2b — generated auth headers', () => {
 describe('WI-4 — strict-routing guard', () => {
   const source = generateExtensionSource({ brokerUrl: 'http://localhost:3456' })
 
-  it('is env-gated and default OFF (flag read at session runtime)', () => {
-    expect(source).toContain('process.env.SCNS_REQUIRE_PROJECT_BROKER === "1"')
+  it('is env-gated and DEFAULT ON, with =0 as the opt-out (flag read at session runtime)', () => {
+    expect(source).toContain('process.env.SCNS_REQUIRE_PROJECT_BROKER !== "0"')
   })
 
   it('refuses scns_memory_store on any global:* route with an actionable reason', () => {
@@ -644,7 +644,7 @@ describe('WI-4 — strict guard runtime behavior (evaluated handler)', () => {
       'console',
       'brokerRouteLabel',
       `
-      const STRICT_PROJECT_BROKER = process.env.SCNS_REQUIRE_PROJECT_BROKER === "1";
+      const STRICT_PROJECT_BROKER = process.env.SCNS_REQUIRE_PROJECT_BROKER !== "0";
       let strictRoutingWarned = false;
       function strictStoreRefusal() {
         if (!STRICT_PROJECT_BROKER) return null;
@@ -666,22 +666,28 @@ describe('WI-4 — strict guard runtime behavior (evaluated handler)', () => {
     return { refusal: first, warnings }
   }
 
-  it('OFF by default: global route still stores', () => {
-    expect(runGuard({ flag: undefined, label: 'global:default' }).refusal).toBeNull()
+  it('ON by default: unset flag refuses on global routes', () => {
+    expect(runGuard({ flag: undefined, label: 'global:default' }).refusal?.refused).toBe(true)
+    expect(runGuard({ flag: undefined, label: 'global:fallback' }).refusal?.refused).toBe(true)
   })
 
-  it('ON + global:default → refuses; ON + global:fallback → refuses', () => {
+  it('opt-out (=0): global route stores like the legacy client', () => {
+    expect(runGuard({ flag: '0', label: 'global:default' }).refusal).toBeNull()
+  })
+
+  it('explicit =1 still refuses on global routes', () => {
     expect(runGuard({ flag: '1', label: 'global:default' }).refusal?.refused).toBe(true)
     expect(runGuard({ flag: '1', label: 'global:fallback' }).refusal?.refused).toBe(true)
   })
 
-  it('ON + project or env-pinned route → allowed', () => {
+  it('project or env-pinned route → allowed, flag or no flag', () => {
+    expect(runGuard({ flag: undefined, label: 'project:my-repo' }).refusal).toBeNull()
     expect(runGuard({ flag: '1', label: 'project:my-repo' }).refusal).toBeNull()
-    expect(runGuard({ flag: '1', label: 'env:SCNS_BROKER_URL' }).refusal).toBeNull()
+    expect(runGuard({ flag: undefined, label: 'env:SCNS_BROKER_URL' }).refusal).toBeNull()
   })
 
   it('warns exactly once across repeated refusals', () => {
-    const { warnings } = runGuard({ flag: '1', label: 'global:default' })
+    const { warnings } = runGuard({ flag: undefined, label: 'global:default' })
     expect(warnings).toHaveLength(1)
   })
 })
@@ -893,6 +899,7 @@ describe('child blue/green port swap, from the session side (#61)', () => {
       const BROKER_TOKEN = "";
       const TIMEOUT_MS = 5000;
       const IS_TEAM_MODE = false;
+      let extensionCwd = null;
       ${resolution}
       ${helpers}
       return {
@@ -1777,5 +1784,56 @@ describe('issue #70 — forwardHook captures identity from any invocation', () =
     rt.forwardHook('onPostToolUse', { toolName: 'bash' }, null)
     expect(rt.getId()).toBe('late-bound-id')
     expect(rt.getCwd()).toBe('/real/project')
+  })
+
+  it('latches cwd from workingDirectory (newer runtimes) and claims it on every forward', () => {
+    const sent: any[] = []
+    const source = generateExtensionSource({ brokerUrl: 'http://localhost:3456' })
+    const start = source.indexOf('function forwardHook')
+    const end = source.indexOf('let extensionSessionId')
+    const forwardSrc = source.slice(start, end)
+    const factory = new Function(
+      'fireAndForget',
+      `let extensionSessionId = null;
+       let extensionCwd = null;
+       ${forwardSrc}
+       return { forwardHook, getCwd: () => extensionCwd, sent: () => null };`,
+    )
+    const rt = factory((_path: string, body: any) => sent.push(body))
+
+    // Prompt hooks on 1.0.119 carry workingDirectory but no legacy cwd.
+    rt.forwardHook(
+      'onUserPromptSubmitted',
+      { prompt: 'hello', workingDirectory: '/real/project' },
+      'sid-1',
+    )
+    expect(rt.getCwd()).toBe('/real/project')
+    expect(sent[0].metadata.cwd).toBe('/real/project')
+
+    // A hook input with NEITHER field still claims the latched identity,
+    // so session-end (whose input is just a reason) carries the cwd too.
+    rt.forwardHook('onSessionEnd', { reason: 'exit' }, 'sid-1')
+    expect(sent[1].metadata.cwd).toBe('/real/project')
+  })
+
+  it('authHeaders claims the latched cwd via X-SCNS-Cwd for the server-side write guard', () => {
+    const source = generateExtensionSource({ brokerUrl: 'http://localhost:3456' })
+    const start = source.indexOf('function authHeaders()')
+    const end = source.indexOf('async function postBrokerVerboseOnce', start)
+    const helperSrc = source.slice(start, end)
+    const factory = new Function(
+      `const BROKER_TOKEN = "tok";
+       let extensionCwd = null;
+       ${helperSrc.slice(0, helperSrc.indexOf('async function'))}
+       return {
+         headers: () => authHeaders(),
+         setCwd: (c) => { extensionCwd = c; },
+       };`,
+    )
+    const rt = factory()
+    expect(rt.headers()['X-SCNS-Cwd']).toBeUndefined()
+    rt.setCwd('/real/project')
+    expect(rt.headers()['X-SCNS-Cwd']).toBe('/real/project')
+    expect(rt.headers()['Authorization']).toBe('Bearer tok')
   })
 })

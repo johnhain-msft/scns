@@ -34,6 +34,7 @@ import {
   type ClassifiableNegativeMemory,
 } from '../../memory/negative-memory-applicator.js'
 import { applyDial, GUARDRAIL_FLOOR_DIAL } from '../../affect/dials.js'
+import { SCNS_CWD_CONTEXT, type ScnsCwdContext } from '../middleware/write-guard.js'
 import {
   injectionRelevanceEnabled,
   makePromptRelevanceScorer,
@@ -237,11 +238,11 @@ export interface DashboardRouteDeps {
     }>
   }
   readonly memorySearch?: {
-    search(query: string, topK: number): Promise<unknown>
+    search(query: string, topK: number, opts?: { skipExperience?: boolean }): Promise<unknown>
     briefing?(
       query: string,
       topK: number,
-      opts?: { sessionId?: string; cwd?: string },
+      opts?: { sessionId?: string; cwd?: string; skipExperience?: boolean },
     ): Promise<unknown>
     /**
      * #105 — annotate the retrieval-moment affect sample onto the experience
@@ -795,10 +796,27 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
       }
       const q = (req.query['q'] as string) || ''
       const topK = Math.min(Math.max(parseInt(req.query['top_k'] as string, 10) || 10, 1), 100)
-      const out = await deps.memorySearch.search(q, topK)
+      // Write-guard rider: the search itself is a read and always answers,
+      // but the retrieval_experience row it normally appends is a WRITE —
+      // a request claiming a foreign cwd gets results with no row and no
+      // experienceId (nothing for it to settle a verdict onto later).
+      const cwdCtx = res.locals[SCNS_CWD_CONTEXT] as ScnsCwdContext | undefined
+      const foreignCwd = !!(cwdCtx && cwdCtx.claimed !== null && !cwdCtx.served)
+      const out = await deps.memorySearch.search(
+        q,
+        topK,
+        foreignCwd ? { skipExperience: true } : undefined,
+      )
       // T024 [US2]: the live adapter returns { results, experienceId } so the human verdict can bind
       // per-attempt; a legacy array-shaped adapter is wrapped unchanged.
-      res.json(out !== null && typeof out === 'object' && 'results' in out ? out : { results: out })
+      const shaped =
+        out !== null && typeof out === 'object' && 'results' in out ? out : { results: out }
+      if (foreignCwd && shaped !== null && typeof shaped === 'object' && 'experienceId' in shaped) {
+        const { experienceId: _dropped, ...rest } = shaped as Record<string, unknown>
+        res.json(rest)
+        return
+      }
+      res.json(shaped)
     } catch (err) {
       next(err)
     }
@@ -1209,6 +1227,14 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
         return
       }
 
+      // Write-guard rider: the briefing is a read (an unregistered cwd may
+      // ask the global brain questions) but the retrieval_experience row it
+      // creates is a WRITE. A request claiming a foreign cwd is served the
+      // briefing with no experience row, no experienceId, and no affect
+      // annotation — nothing it can settle onto or feed back later.
+      const ctxCwd = res.locals[SCNS_CWD_CONTEXT] as ScnsCwdContext | undefined
+      const foreignCwd = !!(ctxCwd && ctxCwd.claimed !== null && !ctxCwd.served)
+
       // #104 — optional affect snapshot rider: present only when the affect
       // service is enabled AND this session has recorded state. Exposure
       // only; the extension consumes nothing from it yet.
@@ -1255,6 +1281,7 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
               ...(parsed.data.clientTimeoutMs
                 ? { clientTimeoutMs: parsed.data.clientTimeoutMs }
                 : {}),
+              ...(foreignCwd ? { skipExperience: true } : {}),
             })) as {
               text?: string
               chunkIds?: readonly number[]
@@ -1266,7 +1293,11 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
             }
             if (typeof b?.experienceId === 'number') experienceId = b.experienceId
           } else {
-            const results = (await deps.memorySearch.search(parsed.data.prompt, 5)) as {
+            const results = (await deps.memorySearch.search(
+              parsed.data.prompt,
+              5,
+              foreignCwd ? { skipExperience: true } : undefined,
+            )) as {
               results?: readonly { content?: string }[]
             }
             if (results?.results?.length) {
