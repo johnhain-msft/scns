@@ -296,4 +296,69 @@ describe('scns update (issue #65)', () => {
     expect(calls.some((c) => c.file === 'systemctl')).toBe(true)
     expect(calls.some((c) => c.file === 'launchctl')).toBe(false)
   })
+
+  // ── --branch <name>: the release-channel option ────────────────────────
+  // The merge SOURCE becomes <source>/<name>; the local branch the merge
+  // lands on is still main, and every posture rule applies unchanged.
+
+  /** happyScript with every source-branch reference rekeyed to a channel. */
+  function channelScript(channel: string): Record<string, UpdateRunResult[]> {
+    return {
+      'git rev-parse --show-toplevel': [ok(`${ROOT}\n`)],
+      [`git -C ${ROOT} status --porcelain`]: [ok('')],
+      [`git -C ${ROOT} rev-parse --abbrev-ref HEAD`]: [ok('main\n')],
+      [`git -C ${ROOT} remote get-url upstream`]: [ok('https://github.com/acme/tool.git\n')],
+      [`git -C ${ROOT} fetch upstream`]: [ok()],
+      [`git -C ${ROOT} rev-parse HEAD`]: [ok(`${OLD}\n`)],
+      [`git -C ${ROOT} rev-parse upstream/${channel}`]: [ok(`${NEW}\n`)],
+      [`git -C ${ROOT} rev-list --count HEAD..upstream/${channel}`]: [ok('2\n')],
+      [`git -C ${ROOT} log --oneline --max-count=10 HEAD..upstream/${channel}`]: [
+        ok('bbbbbbb fix: two\naaaaaaa feat: one\n'),
+      ],
+      [`git -C ${ROOT} merge --no-edit upstream/${channel}`]: [ok('Merge made.\n')],
+      'npm ci --include=dev': [ok()],
+      'npm run build': [ok()],
+      'launchctl kickstart -k gui/501/com.scns.broker': [ok()],
+      'launchctl kickstart -k gui/501/com.scns.meta-broker': [ok()],
+    }
+  }
+
+  it('--branch preview merges upstream/preview while everything else stays identical', async () => {
+    const { result, calls } = await runWithCalls(
+      channelScript('preview'),
+      opts({ branch: 'preview' }),
+    )
+    expect(result.refusal).toBeNull()
+    expect(result.ok).toBe(true)
+    expect(result.mergedCount).toBe(2)
+    expect(result.steps.join('\n')).toContain('upstream/preview')
+    // not a single git call references upstream/main
+    expect(
+      calls.some((c) => c.file === 'git' && c.args.some((a) => a.includes('upstream/main'))),
+    ).toBe(false)
+    // the never-push posture is channel-independent
+    expect(calls.some((c) => c.file === 'git' && c.args.includes('push'))).toBe(false)
+  })
+
+  it('refuses when the source has no such channel branch', async () => {
+    const script = channelScript('preview')
+    script[`git -C ${ROOT} rev-parse upstream/preview`] = [fail('unknown revision')]
+    const { result, calls } = await runWithCalls(script, opts({ branch: 'preview' }))
+    expect(result.ok).toBe(false)
+    expect(result.refusal).toContain('preview')
+    expect(calls.some((c) => c.args.includes('merge'))).toBe(false)
+  })
+
+  it('still requires HEAD to be on local main even with --branch', async () => {
+    const { result } = await runWithCalls(
+      {
+        'git rev-parse --show-toplevel': [ok(`${ROOT}\n`)],
+        [`git -C ${ROOT} status --porcelain`]: [ok('')],
+        [`git -C ${ROOT} rev-parse --abbrev-ref HEAD`]: [ok('preview\n')],
+      },
+      opts({ branch: 'preview' }),
+    )
+    expect(result.ok).toBe(false)
+    expect(result.refusal).toMatch(/main/)
+  })
 })
