@@ -10,6 +10,12 @@
  *   npm ci --include=dev && npm run build
  *   restart via the installed supervision root
  *
+ * `--branch <name>` switches WHICH source branch is merged down
+ * (`upstream/<name>` instead of `upstream/main`) — the release-channel
+ * option: a home can follow a pre-release line such as `preview`. Nothing
+ * else changes: the merge still lands on the LOCAL `main`, and every
+ * refusal and posture rule below applies identically.
+ *
  * Posture (docs/plans/public-private-split.md, question 3):
  * - Refuses on a dirty work tree, and when HEAD is not `main`.
  * - Stops with guidance on a merge conflict — never resolves silently. After
@@ -70,6 +76,12 @@ export interface UpdateOptions {
    */
   readonly rebuild: boolean
   readonly restartTargets: ReadonlyArray<UpdateRestartTarget>
+  /**
+   * `--branch <name>`: the SOURCE branch merged down (`<source>/<name>`).
+   * Defaults to `main`. The local branch the merge lands on is always
+   * `main` regardless — this selects a release channel, not a checkout.
+   */
+  readonly branch?: string
 }
 
 export interface UpdateResult {
@@ -95,6 +107,7 @@ function firstLine(text: string): string {
 }
 
 export async function runUpdate(opts: UpdateOptions, deps: UpdateDeps): Promise<UpdateResult> {
+  const sourceBranch = opts.branch ?? 'main'
   const steps: string[] = []
   let source: 'upstream' | 'origin' | null = null
   let fromSha: string | null = null
@@ -160,21 +173,21 @@ export async function runUpdate(opts: UpdateOptions, deps: UpdateDeps): Promise<
   const head = await git('rev-parse', 'HEAD')
   if (!head.ok) return refuse('could not resolve HEAD')
   fromSha = head.stdout.trim()
-  const remote = await git('rev-parse', `${source}/main`)
-  if (!remote.ok) return refuse(`${source} has no main branch — nothing to merge down`)
+  const remote = await git('rev-parse', `${source}/${sourceBranch}`)
+  if (!remote.ok) return refuse(`${source} has no ${sourceBranch} branch — nothing to merge down`)
   toSha = remote.stdout.trim()
 
   let needsMerge = false
   if (fromSha === toSha) {
-    steps.push(`already up to date with ${source}/main at ${short(toSha)}`)
+    steps.push(`already up to date with ${source}/${sourceBranch} at ${short(toSha)}`)
   } else {
-    const behind = await git('rev-list', '--count', `HEAD..${source}/main`)
+    const behind = await git('rev-list', '--count', `HEAD..${source}/${sourceBranch}`)
     if (!behind.ok) return refuse('could not compute the commit range')
     mergedCount = Number.parseInt(behind.stdout.trim(), 10) || 0
     if (mergedCount === 0) {
       // Home-only commits (merged scns/auto branches and the like) sit on
       // top of the last upstream point — nothing to take is normal here.
-      steps.push(`local main is ahead of ${source}/main — nothing to take`)
+      steps.push(`local main is ahead of ${source}/${sourceBranch} — nothing to take`)
     } else {
       needsMerge = true
     }
@@ -188,25 +201,30 @@ export async function runUpdate(opts: UpdateOptions, deps: UpdateDeps): Promise<
   // 7. Merge, surfacing the incoming range first so the operator can see
   //    what they are taking.
   if (needsMerge) {
-    const incoming = await git('log', '--oneline', '--max-count=10', `HEAD..${source}/main`)
+    const incoming = await git(
+      'log',
+      '--oneline',
+      '--max-count=10',
+      `HEAD..${source}/${sourceBranch}`,
+    )
     if (incoming.ok && incoming.stdout.trim() !== '') {
-      steps.push(`taking ${mergedCount} commit(s) from ${source}/main:`)
+      steps.push(`taking ${mergedCount} commit(s) from ${source}/${sourceBranch}:`)
       for (const line of incoming.stdout.trim().split('\n')) steps.push(`  ${line}`)
       if (mergedCount > 10) steps.push(`  … and ${mergedCount - 10} more`)
     }
-    const merge = await git('merge', '--no-edit', `${source}/main`)
+    const merge = await git('merge', '--no-edit', `${source}/${sourceBranch}`)
     if (!merge.ok) {
       // Leave the tree exactly as found — a half-merged tree is worse than
       // no update. The abort is best-effort; its own failure changes nothing
       // about the refusal.
       await git('merge', '--abort')
       return refuse(
-        `merge conflict with ${source}/main — the install and upstream changed the same code. ` +
-          `Resolve by hand (git merge ${source}/main, fix conflicts, commit), ` +
+        `merge conflict with ${source}/${sourceBranch} — the install and upstream changed the same code. ` +
+          `Resolve by hand (git merge ${source}/${sourceBranch}, fix conflicts, commit), ` +
           `then rerun: scns update --rebuild. Detail: ${firstLine(merge.stderr || merge.stdout)}`,
       )
     }
-    steps.push(`merged ${source}/main: ${short(fromSha)} → ${short(toSha)}`)
+    steps.push(`merged ${source}/${sourceBranch}: ${short(fromSha)} → ${short(toSha)}`)
   }
 
   // 8. Install. --include=dev is load-bearing: see the module header.
