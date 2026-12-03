@@ -532,12 +532,14 @@ CREATE TABLE IF NOT EXISTS kernel_audit (
 CREATE INDEX IF NOT EXISTS idx_kernel_audit_session ON kernel_audit(session_id);
 CREATE INDEX IF NOT EXISTS idx_kernel_audit_gate ON kernel_audit(gate, allow);
 
--- #104 — per-session affect state folded from hook_received outcome
--- signals. Mirrors `ensureAffectStateTable` in
--- src/broker/services/affect-state.ts (which covers pre-existing DBs).
--- Written only when the affect service is enabled (SCNS_AFFECT=1); read
--- back decay-applied. fold_version stamps which fold produced the row so
--- later revisions never silently mix incomparable states.
+-- #104/#112 — per-session affect state folded from hook_received and
+-- affect_input events. Mirrors `ensureAffectStateTable` in
+-- src/broker/services/affect-state.ts (which covers pre-existing DBs with
+-- additive ALTERs). Written only when the affect service is enabled
+-- (SCNS_AFFECT=1); read back decay-applied toward the repository rest
+-- point. fold_version stamps which fold produced the row so later
+-- revisions never silently mix incomparable states (v2 treats v1 rows as
+-- absent; they stay distinguishable by their stamp).
 CREATE TABLE IF NOT EXISTS affect_state (
   session_id TEXT PRIMARY KEY,
   valence REAL NOT NULL,
@@ -547,5 +549,23 @@ CREATE TABLE IF NOT EXISTS affect_state (
   failures INTEGER NOT NULL DEFAULT 0,
   denials INTEGER NOT NULL DEFAULT 0,
   errors INTEGER NOT NULL DEFAULT 0,
+  corrections INTEGER NOT NULL DEFAULT 0,
+  tool_rates TEXT,
+  pending_tools TEXT,
+  saw_execution_complete INTEGER NOT NULL DEFAULT 0,
+  fold_version INTEGER NOT NULL
+);
+
+-- #112 — the repository-level affect state: the slow mood (where a new
+-- session rests) and the slow per-tool expected-success rates the
+-- surprise appraisal seeds from. One row per broker database (one
+-- database per repository). Same cache-of-the-fold status as above.
+CREATE TABLE IF NOT EXISTS affect_repo_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  mood_valence REAL NOT NULL,
+  mood_arousal REAL NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  sessions_folded INTEGER NOT NULL DEFAULT 0,
+  tool_rates TEXT,
   fold_version INTEGER NOT NULL
 );

@@ -1,9 +1,9 @@
 /**
- * Affect state service (#104) — the broker-side subscriber: real in-memory
- * DB, real dispatcher. Hook events flow in exactly as the hooks route
- * dispatches them (payload = metadata spread + hookEvent/tool/model);
- * state rows come back decay-applied; nothing here can throw into the
- * dispatch path.
+ * Affect state service (#104, fold v2 per #112) — the broker-side
+ * subscriber: real in-memory DB, real dispatcher. Hook and affect_input
+ * events flow in exactly as the routes dispatch them; state rows come back
+ * decay-applied toward the repository rest point; nothing here can throw
+ * into the dispatch path; v1-stamped rows are invisible to the v2 fold.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
@@ -19,25 +19,33 @@ import {
   ensureAffectStateTable,
   type AffectStateService,
 } from '../../../src/broker/services/affect-state.js'
-import { AFFECT_HALF_LIFE_MS } from '../../../src/affect/core.js'
+import { AFFECT_FOLD_VERSION_V2, AFFECT_V2_HALF_LIFE_MS } from '../../../src/affect/state-v2.js'
 
 const T0 = 1_700_000_000_000
 
-describe('affect-state service (#104)', () => {
+describe('affect-state service (#104 service, #112 fold)', () => {
   let db: Database.Database
   let dispatcher: EventDispatcher
   let service: AffectStateService
   let nowMs: number
 
-  function hookEvent(sessionId: string | null, payload: unknown, id = 1): TypedEvent {
+  function typedEvent(
+    eventType: 'hook_received' | 'affect_input',
+    sessionId: string | null,
+    payload: unknown,
+    id = 1,
+  ): TypedEvent {
     return {
       id,
-      event_type: 'hook_received',
+      event_type: eventType,
       session_id: sessionId,
       payload: typeof payload === 'string' ? payload : JSON.stringify(payload),
       created_at: new Date(nowMs).toISOString(),
     }
   }
+
+  const hookEvent = (sessionId: string | null, payload: unknown, id = 1): TypedEvent =>
+    typedEvent('hook_received', sessionId, payload, id)
 
   beforeEach(() => {
     db = new DatabaseCtor(':memory:')
@@ -51,31 +59,48 @@ describe('affect-state service (#104)', () => {
     db.close()
   })
 
-  it('folds post-tool-use outcomes into per-session state', () => {
-    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'post-tool-use', resultType: 'failure' }))
+  it('folds tool outcomes into per-session state, stamped fold_version 2', () => {
+    dispatcher.dispatch(
+      hookEvent('s1', { hookEvent: 'post-tool-use', tool: 'shell', resultType: 'failure' }),
+    )
     nowMs += 10
     dispatcher.dispatch(
       hookEvent('s1', { hookEvent: 'pre-tool-use', permissionDecision: 'deny' }, 2),
     )
-
     const snap = service.get('s1')
     expect(snap).not.toBeNull()
     expect(snap!.valence).toBeLessThan(0)
     expect(snap!.arousal).toBeGreaterThan(0)
-    expect(snap!.counts).toMatchObject({ events: 2, failures: 1, denials: 1 })
-    expect(snap!.foldVersion).toBe(1)
+    expect(snap!.counts).toMatchObject({ events: 2, failures: 1, denials: 1, corrections: 0 })
+    expect(snap!.foldVersion).toBe(AFFECT_FOLD_VERSION_V2)
+    // #112 exposure: the five-corner projection and the mood ride along
+    expect(snap!.shares.alarm).toBeGreaterThan(0)
+    const total =
+      snap!.shares.rest +
+      snap!.shares.flow +
+      snap!.shares.settled +
+      snap!.shares.alarm +
+      snap!.shares.stuck
+    expect(total).toBeCloseTo(1, 9)
+    expect(snap!.mood).toEqual({ valence: 0, arousal: 0 })
   })
 
   it('keeps sessions isolated', () => {
-    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'post-tool-use', resultType: 'failure' }))
-    dispatcher.dispatch(hookEvent('s2', { hookEvent: 'post-tool-use', resultType: 'success' }, 2))
+    dispatcher.dispatch(
+      hookEvent('s1', { hookEvent: 'post-tool-use', tool: 'x', resultType: 'failure' }),
+    )
+    dispatcher.dispatch(
+      hookEvent('s2', { hookEvent: 'post-tool-use', tool: 'x', resultType: 'success' }, 2),
+    )
     expect(service.get('s1')!.valence).toBeLessThan(0)
     expect(service.get('s2')!.valence).toBeGreaterThan(0)
     expect(service.get('s3')).toBeNull()
   })
 
-  it('session-start resets to a fresh neutral episode', () => {
-    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'post-tool-use', resultType: 'failure' }))
+  it('session-start resets to the repository rest point', () => {
+    dispatcher.dispatch(
+      hookEvent('s1', { hookEvent: 'post-tool-use', tool: 'x', resultType: 'failure' }),
+    )
     expect(service.get('s1')!.counts.failures).toBe(1)
 
     nowMs += 1000
@@ -83,48 +108,160 @@ describe('affect-state service (#104)', () => {
     const snap = service.get('s1')!
     expect(snap.valence).toBe(0)
     expect(snap.arousal).toBe(0)
-    expect(snap.counts).toEqual({ events: 0, failures: 0, denials: 0, errors: 0 })
+    expect(snap.counts).toEqual({ events: 0, failures: 0, denials: 0, errors: 0, corrections: 0 })
+  })
+
+  it('session-end folds the mood; the next session rests on it', () => {
+    for (let i = 0; i < 5; i++) {
+      dispatcher.dispatch(
+        hookEvent('s1', { hookEvent: 'post-tool-use', tool: 'x', resultType: 'failure' }, i + 1),
+      )
+      nowMs += 1000
+    }
+    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'session-end', reason: 'complete' }, 6))
+    nowMs += 1000
+    dispatcher.dispatch(hookEvent('s2', { hookEvent: 'session-start', source: 'fresh' }, 7))
+    const snap = service.get('s2')!
+    expect(snap.valence).toBeLessThan(0)
+    expect(snap.mood.valence).toBeLessThan(0)
+    expect(snap.valence).toBeCloseTo(snap.mood.valence, 10)
   })
 
   it('reads come back decay-applied without a write', () => {
-    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'post-tool-use', resultType: 'failure' }))
+    dispatcher.dispatch(
+      hookEvent('s1', { hookEvent: 'post-tool-use', tool: 'x', resultType: 'failure' }),
+    )
     const fresh = service.get('s1')!
-    nowMs += AFFECT_HALF_LIFE_MS
+    nowMs += AFFECT_V2_HALF_LIFE_MS
     const cooled = service.get('s1')!
+    // mood is 0 here, so the rest point is 0 and one half-life halves it
     expect(cooled.valence).toBeCloseTo(fresh.valence / 2, 10)
     expect(cooled.counts).toEqual(fresh.counts)
   })
 
+  it('consumes affect_input events (novelty; session-less settlements hit the mood)', () => {
+    dispatcher.dispatch(typedEvent('affect_input', 's1', { kind: 'novelty', maxSim: 0.1 }))
+    const snap = service.get('s1')!
+    expect(snap.arousal).toBeGreaterThan(0)
+    expect(snap.valence).toBe(0)
+
+    // a settlement that outlived its session: no session row, mood moves
+    dispatcher.dispatch(
+      typedEvent('affect_input', null, { kind: 'settled-outcome', value: 0.2 }, 2),
+    )
+    expect(service.get('ghost')).toBeNull()
+    expect(service.get('s1')!.mood.valence).toBeLessThan(0)
+  })
+
+  it('treats v1-stamped rows as absent and re-folds from the rest point', () => {
+    db.prepare(
+      `INSERT INTO affect_state
+         (session_id, valence, arousal, updated_at_ms, events, failures, denials, errors, fold_version)
+       VALUES ('s1', -0.9, 0.9, ?, 50, 20, 5, 5, 1)`,
+    ).run(T0)
+    expect(service.get('s1')).toBeNull()
+
+    dispatcher.dispatch(
+      hookEvent('s1', { hookEvent: 'post-tool-use', tool: 'x', resultType: 'success' }),
+    )
+    const snap = service.get('s1')!
+    expect(snap.foldVersion).toBe(AFFECT_FOLD_VERSION_V2)
+    // the v1 numbers did NOT leak into the v2 fold
+    expect(snap.valence).toBeGreaterThan(0)
+    expect(snap.counts.events).toBe(1)
+  })
+
+  it('state survives a service restart on the same database', () => {
+    dispatcher.dispatch(
+      hookEvent('s1', { hookEvent: 'post-tool-use', tool: 'flaky', resultType: 'failure' }),
+    )
+    const before = service.get('s1')!
+    service.stop()
+
+    service = createAffectStateService({ db, dispatcher, now: () => nowMs })
+    const after = service.get('s1')!
+    expect(after.valence).toBe(before.valence)
+    expect(after.counts).toEqual(before.counts)
+    // the revived fast rate still habituates: a second identical failure
+    // moves the state LESS than the first did from neutral
+    dispatcher.dispatch(
+      hookEvent('s1', { hookEvent: 'post-tool-use', tool: 'flaky', resultType: 'failure' }, 2),
+    )
+    const second = service.get('s1')!
+    expect(Math.abs(second.valence - after.valence)).toBeLessThan(Math.abs(before.valence))
+  })
+
   it('ignores events with no session, uninformative events, and junk payloads', () => {
     dispatcher.dispatch(hookEvent(null, { hookEvent: 'post-tool-use', resultType: 'failure' }))
-    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'session-end' }, 2))
-    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'pre-tool-use' }, 3))
-    dispatcher.dispatch(hookEvent('s1', 'not json at all', 4))
-    dispatcher.dispatch(hookEvent('s1', '"a bare string"', 5))
+    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'pre-tool-use', tool: 'x' }, 2))
+    dispatcher.dispatch(hookEvent('s1', 'not json at all', 3))
+    dispatcher.dispatch(hookEvent('s1', '"a bare string"', 4))
+    dispatcher.dispatch(typedEvent('affect_input', 's1', { kind: 'unknown' }, 5))
     expect(service.get('s1')).toBeNull()
   })
 
   it('a broken payload never throws into the dispatch path', () => {
     expect(() => dispatcher.dispatch(hookEvent('s1', '{truncated', 1))).not.toThrow()
-    // and the service still works afterwards
-    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'user-prompt' }, 2))
+    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'user-prompt', prompt: 'keep going' }, 2))
     expect(service.get('s1')!.counts.events).toBe(1)
   })
 
   it('stop() unsubscribes — later events change nothing', () => {
-    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'post-tool-use', resultType: 'failure' }))
+    dispatcher.dispatch(
+      hookEvent('s1', { hookEvent: 'post-tool-use', tool: 'x', resultType: 'failure' }),
+    )
     const before = service.get('s1')!
     service.stop()
-    dispatcher.dispatch(hookEvent('s1', { hookEvent: 'post-tool-use', resultType: 'failure' }, 2))
+    dispatcher.dispatch(
+      hookEvent('s1', { hookEvent: 'post-tool-use', tool: 'x', resultType: 'failure' }, 2),
+    )
     expect(service.get('s1')!.counts).toEqual(before.counts)
+    // re-create so afterEach's stop() has a live service to stop
+    service = createAffectStateService({ db, dispatcher, now: () => nowMs })
   })
 
-  it('ensureAffectStateTable is idempotent and covers pre-existing DBs', () => {
-    ensureAffectStateTable(db)
-    ensureAffectStateTable(db)
-    const row = db
-      .prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type='table' AND name='affect_state'")
+  it('ensureAffectStateTable is idempotent and upgrades pre-#112 shapes additively', () => {
+    const bare = new DatabaseCtor(':memory:')
+    // the v1 shape, as a pre-upgrade database would have it
+    bare.exec(`
+      CREATE TABLE affect_state (
+        session_id TEXT PRIMARY KEY,
+        valence REAL NOT NULL,
+        arousal REAL NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        events INTEGER NOT NULL DEFAULT 0,
+        failures INTEGER NOT NULL DEFAULT 0,
+        denials INTEGER NOT NULL DEFAULT 0,
+        errors INTEGER NOT NULL DEFAULT 0,
+        fold_version INTEGER NOT NULL
+      )
+    `)
+    bare
+      .prepare(
+        `INSERT INTO affect_state
+           (session_id, valence, arousal, updated_at_ms, fold_version)
+         VALUES ('old', -0.5, 0.5, ?, 1)`,
+      )
+      .run(T0)
+    ensureAffectStateTable(bare)
+    ensureAffectStateTable(bare)
+    const cols = (bare.prepare('PRAGMA table_info(affect_state)').all() as { name: string }[]).map(
+      (c) => c.name,
+    )
+    expect(cols).toContain('corrections')
+    expect(cols).toContain('tool_rates')
+    expect(cols).toContain('saw_execution_complete')
+    // the v1 row survived the upgrade untouched
+    const row = bare
+      .prepare("SELECT valence, fold_version FROM affect_state WHERE session_id = 'old'")
+      .get() as { valence: number; fold_version: number }
+    expect(row).toEqual({ valence: -0.5, fold_version: 1 })
+    const tables = bare
+      .prepare(
+        "SELECT COUNT(*) n FROM sqlite_master WHERE type='table' AND name='affect_repo_state'",
+      )
       .get() as { n: number }
-    expect(row.n).toBe(1)
+    expect(tables.n).toBe(1)
+    bare.close()
   })
 })
