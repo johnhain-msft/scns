@@ -218,6 +218,47 @@ describe('Hook routes — POST /api/hooks/:event', () => {
     expect(body.acknowledged).toBe(true)
   })
 
+  it('P2: the validated exitCode reaches the hook_received payload (and cannot be spoofed via metadata)', async () => {
+    const res = await request(server, 'POST', '/api/hooks/post-tool-use', {
+      event: 'post-tool-use',
+      sessionId: 'exit-sess',
+      tool: 'bash',
+      timestamp: '2025-01-01T09:00:00Z',
+      exitCode: 2,
+      metadata: { hookName: 'onPostToolUse', resultType: 'success', exitCode: 'spoofed' },
+    })
+    expect(res.status).toBe(200)
+    const row = db
+      .prepare(
+        `SELECT payload FROM events
+          WHERE event_type = 'hook_received' AND session_id = 'exit-sess'
+          ORDER BY id DESC LIMIT 1`,
+      )
+      .get() as { payload: string }
+    const payload = JSON.parse(row.payload) as Record<string, unknown>
+    expect(payload['exitCode']).toBe(2)
+    expect(payload['hookEvent']).toBe('post-tool-use')
+  })
+
+  it('P2: no exitCode in the body → none in the payload', async () => {
+    const res = await request(server, 'POST', '/api/hooks/post-tool-use', {
+      event: 'post-tool-use',
+      sessionId: 'noexit-sess',
+      tool: 'bash',
+      timestamp: '2025-01-01T09:01:00Z',
+      metadata: { hookName: 'onPostToolUse', resultType: 'success' },
+    })
+    expect(res.status).toBe(200)
+    const row = db
+      .prepare(
+        `SELECT payload FROM events
+          WHERE event_type = 'hook_received' AND session_id = 'noexit-sess'
+          ORDER BY id DESC LIMIT 1`,
+      )
+      .get() as { payload: string }
+    expect('exitCode' in (JSON.parse(row.payload) as Record<string, unknown>)).toBe(false)
+  })
+
   it('POST enriched tool-use with mcpServer and toolArgs → 200 + callback receives all fields', async () => {
     const res = await request(server, 'POST', '/api/hooks/tool-use', {
       event: 'tool-use',

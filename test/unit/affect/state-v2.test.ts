@@ -383,3 +383,101 @@ describe('fold version stamp', () => {
     expect(AFFECT_FOLD_VERSION_V2).toBe(2)
   })
 })
+
+/**
+ * P2 — the command-level exit-code channel. A bash tool reports SUCCESS
+ * even when its command exits non-zero (verified live: exit 2 →
+ * resultType "success"), so non-zero exits arrive as structural
+ * `exitCode` metadata on the post-tool-use hook and fold as a weaker,
+ * expectation-gated, arousal-leaning reading on their own rate series.
+ */
+describe('P2 — exit-code readings (expectation-gated, never distress by default)', () => {
+  const postToolExit = (state: AffectV2, exitCode: number, tMs: number, tool = 'bash'): AffectV2 =>
+    foldHookEventV2(
+      state,
+      { hookEvent: 'post-tool-use', tool, resultType: 'success', exitCode },
+      tMs,
+    )
+
+  it('a surprising non-zero exit moves arousal more than valence', () => {
+    const before = fresh()
+    const after = postToolExit(before, 2, T0 + 1000)
+    const dv = Math.abs(after.session.valence - before.session.valence)
+    const da = after.session.arousal - before.session.arousal
+    expect(da).toBeGreaterThan(0)
+    expect(da).toBeGreaterThan(dv)
+  })
+
+  it('repeated non-zero exits habituate — the tenth is quieter than the first', () => {
+    let state = fresh()
+    const first = postToolExit(state, 1, T0 + 1000)
+    const firstArousalDelta = first.session.arousal - state.session.arousal
+
+    state = first
+    for (let i = 2; i <= 9; i++) state = postToolExit(state, 1, T0 + i * 1000)
+    const before10 = state
+    const after10 = postToolExit(state, 1, T0 + 10_000)
+    const tenthArousalDelta = after10.session.arousal - before10.session.arousal
+
+    expect(tenthArousalDelta).toBeLessThan(firstArousalDelta)
+    // The expectation series itself has dropped well below its seed.
+    const rate = [...after10.session.toolRates.entries()].find(([k]) => k.includes('bash'))
+    expect(rate).toBeDefined()
+    expect(rate![1]).toBeLessThan(0.5)
+  })
+
+  it('a zero exit settles the expectation without a reading', () => {
+    // Difference the exit channel against the identical event WITHOUT an
+    // exit code: the tool-success appraisal is shared, so the exit-0
+    // contribution must be exactly one rate-map entry and nothing else.
+    const withExit = postToolExit(fresh(), 0, T0)
+    const without = foldHookEventV2(
+      fresh(),
+      { hookEvent: 'post-tool-use', tool: 'bash', resultType: 'success' },
+      T0,
+    )
+    expect(withExit.session.valence).toBe(without.session.valence)
+    expect(withExit.session.arousal).toBe(without.session.arousal)
+    expect(withExit.session.counts).toEqual(without.session.counts)
+    expect(withExit.session.toolRates.size).toBe(without.session.toolRates.size + 1)
+  })
+
+  it('never counts a non-zero exit as a tool failure', () => {
+    const after = postToolExit(fresh(), 2, T0 + 1000)
+    expect(after.session.counts.failures).toBe(0)
+  })
+
+  it('folds independently of the execution_complete dedup', () => {
+    // A live session: the listener stream is authoritative, so the
+    // post-tool-use branch normally degrades to plain activity — but the
+    // exit code only exists on the hook, so it must still read.
+    let state = completeCall(fresh(), 'bash', true, 'c1', T0)
+    expect(state.session.sawExecutionComplete).toBe(true)
+    const before = state
+    const after = postToolExit(state, 2, T0 + 5000)
+    expect(after.session.arousal).toBeGreaterThan(
+      decayedSessionAffect(before.session, before.repo, T0 + 5000).arousal,
+    )
+  })
+
+  it("keeps the tool's OWN expectation series untouched (recall gate protection)", () => {
+    let state = completeCall(fresh(), 'bash', true, 'c1', T0)
+    const bashRateBefore = state.session.toolRates.get('bash')
+    for (let i = 1; i <= 5; i++) state = postToolExit(state, 1, T0 + 10_000 + i * 1000)
+    expect(state.session.toolRates.get('bash')).toBe(bashRateBefore)
+    expect(state.repo.toolRates.get('bash')).toBeDefined()
+  })
+
+  it('junk exit codes change nothing', () => {
+    const before = fresh()
+    for (const junk of ['2', 1.5, NaN, Infinity, null]) {
+      const after = foldHookEventV2(
+        before,
+        { hookEvent: 'post-tool-use', tool: 'bash', exitCode: junk },
+        T0,
+      )
+      // No exit reading; the event still degrades to plain activity.
+      expect(after.session.toolRates.size).toBe(0)
+    }
+  })
+})

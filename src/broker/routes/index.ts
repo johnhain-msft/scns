@@ -1375,6 +1375,9 @@ export function registerRoutes(app: express.Express, deps: RouteDeps): void {
         hookEvent: parsed.event,
         tool: parsed.tool,
         model: parsed.model,
+        // P2 — the schema-validated command exit code (appended after the
+        // spread so body metadata cannot spoof it, same as tool/model).
+        ...(parsed.exitCode !== undefined ? { exitCode: parsed.exitCode } : {}),
       })
 
       // Update heartbeat so hook-registered sessions stay alive

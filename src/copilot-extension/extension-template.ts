@@ -957,6 +957,24 @@ function generateForwardFunction(): string {
     ? new Date(input.timestamp).toISOString()
     : new Date().toISOString();
 
+  // P2 — the command-level exit code. The host reports a bash tool whose
+  // command exits non-zero as resultType "success"; the exit code lives in
+  // the untyped toolTelemetry bag (metrics.exit_code on this CLI), with the
+  // trailing "<shellId: N completed with exit code E>" line of the text
+  // result as the fallback. Extracted HERE so only a NUMBER crosses the
+  // wire — the broker never reads tool output text (structural-inputs rule).
+  let exitCode = undefined;
+  const toolRes = input.toolResult;
+  if (toolRes) {
+    const metrics = toolRes.toolTelemetry && toolRes.toolTelemetry.metrics;
+    if (metrics && typeof metrics.exit_code === "number" && Number.isFinite(metrics.exit_code)) {
+      exitCode = Math.trunc(metrics.exit_code);
+    } else if (typeof toolRes.textResultForLlm === "string") {
+      const tail = toolRes.textResultForLlm.match(/<shellId: \\d+ completed with exit code (-?\\d+)>\\s*$/);
+      if (tail) exitCode = parseInt(tail[1], 10);
+    }
+  }
+
   return fireAndForget("/api/hooks/" + event, {
     event,
     sessionId,
@@ -965,6 +983,7 @@ function generateForwardFunction(): string {
     toolArgs: input.toolArgs ? JSON.stringify(input.toolArgs) : undefined,
     toolResult: input.toolResult?.textResultForLlm,
     errorMessage: input.error,
+    exitCode,
     metadata: {
       hookName,
       // Every hook forward claims its working directory (legacy cwd, the

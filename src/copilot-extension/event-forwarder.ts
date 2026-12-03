@@ -21,7 +21,12 @@ export interface CopilotHookInput {
   readonly prompt?: string
   readonly toolName?: string
   readonly toolArgs?: unknown
-  readonly toolResult?: { readonly resultType?: string; readonly textResultForLlm?: string }
+  readonly toolResult?: {
+    readonly resultType?: string
+    readonly textResultForLlm?: string
+    /** Untyped telemetry bag; the shell tool reports metrics.exit_code here. */
+    readonly toolTelemetry?: { readonly metrics?: Record<string, unknown> }
+  }
   readonly source?: string
   readonly reason?: string
   readonly error?: string
@@ -48,6 +53,8 @@ export interface BrokerHookPayload {
   readonly toolArgs?: string
   readonly toolResult?: string
   readonly errorMessage?: string
+  /** P2 — the command exit code, extracted client-side (number only). */
+  readonly exitCode?: number
 }
 
 export interface ForwarderConfig {
@@ -67,6 +74,21 @@ export function formatHookPayload(
     ? new Date(input.timestamp).toISOString()
     : new Date().toISOString()
 
+  // P2 — mirror of the template's exit-code extraction: metrics.exit_code
+  // when the telemetry bag carries it, else the trailing shellId line of
+  // the text result. Only a number ever reaches the broker.
+  let exitCode: number | undefined
+  const metrics = input.toolResult?.toolTelemetry?.metrics
+  const metricExit = metrics?.['exit_code']
+  if (typeof metricExit === 'number' && Number.isFinite(metricExit)) {
+    exitCode = Math.trunc(metricExit)
+  } else if (typeof input.toolResult?.textResultForLlm === 'string') {
+    const tail = input.toolResult.textResultForLlm.match(
+      /<shellId: \d+ completed with exit code (-?\d+)>\s*$/,
+    )
+    if (tail) exitCode = parseInt(tail[1]!, 10)
+  }
+
   const payload: BrokerHookPayload = {
     event,
     sessionId,
@@ -75,6 +97,7 @@ export function formatHookPayload(
     toolArgs: input.toolArgs ? JSON.stringify(input.toolArgs) : undefined,
     toolResult: input.toolResult?.textResultForLlm,
     errorMessage: input.error,
+    exitCode,
     metadata: {
       hookName,
       cwd: input.cwd,
