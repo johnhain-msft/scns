@@ -13,6 +13,8 @@ import {
   applyNegativeMemories,
   buildManagedBlock,
   extractManagedBlock,
+  classifyNegativeMemory,
+  selectInjectableNegativeRules,
   BLOCK_START,
   BLOCK_END,
 } from '../../../src/memory/negative-memory-applicator.js'
@@ -405,5 +407,67 @@ More content below.`
       // unknown provenance → keeps force in the legacy file (loss-free)
       expect(legacy).toContain('- rule from nowhere')
     })
+  })
+})
+
+/**
+ * The routes-never-grades invariant (P4 audit, 2026-12-03): stored affect on
+ * a memory is SITUATIONAL context, never a quality verdict. A memory stamped
+ * with appropriate sadness or anger is exactly as surfaceable as a positive
+ * one — selection must not read affect at all. These tests pin that the
+ * selection surface is structurally affect-blind: records carrying affect
+ * stamps of opposite sign classify and select identically.
+ */
+describe('affect routes, never grades — selection is affect-blind', () => {
+  const base = {
+    confidence: 0.9,
+    pinned: false,
+    criticVerdict: { status: 'keep' },
+  }
+
+  it('classifyNegativeMemory is identical for opposite-sign affect stamps', () => {
+    const negative = { ...base, affect: { valence: -0.8, arousal: 0.6, capturedAtMs: 1 } }
+    const positive = { ...base, affect: { valence: 0.8, arousal: 0.6, capturedAtMs: 1 } }
+    expect(classifyNegativeMemory(negative)).toBe('eligible')
+    expect(classifyNegativeMemory(positive)).toBe('eligible')
+    expect(classifyNegativeMemory(negative)).toBe(classifyNegativeMemory(positive))
+  })
+
+  it('two memories identical but for valence sign survive selection in the same order', () => {
+    const mk = (rule: string, valence: number) => ({
+      ...base,
+      dontRule: rule,
+      affect: { valence, arousal: 0.55, capturedAtMs: 1 },
+    })
+    const forward = selectInjectableNegativeRules(
+      [mk('rule-sad', -0.7), mk('rule-glad', 0.7), mk('rule-angry', -0.9)],
+      { limit: 10 },
+    )
+    expect(forward).toEqual(['rule-sad', 'rule-glad', 'rule-angry'])
+
+    // Flip every sign: the selection must not move.
+    const flipped = selectInjectableNegativeRules(
+      [mk('rule-sad', 0.7), mk('rule-glad', -0.7), mk('rule-angry', 0.9)],
+      { limit: 10 },
+    )
+    expect(flipped).toEqual(forward)
+  })
+
+  it('relevance-ranked selection is equally affect-blind', () => {
+    const mk = (rule: string, valence: number) => ({
+      ...base,
+      dontRule: rule,
+      affect: { valence, arousal: 0.5, capturedAtMs: 1 },
+    })
+    const score = (text: string) => (text.includes('deploy') ? 1 : 0)
+    const negativeFirst = selectInjectableNegativeRules(
+      [mk('never deploy on friday', -0.9), mk('always deploy with a tag', 0.9)],
+      { limit: 10, relevance: { score, floor: 1 } },
+    )
+    const positiveFirst = selectInjectableNegativeRules(
+      [mk('never deploy on friday', 0.9), mk('always deploy with a tag', -0.9)],
+      { limit: 10, relevance: { score, floor: 1 } },
+    )
+    expect(negativeFirst).toEqual(positiveFirst)
   })
 })

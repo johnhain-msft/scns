@@ -3,7 +3,7 @@
  * bounded lookup, the neutral-text contract, and fail-open everywhere.
  */
 
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, expectTypeOf } from 'vitest'
 import {
   BANNED_WRAPPER_PATTERN,
   RECALL_SESSION_CAP,
@@ -108,5 +108,40 @@ describe('recallForFailure', () => {
     const service = createFailureRecallService({ searchLessons: () => [LESSON] })
     expect(await service.recallForFailure('', 't')).toBeNull()
     expect(await service.recallForFailure('s1', '  ')).toBeNull()
+  })
+})
+
+/**
+ * The routes-never-grades invariant (P4 audit): what makes the recall path
+ * structurally unable to grade memories by stored affect is that the
+ * candidate type CARRIES no affect — the cli wiring maps NegativeMemory →
+ * candidate and drops the affect stamp entirely. Pin that shape so a future
+ * field addition has to come through this test (and a conscious decision),
+ * not by accident.
+ */
+describe('routes-never-grades — the candidate type is affect-blind', () => {
+  it('RecallLessonCandidate carries exactly rule/confidence/pinned/suppressed', () => {
+    expectTypeOf<keyof RecallLessonCandidate>().toEqualTypeOf<
+      'rule' | 'confidence' | 'pinned' | 'suppressed'
+    >()
+  })
+
+  it('selection between two otherwise-equal lessons cannot depend on affect (none exists)', async () => {
+    const a: RecallLessonCandidate = {
+      rule: 'A',
+      confidence: 0.9,
+      pinned: false,
+      suppressed: false,
+    }
+    const b: RecallLessonCandidate = {
+      rule: 'B',
+      confidence: 0.9,
+      pinned: false,
+      suppressed: false,
+    }
+    const service = createFailureRecallService({ searchLessons: () => [a, b] })
+    const first = await service.recallForFailure('s1', 'tool-x')
+    // Store order decides; nothing else is available to prefer one over the other.
+    expect(first).toContain('A')
   })
 })
