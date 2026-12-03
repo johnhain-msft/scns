@@ -57,6 +57,10 @@ export interface EventLog {
   messagesInjected(sessionId: string, data: Record<string, unknown>): Event
   taskResultIndexed(sessionId: string | null, data: Record<string, unknown>): Event
   hookReceived(sessionId: string | null, data: Record<string, unknown>): Event
+  /** #112 — a structural affect input ({kind: 'novelty' | 'context-pressure'
+   *  | 'settled-outcome', ...}) emitted by the subsystem that computed it.
+   *  Only the affect-state service's fold consumes these. */
+  affectInput(sessionId: string | null, data: Record<string, unknown>): Event
   qualityCheckCompleted(sessionId: string | null, data: Record<string, unknown>): Event
   sessionHandoffCreated(sessionId: string | null, data: Record<string, unknown>): Event
   teamCompleted(sessionId: string | null, data: Record<string, unknown>): Event
@@ -267,6 +271,8 @@ export function createEventLog(db: Database.Database, dispatcher?: EventDispatch
       logEvent(db, dispatcher, 'task_result_indexed', sessionId, data),
 
     hookReceived: (sessionId, data) => logEvent(db, dispatcher, 'hook_received', sessionId, data),
+
+    affectInput: (sessionId, data) => logEvent(db, dispatcher, 'affect_input', sessionId, data),
 
     qualityCheckCompleted: (sessionId, data) =>
       logEvent(db, dispatcher, 'quality_check_completed', sessionId, data),

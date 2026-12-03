@@ -51,6 +51,10 @@ export const BrokerEventTypes = [
   'task_result_indexed',
   'session_branched',
   'hook_received',
+  // #112 — structural affect inputs (novelty, context pressure, settled
+  // outcomes) emitted by the subsystems that compute them; consumed only
+  // by the affect-state service's fold.
+  'affect_input',
   'quality_check_completed',
   'session_handoff_created',
   'team_completed',

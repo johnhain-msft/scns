@@ -164,8 +164,20 @@ export interface DashboardRouteDeps {
         readonly failures: number
         readonly denials: number
         readonly errors: number
+        /** #112 — human corrections recognized by authorship + sentiment. */
+        readonly corrections?: number
       }
       readonly foldVersion: number
+      /** #112 — five-corner projection of the decayed state. */
+      readonly shares?: {
+        readonly rest: number
+        readonly flow: number
+        readonly settled: number
+        readonly alarm: number
+        readonly stuck: number
+      }
+      /** #112 — the repository mood this session decays toward. */
+      readonly mood?: { readonly valence: number; readonly arousal: number }
     } | null
   }
   /** WI-6 — execute a scheduled task's real handler (dashboard run-now). */
@@ -1122,6 +1134,9 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
         updatedAt: new Date(snapshot.updatedAtMs).toISOString(),
         counts: snapshot.counts,
         foldVersion: snapshot.foldVersion,
+        // #112 — additive exposure; absent on a fold that predates them.
+        ...(snapshot.shares ? { shares: snapshot.shares } : {}),
+        ...(snapshot.mood ? { mood: snapshot.mood } : {}),
       })
     } catch (err) {
       next(err)
