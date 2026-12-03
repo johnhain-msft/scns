@@ -6379,6 +6379,8 @@ home
 // via the installed supervision root. Falls back to origin on a plain
 // clone. Refuses on a dirty tree; stops with guidance on conflict; NEVER
 // pushes (publishing the home's main stays an explicit human git push).
+// --branch <name> follows a release channel: the merge source becomes
+// upstream/<name> (e.g. preview) while everything else stays identical.
 program
   .command('update')
   .description(
@@ -6390,7 +6392,12 @@ program
     'force install/build/restart even when nothing was merged (post-conflict rerun, stale dist)',
     false,
   )
-  .action(async (opts: { restart: boolean; rebuild: boolean }) => {
+  .option(
+    '--branch <name>',
+    'merge <source>/<name> instead of <source>/main (release channel, e.g. preview)',
+    'main',
+  )
+  .action(async (opts: { restart: boolean; rebuild: boolean; branch: string }) => {
     const { runUpdate } = await import('./cli/update.js')
     const { execFile: execFileCb } = await import('node:child_process')
     const { promisify: promisifyFn } = await import('node:util')
@@ -6446,6 +6453,7 @@ program
         cwd: process.cwd(),
         restart: opts.restart,
         rebuild: opts.rebuild ?? false,
+        branch: opts.branch,
         restartTargets,
       },
       { run },
