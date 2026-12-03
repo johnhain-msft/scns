@@ -451,7 +451,7 @@ describe('P2 — exit-code readings (expectation-gated, never distress by defaul
     // A live session: the listener stream is authoritative, so the
     // post-tool-use branch normally degrades to plain activity — but the
     // exit code only exists on the hook, so it must still read.
-    let state = completeCall(fresh(), 'bash', true, 'c1', T0)
+    const state = completeCall(fresh(), 'bash', true, 'c1', T0)
     expect(state.session.sawExecutionComplete).toBe(true)
     const before = state
     const after = postToolExit(state, 2, T0 + 5000)
