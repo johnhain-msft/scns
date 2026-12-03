@@ -180,6 +180,13 @@ export interface DashboardRouteDeps {
       readonly mood?: { readonly valence: number; readonly arousal: number }
     } | null
   }
+  /**
+   * #113 — recall on failure, DARK behind SCNS_AFFECT_RECALL=1. Absent →
+   * POST /api/affect/recall answers 404 and nothing is ever injected.
+   */
+  readonly failureRecall?: {
+    recallForFailure(sessionId: string, tool: string): Promise<string | null>
+  }
   /** WI-6 — execute a scheduled task's real handler (dashboard run-now). */
   readonly schedulerRunNow?: (taskId: string) => Promise<'ran' | 'no-task' | 'no-handler'>
   readonly dreamDaemon?: {
@@ -1138,6 +1145,33 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
         ...(snapshot.shares ? { shares: snapshot.shares } : {}),
         ...(snapshot.mood ? { mood: snapshot.mood } : {}),
       })
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  // #113 — recall on failure: the extension calls this on a FAILED tool
+  // (the rare path; successes keep fire-and-forget) and caches the text
+  // for its next pre-tool hook. 404 while the feature is not enabled —
+  // the extension's fetch helper degrades that to null, which is the
+  // fail-open posture end to end.
+  app.post('/api/affect/recall', (req: Request, res: Response, next) => {
+    try {
+      if (!deps.failureRecall) {
+        res.status(404).json({ error: 'recall on failure not enabled (SCNS_AFFECT_RECALL=1)' })
+        return
+      }
+      const body = req.body as { sessionId?: unknown; tool?: unknown }
+      const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
+      const tool = typeof body?.tool === 'string' ? body.tool : ''
+      if (!sessionId || !tool) {
+        res.json({ recall: null })
+        return
+      }
+      deps.failureRecall
+        .recallForFailure(sessionId, tool)
+        .then((recall) => res.json({ recall }))
+        .catch(() => res.json({ recall: null }))
     } catch (err) {
       next(err)
     }

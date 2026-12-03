@@ -40,6 +40,7 @@ import type { EventDispatcher } from '../event-dispatcher.js'
 import { logger } from '../../shared/logger.js'
 import {
   AFFECT_FOLD_VERSION_V2,
+  RATE_SEED,
   decayedSessionAffect,
   foldAffectInputV2,
   foldHookEventV2,
@@ -69,6 +70,13 @@ export interface AffectSnapshot {
 export interface AffectStore {
   /** Decay-applied state for a session, or null when none recorded. */
   get(sessionId: string): AffectSnapshot | null
+  /**
+   * #113 — the expected success rate for a tool as the fold currently
+   * believes it: the session's fast rate, else the repository's slow
+   * rate, else the seed. This is the surprise gate's input; it never
+   * returns NaN.
+   */
+  toolExpectation(sessionId: string, tool: string): number
 }
 
 export interface AffectStateService extends AffectStore {
@@ -350,6 +358,23 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
         counts: decayed.counts,
         shares: blendShares(decayed.valence, decayed.arousal, repo.moodValence),
         mood: { valence: repo.moodValence, arousal: repo.moodArousal },
+      }
+    },
+    toolExpectation(sessionId: string, tool: string): number {
+      try {
+        const row = selectSession.get(sessionId)
+        if (row && row.fold_version === AFFECT_FOLD_VERSION_V2) {
+          const fast = reviveMap(row.tool_rates).get(tool)
+          if (fast !== undefined && Number.isFinite(fast)) return fast
+        }
+        const repoRow = selectRepo.get()
+        if (repoRow && repoRow.fold_version === AFFECT_FOLD_VERSION_V2) {
+          const slow = reviveMap(repoRow.tool_rates).get(tool)
+          if (slow !== undefined && Number.isFinite(slow)) return slow
+        }
+        return RATE_SEED
+      } catch {
+        return RATE_SEED
       }
     },
     stop(): void {

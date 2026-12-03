@@ -338,7 +338,10 @@ function generateTeamMode(): string {
 const SCNS_TEAM_ID = process.env.SCNS_TEAM_ID;
 const SCNS_ROLE = process.env.SCNS_ROLE || 'dev';
 const SCNS_BROKER_URL = process.env.SCNS_BROKER_URL;
-const IS_TEAM_MODE = !!(SCNS_SESSION_ID && SCNS_TEAM_ID && SCNS_BROKER_URL);`
+const IS_TEAM_MODE = !!(SCNS_SESSION_ID && SCNS_TEAM_ID && SCNS_BROKER_URL);
+// #113 — recall on failure, dark unless the operator sets the flag. With it
+// unset every hook below behaves byte-identically to the pre-#113 extension.
+const SCNS_AFFECT_RECALL = process.env.SCNS_AFFECT_RECALL === "1";`
 }
 
 function generateBrokerResolution(): string {
@@ -964,6 +967,11 @@ function generateForwardFunction(): string {
 let extensionSessionId = null;
 let extensionCwd = null;
 
+// #113 — one cached lesson from the broker's recall-on-failure lookup,
+// handed to the agent on the NEXT pre-tool hook. Cache-only on the
+// pre-tool path: the common path never waits on the broker for this.
+let pendingAffectRecall = null;
+
 // The id the broker knows this session by: env-pinned in team mode,
 // hook-captured otherwise (null until any hook has fired).
 function effectiveSessionId() {
@@ -1055,9 +1063,36 @@ ${contextHook}
     },
     onPreToolUse: async (input, invocation) => {
       forwardHook("onPreToolUse", input, invocation.sessionId);
+      // #113 — hand over a cached lesson, synchronously from memory: no
+      // broker call on this path, so pre-tool latency is unchanged.
+      if (SCNS_AFFECT_RECALL && pendingAffectRecall) {
+        const text = pendingAffectRecall;
+        pendingAffectRecall = null;
+        return { additionalContext: text };
+      }
     },
     onPostToolUse: async (input, invocation) => {
       forwardHook("onPostToolUse", input, invocation.sessionId);
+      // #113 — a FAILED tool call (the rare path) briefly consults the
+      // broker for a matching lesson; postBroker is timeout-bounded and
+      // degrades to null, so a slow or absent broker costs one bounded
+      // wait and injects nothing (fail-open). Successes stay pure
+      // fire-and-forget above.
+      if (SCNS_AFFECT_RECALL) {
+        const resultType = input.toolResult?.resultType;
+        if (resultType === "failure" || resultType === "error") {
+          const sid = effectiveSessionId() || invocation.sessionId;
+          if (sid) {
+            const r = await postBroker("/api/affect/recall", {
+              sessionId: sid,
+              tool: input.toolName,
+            });
+            if (r && typeof r.recall === "string" && r.recall) {
+              pendingAffectRecall = r.recall;
+            }
+          }
+        }
+      }
     },
     onErrorOccurred: async (input, invocation) => {
       forwardHook("onErrorOccurred", input, invocation.sessionId);
