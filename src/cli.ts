@@ -880,6 +880,7 @@ program
             maintenanceGuard: DEFAULT_MAINTENANCE_GUARD,
             // WS-1 (DEFAULT-OFF): event/outcome substrate. Inert unless SCNS_EVENT_SEGMENTATION=1.
             eventSegmentation: process.env.SCNS_EVENT_SEGMENTATION === '1',
+            affectReappraisal: process.env.SCNS_AFFECT === '1',
           }
         : {}),
     })
@@ -3358,6 +3359,7 @@ program
             maintenanceGuard: DEFAULT_MAINTENANCE_GUARD,
             // WS-1 (DEFAULT-OFF): event/outcome substrate. Inert unless SCNS_EVENT_SEGMENTATION=1.
             eventSegmentation: process.env.SCNS_EVENT_SEGMENTATION === '1',
+            affectReappraisal: process.env.SCNS_AFFECT === '1',
           }
         : {}),
     })

@@ -26,6 +26,7 @@ import {
   SKIP_REASON_MOCK_REFUSED_LIVE_WRITE,
 } from '../memory/gated-negative-memory-runner.js'
 import { runCausalEdgeInference } from '../memory/causal-runner.js'
+import { runAffectReappraisal } from './affect-reappraisal.js'
 import type { CausalProvider } from '../memory/causal-provider.js'
 import { segmentStructuredEvents } from './event-segmenter.js'
 import { writeEventNodes } from '../memory/event-nodes.js'
@@ -95,6 +96,14 @@ export interface DreamDaemonConfig {
    * decisions. Unset ⇒ byte-identical to today. Env opt-in: `SCNS_EVENT_SEGMENTATION=1`.
    */
   readonly eventSegmentation?: boolean
+  /**
+   * #114 — DARK behind SCNS_AFFECT=1 (one flag for the whole affect
+   * layer). When true AND {@link memoryDb} is present, runs the affect
+   * re-appraisal phase: unpleasant affect-tagged event nodes whose chunk
+   * is edge-linked to a lesson tier get `resolved_at` set (valence kept,
+   * arousal released on read). Idempotent; unset ⇒ byte-identical.
+   */
+  readonly affectReappraisal?: boolean
   /**
    * Default-OFF (SIBLING milestone). When true AND {@link memoryDb} is present, runs the
    * gated, REVERSIBLE memory-maintenance / "forgetting" phase: low-value-tier files
@@ -444,6 +453,24 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
           )
         } catch (err) {
           logger.warn({ err }, 'Dream: causal edge inference failed')
+        }
+      }
+
+      // ── #114 affect re-appraisal (DARK behind SCNS_AFFECT=1) ──
+      // Guarded: requires BOTH the flag AND a memory DB handle; inert +
+      // byte-identical otherwise. Sits AFTER the causal phase so fresh
+      // lesson edges count as links. Idempotent: resolution only ever
+      // fills a NULL resolved_at, so re-running over resolved episodes
+      // changes nothing.
+      if (!config.dryRun && config.affectReappraisal && config.memoryDb) {
+        try {
+          const stats = runAffectReappraisal(config.memoryDb, new Date().toISOString())
+          logger.info(
+            { considered: stats.considered, resolved: stats.resolved },
+            'Dream: affect re-appraisal',
+          )
+        } catch (err) {
+          logger.warn({ err }, 'Dream: affect re-appraisal failed')
         }
       }
 
