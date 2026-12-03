@@ -33,6 +33,7 @@ import {
   NEGATIVE_RULE_RELEVANCE_FLOOR,
   type ClassifiableNegativeMemory,
 } from '../../memory/negative-memory-applicator.js'
+import { applyDial, GUARDRAIL_FLOOR_DIAL } from '../../affect/dials.js'
 import {
   injectionRelevanceEnabled,
   makePromptRelevanceScorer,
@@ -187,6 +188,8 @@ export interface DashboardRouteDeps {
   readonly failureRecall?: {
     recallForFailure(sessionId: string, tool: string): Promise<string | null>
   }
+  /** #106 — the affect gain resolved at startup (0 = every dial at base). */
+  readonly affectGain?: number
   /** WI-6 — execute a scheduled task's real handler (dashboard run-now). */
   readonly schedulerRunNow?: (taskId: string) => Promise<'ran' | 'no-task' | 'no-handler'>
   readonly dreamDaemon?: {
@@ -1320,11 +1323,35 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
           // Relevance for rules runs AFTER the critic gate (quality first, topicality second)
           // and keeps a floor: pinned rules always inject, and universally-phrased guardrails
           // top up to NEGATIVE_RULE_RELEVANCE_FLOOR when the prompt matches fewer than that.
+          // #106 — the guardrail-floor dial: more learned "avoid" rules
+          // circulate when the state is degraded. Gain 0 or no snapshot ⇒
+          // the base floor exactly (golden-tested).
+          const dialedFloor =
+            affectSnapshot?.shares && (deps.affectGain ?? 0) > 0
+              ? Math.round(
+                  applyDial(
+                    NEGATIVE_RULE_RELEVANCE_FLOOR,
+                    GUARDRAIL_FLOOR_DIAL,
+                    affectSnapshot.shares,
+                    deps.affectGain ?? 0,
+                  ),
+                )
+              : NEGATIVE_RULE_RELEVANCE_FLOOR
+          if (dialedFloor !== NEGATIVE_RULE_RELEVANCE_FLOOR) {
+            logger.info(
+              {
+                sessionId: parsed.data.sessionId,
+                dial: 'guardrail-floor',
+                base: NEGATIVE_RULE_RELEVANCE_FLOOR,
+                dialed: dialedFloor,
+                shares: affectSnapshot?.shares,
+              },
+              'affect dial applied',
+            )
+          }
           const rules = selectInjectableNegativeRules(negMemories, {
             limit: 10,
-            ...(relevanceScore
-              ? { relevance: { score: relevanceScore, floor: NEGATIVE_RULE_RELEVANCE_FLOOR } }
-              : {}),
+            ...(relevanceScore ? { relevance: { score: relevanceScore, floor: dialedFloor } } : {}),
           }).map((rule) => {
             const category = categoryOf.get(rule)
             return `- ${rule}${category ? ` [${category}]` : ''}`
