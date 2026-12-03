@@ -448,3 +448,45 @@ describe('P1 — fold-once session closure and the idle reaper', () => {
     expect(service.foldSessionEnd('never-seen', nowMs)).toBe('no-row')
   })
 })
+
+describe('P1 — marker column birth backfills pre-existing rows as folded', () => {
+  it('rows that predate folded_at_ms are stamped at migration, so the first sweep re-folds nothing', () => {
+    const bare = new DatabaseCtor(':memory:')
+    // A pre-marker table shape (post-#112, pre-P1).
+    bare.exec(`
+      CREATE TABLE affect_state (
+        session_id TEXT PRIMARY KEY,
+        valence REAL NOT NULL,
+        arousal REAL NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        events INTEGER NOT NULL DEFAULT 0,
+        failures INTEGER NOT NULL DEFAULT 0,
+        denials INTEGER NOT NULL DEFAULT 0,
+        errors INTEGER NOT NULL DEFAULT 0,
+        corrections INTEGER NOT NULL DEFAULT 0,
+        tool_rates TEXT,
+        pending_tools TEXT,
+        saw_execution_complete INTEGER NOT NULL DEFAULT 0,
+        fold_version INTEGER NOT NULL
+      )
+    `)
+    bare
+      .prepare(
+        `INSERT INTO affect_state (session_id, valence, arousal, updated_at_ms, fold_version)
+         VALUES ('already-folded-by-handler', -0.2, 0.1, ?, 2)`,
+      )
+      .run(T0)
+    ensureAffectStateTable(bare)
+    const row = bare
+      .prepare("SELECT folded_at_ms FROM affect_state WHERE session_id = 'already-folded-by-handler'")
+      .get() as { folded_at_ms: number | null }
+    expect(row.folded_at_ms).toBe(T0)
+
+    // And a reaper over this database folds nothing.
+    const dispatcher2 = createEventDispatcher()
+    const svc = createAffectStateService({ db: bare, dispatcher: dispatcher2, now: () => T0 + 60 * 60 * 1000 })
+    expect(svc.reapIdleSessions().folded).toBe(0)
+    svc.stop()
+    bare.close()
+  })
+})

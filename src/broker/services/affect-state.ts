@@ -140,7 +140,17 @@ export function ensureAffectStateTable(db: Database.Database): void {
   if (!cols.has('pending_tools')) db.exec('ALTER TABLE affect_state ADD COLUMN pending_tools TEXT')
   if (!cols.has('saw_execution_complete'))
     db.exec('ALTER TABLE affect_state ADD COLUMN saw_execution_complete INTEGER NOT NULL DEFAULT 0')
-  if (!cols.has('folded_at_ms')) db.exec('ALTER TABLE affect_state ADD COLUMN folded_at_ms INTEGER')
+  if (!cols.has('folded_at_ms')) {
+    db.exec('ALTER TABLE affect_state ADD COLUMN folded_at_ms INTEGER')
+    // One-time backfill at column birth: rows that predate the marker have
+    // an UNKNOWN fold state, and most of them (every worker session whose
+    // session-end delivered) were already folded by the handler. Marking
+    // them folded forfeits the fold of the few interactive sessions that
+    // never delivered; leaving them NULL would let the first reaper sweep
+    // RE-fold every already-folded session into the mood. Never double-
+    // fold wins.
+    db.exec('UPDATE affect_state SET folded_at_ms = updated_at_ms WHERE folded_at_ms IS NULL')
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS affect_repo_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),
