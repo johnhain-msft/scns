@@ -886,6 +886,8 @@ program
             // WS-1 (DEFAULT-OFF): event/outcome substrate. Inert unless SCNS_EVENT_SEGMENTATION=1.
             eventSegmentation: process.env.SCNS_EVENT_SEGMENTATION === '1',
             affectReappraisal: process.env.SCNS_AFFECT === '1',
+            affectConcepts: process.env.SCNS_AFFECT === '1',
+            experienceDbPath: join(scnsDir, 'memory', 'experience.db'),
           }
         : {}),
     })
@@ -3462,6 +3464,8 @@ program
             // WS-1 (DEFAULT-OFF): event/outcome substrate. Inert unless SCNS_EVENT_SEGMENTATION=1.
             eventSegmentation: process.env.SCNS_EVENT_SEGMENTATION === '1',
             affectReappraisal: process.env.SCNS_AFFECT === '1',
+            affectConcepts: process.env.SCNS_AFFECT === '1',
+            experienceDbPath: join(scnsDir, 'memory', 'experience.db'),
           }
         : {}),
     })

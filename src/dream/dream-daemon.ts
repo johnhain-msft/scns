@@ -27,6 +27,7 @@ import {
 } from '../memory/gated-negative-memory-runner.js'
 import { runCausalEdgeInference } from '../memory/causal-runner.js'
 import { runAffectReappraisal } from './affect-reappraisal.js'
+import { runAffectConcepts } from './affect-concepts.js'
 import type { CausalProvider } from '../memory/causal-provider.js'
 import { segmentStructuredEvents } from './event-segmenter.js'
 import { writeEventNodes } from '../memory/event-nodes.js'
@@ -104,6 +105,17 @@ export interface DreamDaemonConfig {
    * arousal released on read). Idempotent; unset ⇒ byte-identical.
    */
   readonly affectReappraisal?: boolean
+  /**
+   * #108 — DARK behind SCNS_AFFECT=1 with the rest of the series. When
+   * true AND {@link memoryDb} is present, runs the affect-concepts pass:
+   * seeds the signal-defined vocabulary and clusters recurring settled
+   * episode signatures into bounded, auditable UNNAMED proposals in the
+   * affect_concepts table. Additive storage only; nothing consumes the
+   * concepts yet. Unset ⇒ byte-identical.
+   */
+  readonly affectConcepts?: boolean
+  /** Experience DB path for the #108 clustering join (read-only; missing ⇒ clean zero). */
+  readonly experienceDbPath?: string
   /**
    * Default-OFF (SIBLING milestone). When true AND {@link memoryDb} is present, runs the
    * gated, REVERSIBLE memory-maintenance / "forgetting" phase: low-value-tier files
@@ -471,6 +483,29 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
           )
         } catch (err) {
           logger.warn({ err }, 'Dream: affect re-appraisal failed')
+        }
+      }
+
+      // ── #108 affect concepts (DARK behind SCNS_AFFECT=1) ──
+      // Guarded like the re-appraisal phase; additive writes to
+      // affect_concepts only; idempotent, bounded, merge-or-retire.
+      if (!config.dryRun && config.affectConcepts && config.memoryDb) {
+        try {
+          const stats = runAffectConcepts(config.memoryDb, {
+            ...(config.experienceDbPath ? { experienceDbPath: config.experienceDbPath } : {}),
+          })
+          logger.info(
+            {
+              seedsEnsured: stats.seedsEnsured,
+              cells: stats.cellsExamined,
+              proposed: stats.proposed,
+              merged: stats.merged,
+              retired: stats.retired,
+            },
+            'Dream: affect concepts',
+          )
+        } catch (err) {
+          logger.warn({ err }, 'Dream: affect concepts failed')
         }
       }
 
