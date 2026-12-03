@@ -553,7 +553,12 @@ CREATE TABLE IF NOT EXISTS affect_state (
   tool_rates TEXT,
   pending_tools TEXT,
   saw_execution_complete INTEGER NOT NULL DEFAULT 0,
-  fold_version INTEGER NOT NULL
+  fold_version INTEGER NOT NULL,
+  -- Fold-once marker: set when this session's closing state was folded into
+  -- the repository mood (by the session-end handler or the idle reaper);
+  -- cleared by any later informative event, which starts a fresh
+  -- accumulation from rest. NULL = not yet folded.
+  folded_at_ms INTEGER
 );
 
 -- #112 — the repository-level affect state: the slow mood (where a new
