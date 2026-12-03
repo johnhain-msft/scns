@@ -472,7 +472,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
           detail: `cwd does NOT route to a child broker (${body?.reason ?? `HTTP ${resolve.status}`}) — sessions here use the GLOBAL brain`,
           hint:
             '`scns meta-broker register <this repo root>` + ensure the supervisor is ' +
-            'running; with SCNS_REQUIRE_PROJECT_BROKER=1 stores will be refused until then',
+            'running; writes from this directory to the global brain are refused until then',
         })
       }
     } catch (err) {
@@ -515,14 +515,15 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
     })
   }
 
-  // 11. Strict-mode flag
-  const strict = deps.env['SCNS_REQUIRE_PROJECT_BROKER'] === '1'
+  // 11. Strict-mode flag — DEFAULT ON since the global-write-fallback fix;
+  // =0 restores the legacy client behavior (the server still refuses).
+  const strictOptOut = deps.env['SCNS_REQUIRE_PROJECT_BROKER'] === '0'
   add({
     id: 'strict-mode',
-    status: 'info',
-    detail: strict
-      ? 'SCNS_REQUIRE_PROJECT_BROKER=1 — ON (stores refused on the global brain)'
-      : 'SCNS_REQUIRE_PROJECT_BROKER — OFF (stores allowed anywhere; work machine should set =1)',
+    status: strictOptOut ? 'warn' : 'info',
+    detail: strictOptOut
+      ? 'SCNS_REQUIRE_PROJECT_BROKER=0 — client strict routing OPTED OUT (server-side write guard still refuses foreign-cwd writes)'
+      : 'strict routing ON by default — writes from unregistered directories to the global brain are refused',
   })
 
   // 12. Unattended actions (#53 AC4) — anything that reaches outside this

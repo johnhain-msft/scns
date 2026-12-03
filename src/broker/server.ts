@@ -36,6 +36,7 @@ import {
   createActiveRequestCounter,
 } from './middleware/rate-limiter.js'
 import { createAuthMiddleware } from './middleware/auth.js'
+import { createWriteGuardMiddleware } from './middleware/write-guard.js'
 import { createSanitizeMiddleware } from './middleware/sanitize.js'
 import { shutdownMiddleware, type ShutdownManager } from './shutdown.js'
 import { registerTools } from './tools/register-tools.js'
@@ -333,7 +334,7 @@ export function createBrokerServer(
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS')
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, mcp-session-id, Accept, Authorization',
+      'Content-Type, mcp-session-id, Accept, Authorization, X-SCNS-Cwd',
     )
     if (_req.method === 'OPTIONS') {
       res.status(204).end()
@@ -365,6 +366,37 @@ export function createBrokerServer(
   if (shutdownManager) {
     app.use(shutdownMiddleware(shutdownManager))
   }
+
+  // 5b. Server-side write guard: requests claiming a working directory this
+  //     broker does not serve may read but never write (the global-fallback
+  //     context-bleed fix). Must precede /mcp and every route registration.
+  //     Shares the meta-registry path with /api/meta/resolve below.
+  const guardProjectRoot = options?.projectRoot ?? process.env['BROKER_PROJECT_ROOT'] ?? null
+  const guardMetaRegistryDbPath =
+    options?.metaRegistryDbPath ?? join(resolveScnsHome(), '.scns', 'meta-broker.db')
+  app.use(
+    createWriteGuardMiddleware({
+      projectRoot: guardProjectRoot,
+      projectId: options?.projectId ?? process.env['BROKER_PROJECT_ID'] ?? null,
+      classifyForeignPath: (path: string) => {
+        // Read-only, never-throw registry probe — refusal-path only, so the
+        // per-request open cost lands on the rare 409, not the hot path.
+        if (!existsSync(guardMetaRegistryDbPath)) return null
+        let metaDb: InstanceType<typeof Database> | null = null
+        try {
+          metaDb = new Database(guardMetaRegistryDbPath, { readonly: true, fileMustExist: true })
+          return resolveProjectForPath(metaDb, path) ? 'registered-elsewhere' : 'unregistered'
+        } catch {
+          return null
+        } finally {
+          metaDb?.close()
+        }
+      },
+      onUnclaimedWrite: (path: string) => {
+        logger.debug({ path }, 'write-guard: identity-less write accepted (no cwd claim)')
+      },
+    }),
+  )
 
   const transports = new Map<string, ActiveTransport>()
 
@@ -429,7 +461,14 @@ export function createBrokerServer(
           version: PACKAGE_VERSION,
         })
 
-        registerTools(mcpServer, db, eventLog, options?.projectId, options?.safetyKernel)
+        registerTools(
+          mcpServer,
+          db,
+          eventLog,
+          options?.projectId,
+          options?.safetyKernel,
+          guardProjectRoot,
+        )
         await mcpServer.connect(transport)
         await transport.handleRequest(req, res, req.body)
         return

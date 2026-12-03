@@ -397,11 +397,14 @@ function announceRouteStatus() {
   return announceOnce("SCNS extension loaded (broker: " + effectiveBrokerUrl + " [" + brokerRouteLabel + "])", "info");
 }
 
-// WI-4 strict routing — SCNS_REQUIRE_PROJECT_BROKER=1 (default OFF) refuses
-// memory WRITES while the session is on the global broker (unregistered repo
-// or failed resolve): storing there is exactly the cross-repo pollution the
-// per-project child brokers exist to prevent. Reads stay allowed.
-const STRICT_PROJECT_BROKER = process.env.SCNS_REQUIRE_PROJECT_BROKER === "1";
+// WI-4 strict routing — DEFAULT ON since the global-write-fallback fix:
+// memory WRITES are refused while the session is on the global broker
+// (unregistered repo or failed resolve), because storing there is exactly
+// the cross-repo pollution the per-project child brokers exist to prevent.
+// Reads stay allowed. The broker now also refuses foreign-cwd writes
+// server-side; this client guard just fails faster with better guidance.
+// Opt OUT (legacy behavior) with SCNS_REQUIRE_PROJECT_BROKER=0.
+const STRICT_PROJECT_BROKER = process.env.SCNS_REQUIRE_PROJECT_BROKER !== "0";
 let strictRoutingWarned = false;
 function strictStoreRefusal() {
   if (!STRICT_PROJECT_BROKER) return null;
@@ -711,7 +714,11 @@ heartbeatInterval = setInterval(() => { heartbeatTick().catch(() => {}); }, 1500
 
 function generateHttpHelpers(): string {
   return `function authHeaders() {
-  return BROKER_TOKEN ? { Authorization: "Bearer " + BROKER_TOKEN } : {};
+  const headers = BROKER_TOKEN ? { Authorization: "Bearer " + BROKER_TOKEN } : {};
+  // Claim this session's working directory on EVERY request so the broker's
+  // server-side write guard can tell a served cwd from a foreign one.
+  if (extensionCwd) headers["X-SCNS-Cwd"] = extensionCwd;
+  return headers;
 }
 
 ${routeIdentityRuntimeJs()}
@@ -931,7 +938,11 @@ function generateForwardFunction(): string {
   // a heartbeat-path re-register carries the session's REAL working_dir
   // instead of letting the broker guess one.
   if (!extensionSessionId && sessionId) extensionSessionId = sessionId;
-  if (!extensionCwd && input && input.cwd) extensionCwd = input.cwd;
+  // Newer runtimes carry \`workingDirectory\` on EVERY hook input (it is
+  // required on BaseHookInput) while the legacy \`cwd\` rides only on tool
+  // hooks — read both, so prompt/session hooks latch identity too.
+  if (!extensionCwd && input && (input.cwd || input.workingDirectory))
+    extensionCwd = input.cwd || input.workingDirectory;
   const eventMap = {
     onSessionStart: "session-start",
     onSessionEnd: "session-end",
@@ -956,7 +967,10 @@ function generateForwardFunction(): string {
     errorMessage: input.error,
     metadata: {
       hookName,
-      cwd: input.cwd,
+      // Every hook forward claims its working directory (legacy cwd, the
+      // newer workingDirectory, or the latched session identity) so the
+      // broker's write guard can refuse foreign-cwd writes server-side.
+      cwd: input.cwd || input.workingDirectory || extensionCwd || undefined,
       prompt: input.prompt ? input.prompt.slice(0, 500) : undefined,
       source: input.source,
       reason: input.reason,
@@ -1002,7 +1016,7 @@ function generateHooks(contextInjection: boolean): string {
       {
         const ctx = await postBroker("/api/extension/context", {
           prompt: input.prompt,
-          cwd: input.cwd,
+          cwd: input.cwd || input.workingDirectory || extensionCwd || undefined,
           sessionId: invocation.sessionId,
           clientTimeoutMs: TIMEOUT_MS,
         });
@@ -1016,7 +1030,7 @@ function generateHooks(contextInjection: boolean): string {
       if (config.contextInjectionEnabled) {
         const ctx = await postBroker("/api/extension/context", {
           prompt: input.prompt,
-          cwd: input.cwd,
+          cwd: input.cwd || input.workingDirectory || extensionCwd || undefined,
           sessionId: invocation.sessionId,
           clientTimeoutMs: TIMEOUT_MS,
         });

@@ -307,12 +307,13 @@ describe('runDoctor — per-layer failures carry actionable hints', () => {
     expect(check(without, 'extension-installed').detail).toMatch(/no token/)
   })
 
-  it('reports strict-mode as info ON/OFF from the env', async () => {
-    const on = await run({ env: { SCNS_REQUIRE_PROJECT_BROKER: '1' } })
-    expect(check(on, 'strict-mode').detail).toMatch(/ON/)
-    const off = await run()
-    expect(check(off, 'strict-mode').status).toBe('info')
-    expect(check(off, 'strict-mode').detail).toMatch(/OFF/)
+  it('reports strict-mode ON by default and warns on the =0 opt-out', async () => {
+    const dflt = await run()
+    expect(check(dflt, 'strict-mode').status).toBe('info')
+    expect(check(dflt, 'strict-mode').detail).toMatch(/ON by default/)
+    const optOut = await run({ env: { SCNS_REQUIRE_PROJECT_BROKER: '0' } })
+    expect(check(optOut, 'strict-mode').status).toBe('warn')
+    expect(check(optOut, 'strict-mode').detail).toMatch(/OPTED OUT/)
   })
 
   // #53 AC4 — a tester must be able to SEE, from doctor alone, that

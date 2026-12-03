@@ -1065,7 +1065,11 @@ program
       },
       memorySearch: memoryDb
         ? {
-            search: async (query: string, topK: number) => {
+            search: async (
+              query: string,
+              topK: number,
+              searchOpts?: { skipExperience?: boolean },
+            ) => {
               // T023 [US2] — capture the ORIGINAL query's embedding the hybrid path already computes
               // (first write wins: multi-hop follow-up rounds re-enter baseSearch with derived
               // queries). Zero extra cost; NULL when the vector path never ran (keyword fallback).
@@ -1213,7 +1217,9 @@ program
               }
 
               let experienceId: number | undefined
-              if (experienceStore) {
+              // Write-guard rider: a foreign-cwd caller gets search results
+              // (reads are allowed) but no retrieval_experience row (a write).
+              if (experienceStore && !searchOpts?.skipExperience) {
                 try {
                   const liveArm = multiHopOn ? 'multihop-iter' : traverseOn ? 'magma' : 'hybrid'
                   // Off-policy bookkeeping: with exploration OFF the deterministic policy chose this
@@ -1253,7 +1259,12 @@ program
               }
 
               // The shadow leg: run the sampled variant arm and LOG it (never returned to the user).
-              if (experienceStore && exploreDecision?.explore && exploreDecision.arm) {
+              if (
+                experienceStore &&
+                !searchOpts?.skipExperience &&
+                exploreDecision?.explore &&
+                exploreDecision.arm
+              ) {
                 try {
                   exploreProcessCount++
                   const arm = exploreDecision.arm
@@ -1313,7 +1324,12 @@ program
             briefing: async (
               query: string,
               topK: number,
-              opts?: { sessionId?: string; cwd?: string; clientTimeoutMs?: number },
+              opts?: {
+                sessionId?: string
+                cwd?: string
+                clientTimeoutMs?: number
+                skipExperience?: boolean
+              },
             ) => {
               const briefingBase = async (q: string, k: number) => {
                 if (embeddingsReady) {
@@ -1456,7 +1472,7 @@ program
                 baseSearch: briefingBase,
                 makeSemanticRelevanceScorer: (q: string) =>
                   makeSemanticRelevanceScorer(memoryDb!, q),
-                ...(experienceStore
+                ...(experienceStore && !opts?.skipExperience
                   ? {
                       experienceLog: {
                         store: experienceStore,
