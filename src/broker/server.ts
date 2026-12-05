@@ -140,6 +140,11 @@ export interface BrokerServerOptions {
    */
   readonly metaRegistryDbPath?: string
   /**
+   * W3 — vault path the meta-graph ask route reads affect_concepts from for
+   * its state digest. Defaults to the global vault; overridable for tests.
+   */
+  readonly metaGraphVaultDbPath?: string
+  /**
    * T056 [US5] — the immutable safety kernel; when present the outward MCP tools
    * (ask_human / consult_source) register, every call routed through its check chokepoint.
    */
@@ -739,6 +744,8 @@ export function createBrokerServer(
   registerMetaGraphRoutes(app, {
     metaRegistryDbPath,
     getMemorySearch: () => dashboardDeps.memorySearch,
+    brokerDb: db,
+    ...(options?.metaGraphVaultDbPath ? { vaultDbPath: options.metaGraphVaultDbPath } : {}),
   })
 
   // 11d. Secret vault fetch — Phase 13.12.17.

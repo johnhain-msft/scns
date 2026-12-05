@@ -161,6 +161,59 @@ export function registerTools(
       },
     )
   }
+  // W3 — ask the meta coordination graph ("the big brain"). The ask lives on
+  // the SINGLETON broker only (flag-gated SCNS_META_GRAPH=1); this tool is a
+  // GET to it over loopback, so it works identically from the singleton and
+  // from any child broker's session. Strictly read-only: there is no write
+  // path here, and the server-side route is GET-only by construction. The
+  // response may carry the broker's honest state digest — that voice exists
+  // ONLY on this user-initiated channel, never in session injection.
+  server.registerTool(
+    'ask_meta_graph',
+    {
+      title: 'Ask the meta coordination graph',
+      description:
+        'Ask the cross-project meta graph a question: fans out to every running project ' +
+        'broker plus the global brain and merges the answers with provenance. Read-only; ' +
+        'answers explain themselves when the graph is dark or a broker is unreachable.',
+      inputSchema: {
+        question: z.string().min(1).max(2000).describe('The question to ask across brokers'),
+        top_k: z
+          .number()
+          .int()
+          .min(1)
+          .max(20)
+          .optional()
+          .describe('Max hits per broker (default 5)'),
+      },
+      annotations: LOCAL_READ,
+    },
+    async (args) => {
+      const base = process.env['SCNS_SINGLETON_BROKER_URL'] ?? 'http://127.0.0.1:3456'
+      const url =
+        `${base}/api/meta/graph/ask?q=${encodeURIComponent(args.question)}` +
+        `&top_k=${args.top_k ?? 5}`
+      try {
+        const headers: Record<string, string> = {}
+        const token = process.env['BROKER_TOKEN']?.trim()
+        if (token) headers['Authorization'] = `Bearer ${token}`
+        const res = await fetch(url, {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(15_000),
+        })
+        const body = (await res.json()) as import('../../meta-broker/ask-render.js').AskResponseBody
+        const { renderAskResponse } = await import('../../meta-broker/ask-render.js')
+        return { content: [{ type: 'text', text: renderAskResponse(body) }] }
+      } catch (err) {
+        return errorResult(
+          `could not reach the singleton broker at ${base}: ` +
+            `${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    },
+  )
+
   server.registerTool(
     'register_session',
     {

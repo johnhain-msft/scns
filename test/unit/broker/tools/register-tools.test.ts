@@ -91,7 +91,7 @@ describe('registerTools', () => {
 
   describe('tool registration', () => {
     it('registers all tools', () => {
-      expect(tools.size).toBe(11)
+      expect(tools.size).toBe(12)
     })
 
     it('registers expected tool names', () => {
@@ -109,6 +109,7 @@ describe('registerTools', () => {
           'list_sessions',
           'register_role',
           'list_roles',
+          'ask_meta_graph',
         ]),
       )
     })
@@ -137,8 +138,68 @@ describe('registerTools', () => {
     })
 
     it('read-only tools are marked as such', () => {
-      for (const name of ['get_messages', 'list_roles', 'list_sessions']) {
+      for (const name of ['get_messages', 'list_roles', 'list_sessions', 'ask_meta_graph']) {
         expect(tools.get(name)!.annotations['readOnlyHint'], `${name}`).toBe(true)
+      }
+    })
+  })
+
+  // ── ask_meta_graph (W3) ─────────────────────────────────────
+
+  describe('ask_meta_graph', () => {
+    it('GETs the singleton ask route and renders the answer as text', async () => {
+      const { createServer } = await import('node:http')
+      const requests: Array<{ method: string; url: string }> = []
+      const singleton = createServer((req, res) => {
+        requests.push({ method: req.method ?? '', url: req.url ?? '' })
+        res.setHeader('Content-Type', 'application/json')
+        res.end(
+          JSON.stringify({
+            available: true,
+            question: 'parser',
+            answers: [
+              {
+                projectId: 'atlas',
+                hits: [{ filePath: 'lessons/p.md', snippet: 'the parser lesson', score: null }],
+              },
+            ],
+            global: { queried: false },
+            skipped: [],
+            state: null,
+          }),
+        )
+      })
+      await new Promise<void>((resolve) => singleton.listen(0, resolve))
+      const port = (singleton.address() as { port: number }).port
+      const prev = process.env['SCNS_SINGLETON_BROKER_URL']
+      process.env['SCNS_SINGLETON_BROKER_URL'] = `http://127.0.0.1:${port}`
+      try {
+        const result = await tools.get('ask_meta_graph')!.handler({ question: 'parser' })
+        expect(result.isError).toBeUndefined()
+        const text = result.content[0]!.text
+        expect(text).toContain("atlas's broker says:")
+        expect(text).toContain('the parser lesson')
+        // The tool can only GET — structural read-only.
+        expect(requests).toHaveLength(1)
+        expect(requests[0]!.method).toBe('GET')
+        expect(requests[0]!.url).toContain('q=parser')
+      } finally {
+        if (prev === undefined) delete process.env['SCNS_SINGLETON_BROKER_URL']
+        else process.env['SCNS_SINGLETON_BROKER_URL'] = prev
+        await new Promise<void>((resolve) => singleton.close(() => resolve()))
+      }
+    })
+
+    it('degrades to a plain error when the singleton is unreachable', async () => {
+      const prev = process.env['SCNS_SINGLETON_BROKER_URL']
+      process.env['SCNS_SINGLETON_BROKER_URL'] = 'http://127.0.0.1:1'
+      try {
+        const result = await tools.get('ask_meta_graph')!.handler({ question: 'anything' })
+        expect(result.isError).toBe(true)
+        expect(parseResult(result).error).toContain('could not reach')
+      } finally {
+        if (prev === undefined) delete process.env['SCNS_SINGLETON_BROKER_URL']
+        else process.env['SCNS_SINGLETON_BROKER_URL'] = prev
       }
     })
   })
