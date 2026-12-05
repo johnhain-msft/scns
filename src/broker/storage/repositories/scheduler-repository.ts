@@ -254,6 +254,15 @@ const DEFAULT_TASKS = [
     enabled: true,
   },
   {
+    id: 'meta-graph-refresh',
+    name: 'Meta Graph Refresh',
+    description:
+      'Rebuild the meta coordination graph (meta_nodes/meta_edges in meta-broker.db): registry-derived structure rebuilt cheaply, digest content pulled from children (GET-only HTTP when running, read-only vault file when stopped). Reads, never decides — writes only the two graph tables, which no child reads and the supervisor ignores. Only acts when SCNS_META_GRAPH=1 registers the handler, else the scheduler silently skips the task.',
+    category: 'cron',
+    cron_expression: '*/30 * * * *',
+    enabled: true,
+  },
+  {
     id: 'affect-session-reaper',
     name: 'Affect Session Reaper',
     description:

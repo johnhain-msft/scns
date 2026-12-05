@@ -1,0 +1,205 @@
+/**
+ * Meta coordination graph routes (docs/plans/meta-coordination-graph.md §1, §4).
+ *
+ * GET-only, on the SINGLETON broker, behind SCNS_META_GRAPH=1 — dark answers
+ * 404 naming the flag (the affect-route pattern). Extends the
+ * `GET /api/meta/resolve` precedent: the meta registry is opened read-only
+ * per request, every failure mode is an explicit reason, never a throw.
+ * Children never receive the flag, and their relocated SCNS_HOME has no
+ * registry, so these routes degrade to explicit absence everywhere but the
+ * singleton. Nothing returned here is wired into any session's briefing.
+ */
+import { existsSync } from 'node:fs'
+import type { Request, Response } from 'express'
+import type express from 'express'
+import Database from 'better-sqlite3'
+
+import { logger } from '../../shared/logger.js'
+import { listProjects, type ProjectRow } from '../../meta-broker/registry.js'
+import {
+  getGraphOverview,
+  getProjectNeighborhood,
+  metaGraphTablesExist,
+} from '../../meta-broker/meta-graph.js'
+import { searchChild, type ChildSearchHit } from '../../meta-broker/meta-graph-client.js'
+
+const log = logger.child({ module: 'meta-graph-routes' })
+
+const DARK_ERROR = 'meta graph not enabled (SCNS_META_GRAPH=1)'
+
+export interface MetaGraphRouteDeps {
+  readonly metaRegistryDbPath: string
+  /** Defaults to the SCNS_META_GRAPH=1 env check; injectable for tests. */
+  readonly enabled?: () => boolean
+  /** Injectable child search (tests); defaults to the GET-only client. */
+  readonly searchChildFn?: typeof searchChild
+  /** Per-child fan-out timeout. */
+  readonly childTimeoutMs?: number
+  /**
+   * The singleton's own memory search, late-bound (setDashboardDeps). The ask
+   * fan-out includes the global brain's own vault under provenance 'global',
+   * always with skipExperience — a meta read never charges the learning loop.
+   */
+  readonly getMemorySearch?: () =>
+    | {
+        search(query: string, topK: number, opts?: { skipExperience?: boolean }): Promise<unknown>
+      }
+    | undefined
+}
+
+interface AskAnswer {
+  readonly projectId: string
+  readonly hits: ReadonlyArray<ChildSearchHit>
+}
+
+function defaultEnabled(): boolean {
+  return process.env['SCNS_META_GRAPH'] === '1'
+}
+
+export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRouteDeps): void {
+  const enabled = deps.enabled ?? defaultEnabled
+  const searchChildFn = deps.searchChildFn ?? searchChild
+  const childTimeoutMs = deps.childTimeoutMs ?? 3_000
+
+  /** Open the registry read-only, hand it to `fn`, map failures to reasons. */
+  function withRegistry(res: Response, fn: (db: Database.Database) => void): void {
+    if (!existsSync(deps.metaRegistryDbPath)) {
+      res.status(200).json({ available: false, reason: 'no-meta-registry' })
+      return
+    }
+    let db: InstanceType<typeof Database> | null = null
+    try {
+      db = new Database(deps.metaRegistryDbPath, { readonly: true, fileMustExist: true })
+      fn(db)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      log.warn({ err, metaRegistryDbPath: deps.metaRegistryDbPath }, 'meta-graph read failed')
+      res.status(200).json({ available: false, reason: `registry-error: ${message}` })
+    } finally {
+      db?.close()
+    }
+  }
+
+  function requireGraphTables(res: Response, db: Database.Database): boolean {
+    if (metaGraphTablesExist(db)) return true
+    res.status(200).json({
+      available: false,
+      reason: 'graph-not-built (the meta-graph-refresh task has not run yet)',
+    })
+    return false
+  }
+
+  app.get('/api/meta/graph/overview', (_req: Request, res: Response) => {
+    if (!enabled()) {
+      res.status(404).json({ error: DARK_ERROR })
+      return
+    }
+    withRegistry(res, (db) => {
+      if (!requireGraphTables(res, db)) return
+      res.status(200).json({ available: true, ...getGraphOverview(db) })
+    })
+  })
+
+  app.get('/api/meta/graph/project/:id', (req: Request, res: Response) => {
+    if (!enabled()) {
+      res.status(404).json({ error: DARK_ERROR })
+      return
+    }
+    const raw = req.params['id']
+    const projectId = Array.isArray(raw) ? (raw[0] ?? '') : (raw ?? '')
+    withRegistry(res, (db) => {
+      if (!requireGraphTables(res, db)) return
+      const neighborhood = getProjectNeighborhood(db, projectId)
+      if (!neighborhood) {
+        res.status(404).json({ error: `no graph nodes for project '${projectId}'` })
+        return
+      }
+      res.status(200).json({ available: true, ...neighborhood })
+    })
+  })
+
+  // "Which broker knows about X" — bounded parallel fan-out of the child
+  // memory search to RUNNING children, merged with the owning project
+  // attached to every hit. Coordination means exactly this: routing a
+  // question and merging answers with provenance. It never forwards a
+  // write, never picks an arm, never injects anything into any session.
+  app.get('/api/meta/graph/ask', async (req: Request, res: Response) => {
+    if (!enabled()) {
+      res.status(404).json({ error: DARK_ERROR })
+      return
+    }
+    const question = typeof req.query['q'] === 'string' ? req.query['q'].trim() : ''
+    if (question === '') {
+      res.status(400).json({ error: 'q query param must be a non-empty question' })
+      return
+    }
+    const topK = Math.min(Math.max(parseInt(String(req.query['top_k'] ?? '5'), 10) || 5, 1), 20)
+
+    if (!existsSync(deps.metaRegistryDbPath)) {
+      res.status(200).json({ available: false, reason: 'no-meta-registry' })
+      return
+    }
+    let projects: ReadonlyArray<ProjectRow>
+    let registryDb: InstanceType<typeof Database> | null = null
+    try {
+      registryDb = new Database(deps.metaRegistryDbPath, { readonly: true, fileMustExist: true })
+      projects = listProjects(registryDb)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      res.status(200).json({ available: false, reason: `registry-error: ${message}` })
+      return
+    } finally {
+      registryDb?.close()
+    }
+
+    const running = projects.filter((p) => p.status === 'running' && p.boundPort !== null)
+    const skipped = projects
+      .filter((p) => !(p.status === 'running' && p.boundPort !== null))
+      .map((p) => ({ projectId: p.projectId, status: p.status, reason: 'not-running' }))
+
+    // Per-child timeout; a failed child degrades to absence, not an error.
+    const childAnswers = await Promise.all(
+      running.map(async (p): Promise<AskAnswer | null> => {
+        const hits = await searchChildFn(p.boundPort!, question, topK, childTimeoutMs)
+        return hits === null ? null : { projectId: p.projectId, hits }
+      }),
+    )
+    const answers: AskAnswer[] = []
+    const unreachable: Array<{ projectId: string; status: string; reason: string }> = []
+    running.forEach((p, i) => {
+      const answer = childAnswers[i]
+      if (answer) answers.push(answer)
+      else unreachable.push({ projectId: p.projectId, status: p.status, reason: 'unreachable' })
+    })
+
+    // The singleton's own vault answers under provenance 'global'.
+    let globalHits: ReadonlyArray<ChildSearchHit> | null = null
+    const memorySearch = deps.getMemorySearch?.()
+    if (memorySearch) {
+      try {
+        const out = await memorySearch.search(question, topK, { skipExperience: true })
+        const results =
+          out !== null && typeof out === 'object' && 'results' in out
+            ? (out as { results: unknown }).results
+            : out
+        if (Array.isArray(results)) {
+          globalHits = (results as Array<Record<string, unknown>>).map((r) => ({
+            filePath: typeof r['filePath'] === 'string' ? r['filePath'] : null,
+            snippet: typeof r['content'] === 'string' ? r['content'].slice(0, 700) : '',
+            score: typeof r['score'] === 'number' ? r['score'] : null,
+          }))
+        }
+      } catch (err) {
+        log.debug({ err }, 'global self-search failed during ask')
+      }
+    }
+
+    res.status(200).json({
+      available: true,
+      question,
+      answers,
+      global: globalHits === null ? { queried: false } : { queried: true, hits: globalHits },
+      skipped: [...skipped, ...unreachable],
+    })
+  })
+}

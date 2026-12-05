@@ -1,0 +1,284 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { createServer, request as httpRequest, type Server } from 'node:http'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import Database from 'better-sqlite3'
+import { openDatabase, closeDatabase } from '../../../../src/broker/storage/db.js'
+import { createEventLog } from '../../../../src/broker/services/event-log.js'
+import { createBrokerServer, type BrokerServer } from '../../../../src/broker/server.js'
+import {
+  applyMetaSchema,
+  registerProject,
+  updateChildState,
+} from '../../../../src/meta-broker/registry.js'
+import { rebuildRegistryGraph } from '../../../../src/meta-broker/meta-graph.js'
+
+function request(
+  server: Server,
+  path: string,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: 'localhost',
+        port: (server.address() as { port: number }).port,
+        path,
+        method: 'GET',
+      },
+      (res) => {
+        let responseBody = ''
+        res.on('data', (chunk: Buffer) => {
+          responseBody += chunk.toString()
+        })
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode!,
+            body: JSON.parse(responseBody) as Record<string, unknown>,
+          })
+        })
+      },
+    )
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+/** A recorder child: logs every request's method/url/headers, answers like a broker. */
+interface RecorderChild {
+  readonly server: Server
+  readonly port: number
+  readonly requests: Array<{ method: string; url: string; headers: Record<string, unknown> }>
+}
+
+function startRecorderChild(): Promise<RecorderChild> {
+  const requests: RecorderChild['requests'] = []
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    requests.push({
+      method: req.method ?? '',
+      url: req.url ?? '',
+      headers: { ...req.headers },
+    })
+    res.setHeader('Content-Type', 'application/json')
+    if (req.url?.startsWith('/api/memory/search')) {
+      res.end(
+        JSON.stringify({
+          results: [{ chunkId: 1, filePath: 'lessons/alpha.md', content: 'alpha lesson text' }],
+        }),
+      )
+      return
+    }
+    if (req.url?.startsWith('/api/memory/stats')) {
+      res.end(JSON.stringify({ available: true, totalFiles: 3, indexedChunks: 9 }))
+      return
+    }
+    if (req.url?.startsWith('/api/memory/lessons')) {
+      res.end(JSON.stringify({ lessons: [{ type: 'user', name: 'Alpha lesson', content: 'raw' }] }))
+      return
+    }
+    res.end(JSON.stringify({ status: 'ready' }))
+  })
+  return new Promise((resolve) => {
+    server.listen(0, () => {
+      resolve({ server, port: (server.address() as { port: number }).port, requests })
+    })
+  })
+}
+
+describe('meta coordination graph routes (GET /api/meta/graph/*)', () => {
+  let db: Database.Database
+  let broker: BrokerServer
+  let server: Server
+  let tempDir: string
+  let metaDbPath: string
+  const flagBefore = process.env['SCNS_META_GRAPH']
+
+  beforeEach(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), 'scns-meta-graph-routes-'))
+    metaDbPath = join(tempDir, 'meta-broker.db')
+    process.env['SCNS_META_GRAPH'] = '1'
+    db = openDatabase(':memory:')
+    const eventLog = createEventLog(db)
+    broker = createBrokerServer(db, eventLog, undefined, undefined, {
+      metaRegistryDbPath: metaDbPath,
+    })
+    server = createServer(broker.app)
+    await new Promise<void>((resolve) => server.listen(0, resolve))
+  })
+
+  afterEach(async () => {
+    if (flagBefore === undefined) delete process.env['SCNS_META_GRAPH']
+    else process.env['SCNS_META_GRAPH'] = flagBefore
+    await broker.close()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    closeDatabase(db)
+    rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  function seedRegistry(childPort: number | null): void {
+    const meta = new Database(metaDbPath)
+    applyMetaSchema(meta)
+    registerProject(meta, {
+      projectId: 'atlas',
+      projectRoot: '/Users/j/Coding_Projects/atlas',
+      writeTargetRepo: 'acme/atlas-notes',
+    })
+    registerProject(meta, { projectId: 'parked', projectRoot: '/Users/j/parked' })
+    if (childPort !== null) {
+      updateChildState(meta, 'atlas', {
+        status: 'running',
+        boundPort: childPort,
+        childPid: 1,
+        instanceId: 'i1',
+        lastSeenAt: new Date().toISOString(),
+      })
+    }
+    rebuildRegistryGraph(meta)
+    meta.close()
+  }
+
+  it('answers 404 naming the flag on every route while dark', async () => {
+    delete process.env['SCNS_META_GRAPH']
+    for (const path of [
+      '/api/meta/graph/overview',
+      '/api/meta/graph/project/atlas',
+      '/api/meta/graph/ask?q=test',
+    ]) {
+      const res = await request(server, path)
+      expect(res.status).toBe(404)
+      expect(res.body.error).toBe('meta graph not enabled (SCNS_META_GRAPH=1)')
+    }
+  })
+
+  it('overview reports no-meta-registry explicitly when the registry is missing', async () => {
+    const res = await request(server, '/api/meta/graph/overview')
+    expect(res.status).toBe(200)
+    expect(res.body.available).toBe(false)
+    expect(res.body.reason).toBe('no-meta-registry')
+  })
+
+  it('overview reports graph-not-built on a registry the refresh never touched', async () => {
+    // A pre-graph registry: projects table only, no meta_nodes.
+    const meta = new Database(metaDbPath)
+    meta.exec('CREATE TABLE projects (project_id TEXT PRIMARY KEY, project_root TEXT NOT NULL)')
+    meta.close()
+    const res = await request(server, '/api/meta/graph/overview')
+    expect(res.status).toBe(200)
+    expect(res.body.available).toBe(false)
+    expect(String(res.body.reason)).toContain('graph-not-built')
+  })
+
+  it('overview returns the registry-derived graph with per-project attribution', async () => {
+    seedRegistry(null)
+    const res = await request(server, '/api/meta/graph/overview')
+    expect(res.status).toBe(200)
+    expect(res.body.available).toBe(true)
+    const nodes = res.body.nodes as Array<{ nodeId: string; kind: string }>
+    expect(nodes.some((n) => n.nodeId === 'project:atlas')).toBe(true)
+    expect(nodes.some((n) => n.nodeId === 'target-repo:acme/atlas-notes')).toBe(true)
+    const projects = res.body.projects as Array<{ projectId: string; nodeCount: number }>
+    expect(projects.map((p) => p.projectId).sort()).toEqual(['atlas', 'parked'])
+  })
+
+  it('project/:id returns one neighborhood; an unknown id is a 404', async () => {
+    seedRegistry(null)
+    const hit = await request(server, '/api/meta/graph/project/atlas')
+    expect(hit.status).toBe(200)
+    const ids = (hit.body.nodes as Array<{ nodeId: string }>).map((n) => n.nodeId)
+    expect(ids).toContain('project:atlas')
+    expect(ids).toContain('target-repo:acme/atlas-notes')
+    expect(ids).not.toContain('project:parked')
+
+    const miss = await request(server, '/api/meta/graph/project/nope')
+    expect(miss.status).toBe(404)
+  })
+
+  it('ask 400s on a missing question', async () => {
+    seedRegistry(null)
+    const res = await request(server, '/api/meta/graph/ask')
+    expect(res.status).toBe(400)
+  })
+
+  it('ask fans out to running children, merges with provenance, and skips the rest', async () => {
+    const child = await startRecorderChild()
+    try {
+      seedRegistry(child.port)
+      const res = await request(server, '/api/meta/graph/ask?q=alpha%20lesson')
+      expect(res.status).toBe(200)
+      expect(res.body.available).toBe(true)
+      const answers = res.body.answers as Array<{
+        projectId: string
+        hits: Array<{ filePath: string; snippet: string }>
+      }>
+      expect(answers).toHaveLength(1)
+      expect(answers[0]!.projectId).toBe('atlas')
+      expect(answers[0]!.hits[0]!.filePath).toBe('lessons/alpha.md')
+      expect(answers[0]!.hits[0]!.snippet).toContain('alpha lesson')
+      const skipped = res.body.skipped as Array<{ projectId: string; reason: string }>
+      expect(skipped).toEqual([
+        { projectId: 'parked', status: 'registered', reason: 'not-running' },
+      ])
+      // The child search carried the experience opt-out rider.
+      const searchReq = child.requests.find((r) => r.url.startsWith('/api/memory/search'))
+      expect(searchReq).toBeDefined()
+      expect(searchReq!.url).toContain('experience=0')
+    } finally {
+      await new Promise<void>((resolve) => child.server.close(() => resolve()))
+    }
+  })
+
+  it('a dead child degrades to absence, never an error', async () => {
+    // Register a "running" child on a port nothing listens on.
+    seedRegistry(1) // port 1: connection refused
+    const res = await request(server, '/api/meta/graph/ask?q=anything')
+    expect(res.status).toBe(200)
+    expect(res.body.answers).toEqual([])
+    const skipped = res.body.skipped as Array<{ projectId: string; reason: string }>
+    expect(skipped.some((s) => s.projectId === 'atlas' && s.reason === 'unreachable')).toBe(true)
+  })
+
+  it('the singleton answers under provenance global, never charging the learning loop', async () => {
+    seedRegistry(null)
+    const calls: Array<{ query: string; opts: unknown }> = []
+    broker.setDashboardDeps({
+      memorySearch: {
+        search: async (query: string, _topK: number, opts?: { skipExperience?: boolean }) => {
+          calls.push({ query, opts })
+          return {
+            results: [{ chunkId: 1, filePath: 'lessons/global.md', content: 'global knowledge' }],
+            experienceId: 99,
+          }
+        },
+      },
+    })
+    const res = await request(server, '/api/meta/graph/ask?q=global%20knowledge')
+    expect(res.status).toBe(200)
+    const globalAnswer = res.body.global as { queried: boolean; hits: Array<{ snippet: string }> }
+    expect(globalAnswer.queried).toBe(true)
+    expect(globalAnswer.hits[0]!.snippet).toContain('global knowledge')
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.opts).toEqual({ skipExperience: true })
+  })
+
+  it('a full overview + project + ask cycle sends ZERO non-GET requests to the child', async () => {
+    const child = await startRecorderChild()
+    try {
+      seedRegistry(child.port)
+      await request(server, '/api/meta/graph/overview')
+      await request(server, '/api/meta/graph/project/atlas')
+      await request(server, '/api/meta/graph/ask?q=alpha')
+      // The structural guarantee (meta-coordination-graph.md §5): the graph's
+      // client has no code path that can write to a child.
+      expect(child.requests.length).toBeGreaterThan(0)
+      for (const req of child.requests) {
+        expect(req.method).toBe('GET')
+        // No cwd claim either — even a buggy future write would meet the
+        // child's server-side write guard as an identity-less request.
+        expect(req.headers['x-scns-cwd']).toBeUndefined()
+      }
+    } finally {
+      await new Promise<void>((resolve) => child.server.close(() => resolve()))
+    }
+  })
+})

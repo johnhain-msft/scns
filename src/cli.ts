@@ -2477,6 +2477,30 @@ program
       })
     }
 
+    // Meta coordination graph refresh (meta-coordination-graph.md §6) —
+    // registered only when SCNS_META_GRAPH=1, the same dark-by-default
+    // pattern as the reaper: flag off → no handler → the seeded task is
+    // silently skipped. Children never receive the flag and have no meta
+    // registry in their relocated SCNS_HOME, so the handler would skip
+    // there even if one did.
+    if (process.env['SCNS_META_GRAPH'] === '1') {
+      const { runMetaGraphRefresh } = await import('./meta-broker/meta-graph-refresh.js')
+      broker.registerTaskHandler('meta-graph-refresh', async () => {
+        try {
+          const result = await runMetaGraphRefresh({
+            metaDbPath: join(resolveScnsHome(), '.scns', 'meta-broker.db'),
+          })
+          return { status: result.status, detail: result.detail }
+        } catch (err) {
+          return {
+            status: 'failure',
+            detail: err instanceof Error ? err.message : 'meta graph refresh failed',
+          }
+        }
+      })
+      console.log('  Meta coordination graph enabled (SCNS_META_GRAPH=1) — GET-only reads')
+    }
+
     // Step 3 (anti-drift) M3 — daily staleness + deferral watchdog. The
     // specs tree lives OUTSIDE the repo (scns_root/specs), default
     // ../specs relative to projectRoot; override with SCNS_SPECS_DIR.

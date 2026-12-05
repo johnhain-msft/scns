@@ -29,14 +29,14 @@ describe('SchedulerRepository', () => {
     it('inserts all 22 default tasks', () => {
       seedDefaultTasks(testDb.db)
       const tasks = findAllTasks(testDb.db)
-      expect(tasks).toHaveLength(22)
+      expect(tasks).toHaveLength(23)
     })
 
     it('is idempotent — calling twice does not duplicate', () => {
       seedDefaultTasks(testDb.db)
       seedDefaultTasks(testDb.db)
       const tasks = findAllTasks(testDb.db)
-      expect(tasks).toHaveLength(22)
+      expect(tasks).toHaveLength(23)
     })
 
     // The scheduler SILENTLY SKIPS a task whose id has no registered handler (task-scheduler.ts:245,
@@ -57,7 +57,7 @@ describe('SchedulerRepository', () => {
     it('returns all seeded tasks', () => {
       seedDefaultTasks(testDb.db)
       const tasks = findAllTasks(testDb.db)
-      expect(tasks).toHaveLength(22)
+      expect(tasks).toHaveLength(23)
       const ids = tasks.map((t) => t.id)
       expect(ids).toContain('heartbeat-poller')
       expect(ids).toContain('dream-consolidation')
@@ -135,7 +135,7 @@ describe('SchedulerRepository', () => {
     it('filters cron tasks correctly', () => {
       seedDefaultTasks(testDb.db)
       const cronTasks = findTasksByCategory(testDb.db, 'cron')
-      expect(cronTasks.length).toBe(17)
+      expect(cronTasks.length).toBe(18)
       for (const task of cronTasks) {
         expect(task.category).toBe('cron')
         expect(task.cron_expression).not.toBeNull()
@@ -157,7 +157,7 @@ describe('SchedulerRepository', () => {
       seedDefaultTasks(testDb.db)
       const enabledTasks = findEnabledTasks(testDb.db)
       // suggestion-auto-execute is disabled by default
-      expect(enabledTasks.length).toBe(21)
+      expect(enabledTasks.length).toBe(22)
       const ids = enabledTasks.map((t) => t.id)
       expect(ids).not.toContain('suggestion-auto-execute')
     })
@@ -166,7 +166,7 @@ describe('SchedulerRepository', () => {
       seedDefaultTasks(testDb.db)
       updateTask(testDb.db, 'heartbeat-poller', { enabled: false })
       const enabledTasks = findEnabledTasks(testDb.db)
-      expect(enabledTasks.length).toBe(20)
+      expect(enabledTasks.length).toBe(21)
       const ids = enabledTasks.map((t) => t.id)
       expect(ids).not.toContain('heartbeat-poller')
     })
@@ -416,7 +416,7 @@ describe('SchedulerRepository', () => {
       seedDefaultTasks(testDb.db)
       deleteTask(testDb.db, 'heartbeat-poller')
       const tasks = findAllTasks(testDb.db)
-      expect(tasks).toHaveLength(21)
+      expect(tasks).toHaveLength(22)
       expect(findTaskById(testDb.db, 'zombie-cleanup')).not.toBeNull()
     })
   })
