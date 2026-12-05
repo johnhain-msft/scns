@@ -257,6 +257,30 @@ describe('Dashboard routes', () => {
       expect(body.available).toBe(false)
       expect(body.results).toEqual([])
     })
+
+    it('experience=0 skips the retrieval_experience write and drops experienceId', async () => {
+      const calls: Array<unknown> = []
+      broker.setDashboardDeps({
+        memorySearch: {
+          search: async (_q: string, _k: number, opts?: { skipExperience?: boolean }) => {
+            calls.push(opts)
+            return { results: [{ chunkId: 1, content: 'hit' }], experienceId: 42 }
+          },
+        },
+      })
+      const res = await request(server, 'GET', '/api/memory/search?q=test&experience=0')
+      expect(res.status).toBe(200)
+      expect(calls).toEqual([{ skipExperience: true }])
+      const body = res.body as Record<string, unknown>
+      expect(body.experienceId).toBeUndefined()
+      expect(Array.isArray(body.results)).toBe(true)
+
+      // Default behaviour unchanged: no rider → experience recorded as before.
+      const normal = await request(server, 'GET', '/api/memory/search?q=test')
+      expect(normal.status).toBe(200)
+      expect(calls[1]).toBeUndefined()
+      expect((normal.body as Record<string, unknown>).experienceId).toBe(42)
+    })
   })
 
   describe('GET /api/memory/stats', () => {

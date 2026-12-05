@@ -800,18 +800,27 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
       // but the retrieval_experience row it normally appends is a WRITE —
       // a request claiming a foreign cwd gets results with no row and no
       // experienceId (nothing for it to settle a verdict onto later).
+      // `experience=0` opts out explicitly — the meta coordination graph's
+      // fan-out uses it so a cross-broker read leaves this broker's
+      // learning loop untouched (meta-coordination-graph.md §7).
       const cwdCtx = res.locals[SCNS_CWD_CONTEXT] as ScnsCwdContext | undefined
       const foreignCwd = !!(cwdCtx && cwdCtx.claimed !== null && !cwdCtx.served)
+      const skipExperience = foreignCwd || req.query['experience'] === '0'
       const out = await deps.memorySearch.search(
         q,
         topK,
-        foreignCwd ? { skipExperience: true } : undefined,
+        skipExperience ? { skipExperience: true } : undefined,
       )
       // T024 [US2]: the live adapter returns { results, experienceId } so the human verdict can bind
       // per-attempt; a legacy array-shaped adapter is wrapped unchanged.
       const shaped =
         out !== null && typeof out === 'object' && 'results' in out ? out : { results: out }
-      if (foreignCwd && shaped !== null && typeof shaped === 'object' && 'experienceId' in shaped) {
+      if (
+        skipExperience &&
+        shaped !== null &&
+        typeof shaped === 'object' &&
+        'experienceId' in shaped
+      ) {
         const { experienceId: _dropped, ...rest } = shaped as Record<string, unknown>
         res.json(rest)
         return

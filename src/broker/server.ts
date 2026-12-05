@@ -45,6 +45,7 @@ import { resolveProjectForPath } from '../meta-broker/registry.js'
 import { resolveScnsHome } from '../shared/scns-home.js'
 import { isAbsolutePath } from '../shared/paths.js'
 import { registerDashboardRoutes } from './routes/dashboard-routes.js'
+import { registerMetaGraphRoutes } from './routes/meta-graph-routes.js'
 import { registerAdminRoutes } from './routes/admin-routes.js'
 import { createRestartManager, type RestartManagerDeps } from './restart-manager.js'
 import { applyOtelSchema } from '../otel/db.js'
@@ -728,6 +729,16 @@ export function createBrokerServer(
     } finally {
       metaDb?.close()
     }
+  })
+
+  // 11c-ter. Meta coordination graph — GET-only reads over the same registry,
+  // behind SCNS_META_GRAPH=1 (404 names the flag when dark). Children never
+  // receive the flag and their relocated SCNS_HOME has no registry, so the
+  // graph answers only on the singleton (meta-coordination-graph.md §1).
+  // memorySearch is late-bound via setDashboardDeps, hence the getter.
+  registerMetaGraphRoutes(app, {
+    metaRegistryDbPath,
+    getMemorySearch: () => dashboardDeps.memorySearch,
   })
 
   // 11d. Secret vault fetch — Phase 13.12.17.
