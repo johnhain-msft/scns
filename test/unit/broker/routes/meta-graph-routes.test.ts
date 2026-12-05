@@ -281,4 +281,101 @@ describe('meta coordination graph routes (GET /api/meta/graph/*)', () => {
       await new Promise<void>((resolve) => child.server.close(() => resolve()))
     }
   })
+
+  // ── W3 — the state preamble (personality seam, user-initiated only) ──
+
+  function seedAffectState(): void {
+    db.exec(`CREATE TABLE IF NOT EXISTS affect_repo_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      mood_valence REAL NOT NULL,
+      mood_arousal REAL NOT NULL,
+      updated_at_ms INTEGER NOT NULL,
+      sessions_folded INTEGER NOT NULL DEFAULT 0,
+      tool_rates TEXT,
+      fold_version INTEGER NOT NULL
+    )`)
+    db.prepare(
+      `INSERT OR REPLACE INTO affect_repo_state
+       (id, mood_valence, mood_arousal, updated_at_ms, sessions_folded, fold_version)
+       VALUES (1, -0.2, 0.1, 1700000000000, 7, 2)`,
+    ).run()
+  }
+
+  it('ask carries the honest state digest when the affect layer has folded here', async () => {
+    seedRegistry(null)
+    seedAffectState()
+    const res = await request(server, '/api/meta/graph/ask?q=anything')
+    expect(res.status).toBe(200)
+    const state = res.body.state as {
+      region: string
+      dominantShare: string
+      sessionsFolded: number
+      activeConcepts: string[]
+    }
+    expect(state).not.toBeNull()
+    expect(state.region).toBe('negative-calm')
+    expect(state.sessionsFolded).toBe(7)
+    expect(Array.isArray(state.activeConcepts)).toBe(true)
+  })
+
+  it('ask state is null when the affect layer never ran (no table)', async () => {
+    seedRegistry(null)
+    const res = await request(server, '/api/meta/graph/ask?q=anything')
+    expect(res.status).toBe(200)
+    expect(res.body.state).toBeNull()
+  })
+
+  it('the digest never flows into session injection: the extension context is byte-identical with the graph on or off, before and after an ask', async () => {
+    seedRegistry(null)
+    seedAffectState()
+
+    const postContext = (): Promise<{ status: number; body: Record<string, unknown> }> =>
+      new Promise((resolve, reject) => {
+        const data = JSON.stringify({ prompt: 'what do we know about the parser?' })
+        const req = httpRequest(
+          {
+            hostname: 'localhost',
+            port: (server.address() as { port: number }).port,
+            path: '/api/extension/context',
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(data),
+            },
+          },
+          (res) => {
+            let body = ''
+            res.on('data', (c: Buffer) => {
+              body += c.toString()
+            })
+            res.on('end', () =>
+              resolve({
+                status: res.statusCode!,
+                body: JSON.parse(body) as Record<string, unknown>,
+              }),
+            )
+          },
+        )
+        req.on('error', reject)
+        req.write(data)
+        req.end()
+      })
+
+    // Flag ON, ask performed (state digest present in the ask response)…
+    const ask = await request(server, '/api/meta/graph/ask?q=anything')
+    expect(ask.body.state).not.toBeNull()
+    const contextWithGraphOn = await postContext()
+
+    // …flag OFF, no ask…
+    delete process.env['SCNS_META_GRAPH']
+    const contextWithGraphOff = await postContext()
+
+    // …and the injection surface is identical either way: no state, no
+    // region words, no digest vocabulary anywhere in it.
+    expect(contextWithGraphOn.body).toEqual(contextWithGraphOff.body)
+    const serialized = JSON.stringify(contextWithGraphOn.body)
+    for (const marker of ['dominantShare', 'activeConcepts', 'negative-calm', '"state"']) {
+      expect(serialized).not.toContain(marker)
+    }
+  })
 })

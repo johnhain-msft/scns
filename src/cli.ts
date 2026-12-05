@@ -3681,6 +3681,41 @@ program
   })
 
 program
+  .command('ask <question>')
+  .description(
+    'Ask the meta coordination graph a question — fans out to every running project broker ' +
+      'plus the global brain and merges the answers with provenance (needs SCNS_META_GRAPH=1 ' +
+      'on the singleton broker)',
+  )
+  .option('--broker-url <url>', 'singleton broker URL', 'http://localhost:3456')
+  .option('-n, --top-k <n>', 'max hits per broker', '5')
+  .option('--json', 'print the raw response instead of rendered text')
+  .action(async (question: string, opts: { brokerUrl: string; topK: string; json?: boolean }) => {
+    const { renderAskResponse } = await import('./meta-broker/ask-render.js')
+    const topK = Math.min(Math.max(parseInt(opts.topK, 10) || 5, 1), 20)
+    const url = `${opts.brokerUrl}/api/meta/graph/ask?q=${encodeURIComponent(question)}&top_k=${topK}`
+    try {
+      const headers: Record<string, string> = {}
+      const token = process.env['BROKER_TOKEN']?.trim()
+      if (token) headers['Authorization'] = `Bearer ${token}`
+      const res = await fetch(url, { method: 'GET', headers })
+      const body = (await res.json()) as import('./meta-broker/ask-render.js').AskResponseBody
+      if (opts.json) {
+        console.log(JSON.stringify(body, null, 2))
+        return
+      }
+      console.log(renderAskResponse(body))
+      if (res.status === 404) process.exitCode = 1
+    } catch (err) {
+      console.error(
+        `Could not reach the singleton broker at ${opts.brokerUrl}: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      )
+      process.exitCode = 1
+    }
+  })
+
+program
   .command('reindex-facts')
   .description(
     'MAGMA missing-only fact backfill: extract relational fact nodes for indexed files that have ' +

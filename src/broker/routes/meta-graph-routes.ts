@@ -10,11 +10,14 @@
  * singleton. Nothing returned here is wired into any session's briefing.
  */
 import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Request, Response } from 'express'
 import type express from 'express'
 import Database from 'better-sqlite3'
 
 import { logger } from '../../shared/logger.js'
+import { resolveScnsHome } from '../../shared/scns-home.js'
+import { readAffectStateDigest } from '../../affect/state-digest.js'
 import { listProjects, type ProjectRow } from '../../meta-broker/registry.js'
 import {
   getGraphOverview,
@@ -45,6 +48,15 @@ export interface MetaGraphRouteDeps {
         search(query: string, topK: number, opts?: { skipExperience?: boolean }): Promise<unknown>
       }
     | undefined
+  /**
+   * W3 personality seam — the broker's own DB, read for the honest state
+   * preamble (repo mood + #108 concepts) that the ASK RESPONSE may carry.
+   * This user-initiated channel is the ONLY place the digest appears;
+   * session injection keeps its neutral-text contract (pinned by test).
+   */
+  readonly brokerDb?: Database.Database
+  /** Vault path for affect_concepts; defaults to the global vault. */
+  readonly vaultDbPath?: string
 }
 
 interface AskAnswer {
@@ -194,12 +206,28 @@ export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRou
       }
     }
 
+    // W3 personality seam: a short, honest state digest, on this
+    // user-initiated channel only. Degrades to null when the affect layer
+    // has never run here. Nothing below is wired into any injection path.
+    let state: ReturnType<typeof readAffectStateDigest> = null
+    if (deps.brokerDb) {
+      try {
+        state = readAffectStateDigest(
+          deps.brokerDb,
+          deps.vaultDbPath ?? join(resolveScnsHome(), '.scns', 'memory', 'vault.db'),
+        )
+      } catch (err) {
+        log.debug({ err }, 'state digest unavailable during ask')
+      }
+    }
+
     res.status(200).json({
       available: true,
       question,
       answers,
       global: globalHits === null ? { queried: false } : { queried: true, hits: globalHits },
       skipped: [...skipped, ...unreachable],
+      state,
     })
   })
 }
