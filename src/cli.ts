@@ -2417,6 +2417,33 @@ program
       affectStoreHolder.store = affectService
       console.log('  Affect state enabled (SCNS_AFFECT=1) — exposure only, gain zero')
 
+      // #132 retune — fold v3 ships dark; the operator flips it with
+      // SCNS_AFFECT_FOLD_VERSION=3. Activation also relocates the relief
+      // seed region to where v3 dynamics actually land it (finding 1);
+      // proposals and human-committed concepts are never touched.
+      const { activeFoldVersion } = await import('./affect/fold-version.js')
+      if (activeFoldVersion() === 3) {
+        try {
+          const { refreshSeedRegionsForV3 } = await import('./dream/affect-concepts.js')
+          const DatabaseCtor = (await import('better-sqlite3')).default
+          const vaultPath = join(resolveScnsHome(), '.scns', 'memory', 'vault.db')
+          if (existsSync(vaultPath)) {
+            const vault = new DatabaseCtor(vaultPath)
+            try {
+              const updated = refreshSeedRegionsForV3(vault)
+              if (updated > 0) {
+                console.log(`  Affect fold v3 active — ${updated} seed region(s) relocated`)
+              }
+            } finally {
+              vault.close()
+            }
+          }
+          console.log('  Affect fold v3 active (SCNS_AFFECT_FOLD_VERSION=3) — #132 retune')
+        } catch (err) {
+          logger.warn({ err }, 'fold v3 seed-region refresh failed (fold still active)')
+        }
+      }
+
       // #113 — recall on failure, DARK behind its OWN flag so SCNS_AFFECT=1
       // alone stays exposure-only: enabling the state never silently starts
       // injecting text. Reads the existing negative-memory surface, writes

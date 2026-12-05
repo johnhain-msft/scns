@@ -97,6 +97,44 @@ const SEEDS: readonly SeedConcept[] = [
   },
 ]
 
+/**
+ * Fold-v3 seed regions (#132 finding 1). The v2 relief box (v ≥ 0.3 ∧
+ * a ≥ 0.5) is unreachable by the real dynamics — relief is a delta, and
+ * after a streak one recovery step lands near the rest point, still
+ * activated. Under fold v3 the seed relocates to where organic relief
+ * actually lands (validated against the scene corpus): valence recovered
+ * to the mood's neighborhood or above, arousal still elevated. Disjoint
+ * from flailing (which requires v ≤ −0.3).
+ *
+ * Applied only when fold v3 is ACTIVE, by `refreshSeedRegionsForV3`:
+ * system-owned seed rows (source='seed', status='seed') are updated in
+ * place with a version bump; proposals and human-committed concepts are
+ * never touched. Flipping back to v2 leaves the v3 regions in place —
+ * concept regions are vocabulary, and the old relief box matched nothing
+ * anyway.
+ */
+const SEED_REGIONS_V3: Readonly<Record<string, Record<string, number>>> = {
+  // Organic relief under v3 lands just below the rest point, still
+  // activated; organic flailing habituates to just under a=0.5.
+  relief: { vMin: -0.3, aMin: 0.3 },
+  flailing: { vMax: -0.3, aMin: 0.45 },
+}
+
+/** Idempotent, additive-only region refresh for fold v3 (see above). */
+export function refreshSeedRegionsForV3(db: Database.Database): number {
+  let updated = 0
+  const stmt = db.prepare(
+    `UPDATE affect_concepts
+        SET region = ?, version = version + 1, updated_at = datetime('now')
+      WHERE name = ? AND source = 'seed' AND status = 'seed' AND region != ?`,
+  )
+  for (const [name, region] of Object.entries(SEED_REGIONS_V3)) {
+    const json = JSON.stringify(region)
+    updated += stmt.run(json, name, json).changes
+  }
+  return updated
+}
+
 interface ConceptRow {
   readonly id: number
   readonly name: string

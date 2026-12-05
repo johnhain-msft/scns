@@ -493,3 +493,62 @@ describe('P1 — marker column birth backfills pre-existing rows as folded', () 
     bare.close()
   })
 })
+
+describe('fold v3 dispatch (#132 retune, dark by default)', () => {
+  afterEach(() => {
+    delete process.env['SCNS_AFFECT_FOLD_VERSION']
+  })
+
+  function hookFor(dispatcher: EventDispatcher, sessionId: string, payload: unknown): void {
+    dispatcher.dispatch({
+      id: 1,
+      event_type: 'hook_received',
+      session_id: sessionId,
+      payload: JSON.stringify(payload),
+      created_at: new Date(T0).toISOString(),
+    })
+  }
+
+  it('default service stamps fold_version 2 — the retune ships dark', () => {
+    delete process.env['SCNS_AFFECT_FOLD_VERSION']
+    const db = new DatabaseCtor(':memory:')
+    const dispatcher = createEventDispatcher()
+    const service = createAffectStateService({ db, dispatcher, now: () => T0 })
+    hookFor(dispatcher, 's-dark', { hookEvent: 'error', recoverable: false })
+    const row = db
+      .prepare('SELECT fold_version FROM affect_state WHERE session_id = ?')
+      .get('s-dark') as { fold_version: number } | undefined
+    expect(row?.fold_version).toBe(AFFECT_FOLD_VERSION_V2)
+    service.stop()
+    db.close()
+  })
+
+  it('SCNS_AFFECT_FOLD_VERSION=3 stamps 3, and v2 rows read as absent to it', () => {
+    const db = new DatabaseCtor(':memory:')
+    ensureAffectStateTable(db)
+    // A pre-existing v2 row for the same session, deep negative.
+    db.prepare(
+      `INSERT INTO affect_state
+         (session_id, valence, arousal, updated_at_ms, events, failures, denials, errors,
+          corrections, fold_version, folded_at_ms)
+       VALUES ('s-mix', -0.9, 0.9, ?, 50, 40, 0, 0, 0, 2, NULL)`,
+    ).run(T0 - 1000)
+
+    process.env['SCNS_AFFECT_FOLD_VERSION'] = '3'
+    const dispatcher = createEventDispatcher()
+    const service = createAffectStateService({ db, dispatcher, now: () => T0 })
+
+    // The v2 row is invisible: the first v3 read is null…
+    expect(service.get('s-mix')).toBeNull()
+
+    // …and the first v3 fold starts from rest, not from the v2 numbers.
+    hookFor(dispatcher, 's-mix', { hookEvent: 'error', recoverable: false })
+    const snap = service.get('s-mix')
+    expect(snap).not.toBeNull()
+    expect(snap!.foldVersion).toBe(3)
+    expect(snap!.valence).toBeGreaterThan(-0.5) // one error from rest, not v2's −0.9
+    expect(snap!.counts.events).toBe(1)
+    service.stop()
+    db.close()
+  })
+})

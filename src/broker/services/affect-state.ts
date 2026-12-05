@@ -50,7 +50,56 @@ import {
   type RepoAffectV2,
   type SessionAffectV2,
 } from '../../affect/state-v2.js'
-import { blendShares, type AffectShares } from '../../affect/blend.js'
+import {
+  AFFECT_FOLD_VERSION_V3,
+  decayedSessionAffectV3,
+  foldAffectInputV3,
+  foldHookEventV3,
+  initialRepoAffectV3,
+  initialSessionAffectV3,
+} from '../../affect/state-v3.js'
+import { activeFoldVersion } from '../../affect/fold-version.js'
+import { blendShares, blendSharesV3, type AffectShares } from '../../affect/blend.js'
+
+/**
+ * The fold implementation the service runs — selected ONCE at creation from
+ * SCNS_AFFECT_FOLD_VERSION (fold-version.ts). The v3 state shapes are
+ * structurally identical to v2 (the retune changes readings and steps, not
+ * the state), so one service body serves both; rows are stamped with the
+ * active version and rows from any other version read as absent.
+ */
+interface FoldImpl {
+  readonly version: number
+  readonly foldHookEvent: typeof foldHookEventV2
+  readonly foldAffectInput: typeof foldAffectInputV2
+  readonly initialRepoAffect: typeof initialRepoAffect
+  readonly initialSessionAffect: typeof initialSessionAffect
+  readonly decayedSessionAffect: typeof decayedSessionAffect
+  readonly blendShares: typeof blendShares
+}
+
+function selectFoldImpl(): FoldImpl {
+  if (activeFoldVersion() === 3) {
+    return {
+      version: AFFECT_FOLD_VERSION_V3,
+      foldHookEvent: foldHookEventV3,
+      foldAffectInput: foldAffectInputV3,
+      initialRepoAffect: initialRepoAffectV3,
+      initialSessionAffect: initialSessionAffectV3,
+      decayedSessionAffect: decayedSessionAffectV3,
+      blendShares: blendSharesV3,
+    }
+  }
+  return {
+    version: AFFECT_FOLD_VERSION_V2,
+    foldHookEvent: foldHookEventV2,
+    foldAffectInput: foldAffectInputV2,
+    initialRepoAffect,
+    initialSessionAffect,
+    decayedSessionAffect,
+    blendShares,
+  }
+}
 
 const log = logger.child({ module: 'affect-state' })
 
@@ -254,6 +303,7 @@ function rowToRepo(row: RepoRow): RepoAffectV2 {
 
 export function createAffectStateService(deps: AffectStateDeps): AffectStateService {
   const now = deps.now ?? (() => Date.now())
+  const fold = selectFoldImpl()
   ensureAffectStateTable(deps.db)
 
   const selectSession = deps.db.prepare<[string], SessionRow>(
@@ -296,14 +346,14 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
 
   function loadRepo(t: number): RepoAffectV2 {
     const row = selectRepo.get()
-    if (!row || row.fold_version !== AFFECT_FOLD_VERSION_V2) return initialRepoAffect(t)
+    if (!row || row.fold_version !== fold.version) return fold.initialRepoAffect(t)
     return rowToRepo(row)
   }
 
   function loadSession(sessionId: string, repo: RepoAffectV2, t: number): SessionAffectV2 {
     const row = selectSession.get(sessionId)
     // A v1-stamped row is ABSENT to the v2 fold (see module header).
-    if (!row || row.fold_version !== AFFECT_FOLD_VERSION_V2) return initialSessionAffect(repo, t)
+    if (!row || row.fold_version !== fold.version) return fold.initialSessionAffect(repo, t)
     return rowToSession(row)
   }
 
@@ -331,7 +381,7 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
         JSON.stringify([...s.toolRates]),
         JSON.stringify([...s.pendingTools]),
         s.sawExecutionComplete ? 1 : 0,
-        AFFECT_FOLD_VERSION_V2,
+        fold.version,
         foldedAtMs,
       )
     }
@@ -343,7 +393,7 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
       r.updatedAtMs,
       r.sessionsFolded,
       JSON.stringify([...r.toolRates]),
-      AFFECT_FOLD_VERSION_V2,
+      fold.version,
     )
   }
 
@@ -361,16 +411,16 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
     const row = selectSession.get(sessionId)
     // No row (or a v1 row) — nothing accumulated, so the closing state IS
     // the rest point and the fold would be a near-no-op. Never mint.
-    if (!row || row.fold_version !== AFFECT_FOLD_VERSION_V2) return 'no-row'
+    if (!row || row.fold_version !== fold.version) return 'no-row'
     if (row.folded_at_ms !== null) return 'already-folded'
 
     const repo = loadRepo(atMs)
     const state: AffectV2 = { session: rowToSession(row), repo }
-    const next = foldHookEventV2(state, { hookEvent: 'session-end' }, atMs)
+    const next = fold.foldHookEvent(state, { hookEvent: 'session-end' }, atMs)
     // Reset the session to rest so a resumed session accumulates fresh —
     // re-folding the old accumulation would double-count it into the mood.
     const reset: AffectV2 = {
-      session: initialSessionAffect(next.repo, atMs),
+      session: fold.initialSessionAffect(next.repo, atMs),
       repo: next.repo,
     }
     persist(sessionId, reset, next.repo !== state.repo, atMs)
@@ -414,13 +464,13 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
         // its session closed) folds through a throwaway session: only the
         // repository half of the result is persisted.
         const session =
-          sessionId !== null ? loadSession(sessionId, repo, t) : initialSessionAffect(repo, t)
+          sessionId !== null ? loadSession(sessionId, repo, t) : fold.initialSessionAffect(repo, t)
         const state: AffectV2 = { session, repo }
 
         const next =
           event.event_type === 'affect_input'
-            ? foldAffectInputV2(state, payload, t)
-            : foldHookEventV2(state, payload, t)
+            ? fold.foldAffectInput(state, payload, t)
+            : fold.foldHookEvent(state, payload, t)
         // The fold returns the SAME references when an event carried no
         // information; persisting only on change keeps uninformative
         // events from minting rows (and matches v1's observable behavior).
@@ -456,7 +506,7 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
             `SELECT a.session_id, a.updated_at_ms
                FROM affect_state a
                LEFT JOIN sessions s ON s.id = a.session_id
-              WHERE a.fold_version = ${AFFECT_FOLD_VERSION_V2}
+              WHERE a.fold_version = ${fold.version}
                 AND a.folded_at_ms IS NULL
                 AND a.updated_at_ms < ?
                 AND (s.last_heartbeat IS NULL OR s.last_heartbeat < ?)
@@ -466,7 +516,7 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
         : deps.db.prepare(
             `SELECT a.session_id, a.updated_at_ms
                FROM affect_state a
-              WHERE a.fold_version = ${AFFECT_FOLD_VERSION_V2}
+              WHERE a.fold_version = ${fold.version}
                 AND a.folded_at_ms IS NULL
                 AND a.updated_at_ms < ?
                 AND ? != ''
@@ -516,10 +566,10 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
     },
     get(sessionId: string): AffectSnapshot | null {
       const row = selectSession.get(sessionId)
-      if (!row || row.fold_version !== AFFECT_FOLD_VERSION_V2) return null
+      if (!row || row.fold_version !== fold.version) return null
       const t = now()
       const repo = loadRepo(t)
-      const decayed = decayedSessionAffect(rowToSession(row), repo, t)
+      const decayed = fold.decayedSessionAffect(rowToSession(row), repo, t)
       return {
         sessionId,
         foldVersion: row.fold_version,
@@ -527,19 +577,19 @@ export function createAffectStateService(deps: AffectStateDeps): AffectStateServ
         arousal: decayed.arousal,
         updatedAtMs: decayed.updatedAtMs,
         counts: decayed.counts,
-        shares: blendShares(decayed.valence, decayed.arousal, repo.moodValence),
+        shares: fold.blendShares(decayed.valence, decayed.arousal, repo.moodValence),
         mood: { valence: repo.moodValence, arousal: repo.moodArousal },
       }
     },
     toolExpectation(sessionId: string, tool: string): number {
       try {
         const row = selectSession.get(sessionId)
-        if (row && row.fold_version === AFFECT_FOLD_VERSION_V2) {
+        if (row && row.fold_version === fold.version) {
           const fast = reviveMap(row.tool_rates).get(tool)
           if (fast !== undefined && Number.isFinite(fast)) return fast
         }
         const repoRow = selectRepo.get()
-        if (repoRow && repoRow.fold_version === AFFECT_FOLD_VERSION_V2) {
+        if (repoRow && repoRow.fold_version === fold.version) {
           const slow = reviveMap(repoRow.tool_rates).get(tool)
           if (slow !== undefined && Number.isFinite(slow)) return slow
         }

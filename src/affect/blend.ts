@@ -85,6 +85,49 @@ export function blendShares(valence: number, arousal: number, restValence = 0): 
   }
 }
 
+/**
+ * Fold-v3 blend (#132 finding 4) — same geometry, sharpened displacement.
+ *
+ * Under the v2 blend, `rest = (1−x)(1−y)` dominates every state whose
+ * displacement is under half of each axis — exactly the mid-intensity
+ * states the dials were designed for, so they barely left their rest
+ * setting. v3 sharpens the valence displacement with a square root before
+ * combining (x→√x; arousal stays linear), which moves share mass out of
+ * rest at mid intensities while preserving BOTH guarantees by
+ * construction: at the rest point x=0 so rest is still exactly 1−y at
+ * zero arousal (guarantee 1: exactly 1), and the
+ * four-term product partition still sums to 1 with every share ≥ 0
+ * (guarantee 2's convexity). Selected alongside fold v3; v2 callers keep
+ * `blendShares` untouched.
+ */
+export function blendSharesV3(valence: number, arousal: number, restValence = 0): AffectShares {
+  const v = clampSigned(valence)
+  const rest = clampSigned(restValence)
+  const y0 = clamp01(arousal)
+
+  const pleasant = v >= rest
+  const room = pleasant ? 1 - rest : rest - -1
+  const x0 = room <= 0 ? 0 : clamp01(Math.abs(v - rest) / room)
+
+  // Sharpen the VALENCE displacement only: sharpening arousal too turned
+  // habituated low-arousal grinds (the alarm→stuck shift) back into alarm.
+  const x = Math.sqrt(x0)
+  const y = y0
+
+  const restShare = (1 - x) * (1 - y)
+  const cornerShare = x * y
+  const calmShare = x * (1 - y)
+  const activationShare = (1 - x) * y
+
+  return {
+    rest: restShare,
+    flow: (pleasant ? cornerShare : 0) + activationShare / 2,
+    settled: pleasant ? calmShare : 0,
+    alarm: (pleasant ? 0 : cornerShare) + activationShare / 2,
+    stuck: pleasant ? 0 : calmShare,
+  }
+}
+
 /** The live dial value: the share-weighted average of the five settings.
  *  The final clamp makes guarantee 2 EXACT rather than exact-up-to-ulp:
  *  the shares sum to 1 algebraically, but floating-point addition can
