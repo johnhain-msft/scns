@@ -43,7 +43,13 @@
  *    cannot consume the read budget again on following runs. Before that record existed the refusal
  *    memory was a per-run Set, and 283 of 319 live runs settled zero with `followupAbstained` pinned
  *    at exactly `maxReads` — the whole hourly budget re-bought the same permanent refusals.
+ *  - **Cooperative.** The walk yields the event loop once per conversation. The sweep runs inside
+ *    the broker process, whose /api/health answers from the same loop; a walk that doesn't yield is
+ *    indistinguishable from a hang to the external watchdog, which then kills the broker mid-sweep
+ *    (live incident 2026-12-03→06: hourly kickstart at :17:56, sweep never completed again).
  */
+
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises'
 
 import {
   hasFollowupRefusal,
@@ -142,6 +148,15 @@ export async function runSettleSweep(
   let reads = 0
 
   for (const conv of convs) {
+    // COOPERATIVE YIELD — one macrotask hop per conversation. Everything below except the ACP read
+    // is synchronous (better-sqlite3 + transcript lookups), and the reads are usually zero (budget
+    // deferred by refusal back-off), so without this hop a full-frontier walk is ONE solid block of
+    // the broker's event loop. Measured live 2026-12-01→03: ~188s dark per hourly run (log-silent
+    // :17:07→:20:15, 5000 conversations) — under the external watchdog (3×15s probes) that reads as
+    // a hang, so from 12-03 the broker was kickstarted mid-sweep at :17:56 EVERY hour and the sweep
+    // never completed again. The hop caps the unresponsive stretch at the single costliest
+    // conversation (~10ms) for ~5000 × sub-ms of overhead.
+    await yieldToEventLoop()
     conversationsScanned++
     const lookup = { conversationId: conv, transcript: deps.transcript }
 
