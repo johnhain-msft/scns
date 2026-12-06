@@ -35,6 +35,8 @@ import {
   recordFollowupRefusal,
   isFollowupDeferred,
   clearFollowupRefusal,
+  markSettleTerminal,
+  settleTerminalReason,
   annotateAffectState,
   FOLLOWUP_REFUSAL_BACKOFF_BASE_MS,
   FOLLOWUP_REFUSAL_BACKOFF_CAP_MS,
@@ -1504,6 +1506,62 @@ describe('T069 [US4] — recordFollowupRefusal / isFollowupDeferred / clearFollo
 })
 
 // ── (#105) affect annotation — retrieval-moment state on the row ─────────────
+// ── Terminal-for-the-human-harvest marks (#147) ───────────────────────────────
+// The mark lives OUTSIDE `human_outcome`: it only hides a row from the sweep's frontier, never
+// blocks a settle, and a real label landing later clears it at the one settle seam — so
+// first-signal-wins and the oracle-over-derived precedence are untouched by construction.
+describe('#147 — markSettleTerminal / settleTerminalReason / clear-on-settle', () => {
+  const mkRow = (store: ExperienceStore, conversationId: string): number =>
+    logRetrievalExperience(store, {
+      queryText: 'how do i restart the scns broker safely',
+      levers: { traverse: true, synthesize: true },
+      retrievedChunkIds: [1, 2],
+      conversationId,
+      latencyMs: 200,
+    })
+
+  it('marks a row with a reason; an unmarked row reads null', () => {
+    const store = openExperienceStore(':memory:')
+    const id = mkRow(store, 'conv-1')
+    expect(settleTerminalReason(store, id)).toBeNull()
+    markSettleTerminal(store, {
+      experienceId: id,
+      conversationId: 'conv-1',
+      reason: 'no-next-turn',
+    })
+    expect(settleTerminalReason(store, id)).toBe('no-next-turn')
+    store.close()
+  })
+
+  it('FIRST MARK WINS: a repeat mark with a different reason does not overwrite', () => {
+    const store = openExperienceStore(':memory:')
+    const id = mkRow(store, 'conv-1')
+    markSettleTerminal(store, { experienceId: id, conversationId: 'conv-1', reason: 'undelivered' })
+    markSettleTerminal(store, {
+      experienceId: id,
+      conversationId: 'conv-1',
+      reason: 'no-next-turn',
+    })
+    expect(settleTerminalReason(store, id)).toBe('undelivered')
+    store.close()
+  })
+
+  it('INVARIANT: a mark never blocks a settle, and the settle clears the mark', () => {
+    const store = openExperienceStore(':memory:')
+    const id = mkRow(store, 'conv-1')
+    markSettleTerminal(store, {
+      experienceId: id,
+      conversationId: 'conv-1',
+      reason: 'no-next-turn',
+    })
+    // The live path never consults marks — a real (oracle-grade) label still lands…
+    expect(settleHumanOutcome(store, id, 1.0, 'transcript-oracle:answer:turn-3')).toBe(true)
+    // …and the derived "never labellable" verdict does not outlive the label that disproved it.
+    expect(settleTerminalReason(store, id)).toBeNull()
+    store.close()
+  })
+})
+
 describe('annotateAffectState (#105)', () => {
   let store: ExperienceStore
   beforeEach(() => (store = openExperienceStore(':memory:')))

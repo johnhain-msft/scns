@@ -225,6 +225,26 @@ CREATE INDEX IF NOT EXISTS idx_followup_refusal_conv ON followup_refusal(convers
 `
 
 /**
+ * Issue #147: the durable record that the HUMAN accept-vs-waste harvest can never label this row —
+ * the transcript walk proved it (undelivered briefing, empty or machine-authored prompt, or a
+ * conversation whose transcript can no longer yield a next human turn). Scope is deliberately
+ * narrow (John, 2026-12-06): this marks a row out of the SETTLE-SWEEP FRONTIER only. It is not a
+ * judgment of the memory — usefulness is contextual, machine turns carry signal too, and the
+ * affect/valence annotations on the row stay live for every other consumer. \`reason\` is kept
+ * granular so a future producer (a machine-outcome signal, a second transcript oracle) can revisit
+ * exactly the classes it knows how to label instead of unsealing everything.
+ */
+const SETTLE_TERMINAL_SCHEMA = `
+CREATE TABLE IF NOT EXISTS settle_terminal (
+  experience_id   INTEGER PRIMARY KEY,
+  conversation_id TEXT,
+  reason          TEXT NOT NULL,
+  marked_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_settle_terminal_conv ON settle_terminal(conversation_id);
+`
+
+/**
  * Additive, non-destructive migration for pre-feature experience DBs: \`propensity\` (first-class for
  * clean IPS/DR — research D1) and \`target\` (the (intent,target) episode key — research D3) are ADDED
  * when absent; existing rows keep NULLs. Never drops, rewrites, or touches data.
@@ -416,6 +436,7 @@ export function openExperienceStore(dbPath: string): ExperienceStore {
   migrateAdditiveColumns(db)
   db.exec(INTENT_TARGET_INDEX)
   db.exec(FOLLOWUP_REFUSAL_SCHEMA)
+  db.exec(SETTLE_TERMINAL_SCHEMA)
   return {
     db,
     close(): void {
@@ -570,6 +591,9 @@ export function settleHumanOutcome(
     // refusal record is cleared here — at the ONE seam every settle path flows through — which is
     // what keeps `followup_refusal` bounded by the unsettled frontier rather than by total history.
     clearFollowupRefusal(store, id)
+    // #147: same reasoning for a terminal mark — a real label just landed, so any derived "never
+    // labellable" verdict on this row is wrong and must not outlive it.
+    clearSettleTerminal(store, id)
     // #112 — notify the optional settle listener (the affect_input emitter).
     // After the label landed, outside its statement, and swallowing any
     // listener error: a broken listener must never un-succeed a settle.
@@ -688,6 +712,82 @@ export function clearFollowupRefusal(store: ExperienceStore, experienceId: numbe
     store.db.prepare(`DELETE FROM followup_refusal WHERE experience_id = ?`).run(experienceId)
   } catch {
     /* best-effort — a stale row is waste-accounting noise, not a correctness problem */
+  }
+}
+
+// ── Terminal-for-the-human-harvest marks (#147) ──────────────────────────────────────────────────
+// A row the transcript walk PROVES unlabelable (see SETTLE_TERMINAL_SCHEMA) used to be re-derived
+// and re-abstained every hour, forever — 2,681 sweep runs settled zero while re-walking ~5,200 dead
+// conversations. These marks exist outside `human_outcome`, so first-signal-wins is untouched: the
+// live briefing path never consults them, and a real label landing later both wins AND clears the
+// mark at the one settle seam. FAIL-SAFE in the fail-OPEN direction: a bookkeeping error degrades
+// to the old waste (re-walking), never to hiding labellable work behind a wrongly-kept seal.
+
+/** Why the human harvest can never label a row. Granular on purpose — a future producer unseals by
+ *  reason, never wholesale: `no-transcript` rows become labellable the day a second CLI's transcript
+ *  oracle lands; `machine-authored-prior` rows the day a machine-outcome signal exists. */
+export type SettleTerminalReason =
+  | 'undelivered'
+  | 'empty-prompt'
+  | 'machine-authored-prior'
+  | 'no-transcript'
+  | 'not-in-transcript'
+  | 'no-next-turn'
+
+/** Record that the human harvest can never label this row. First mark wins; idempotent. Returns
+ *  true only when THIS call created the mark, so the sweep's `terminalMarked` counts new seals
+ *  rather than re-attempts. Never throws (false on error — the fail-open direction is re-walking). */
+export function markSettleTerminal(
+  store: ExperienceStore,
+  input: {
+    readonly experienceId: number
+    readonly conversationId: string | null
+    readonly reason: SettleTerminalReason
+    /** The marking run's logical clock; defaults to now. Injectable so tests are exact. */
+    readonly markedAt?: Date
+  },
+): boolean {
+  try {
+    const info = store.db
+      .prepare(
+        `INSERT OR IGNORE INTO settle_terminal (experience_id, conversation_id, reason, marked_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(
+        input.experienceId,
+        input.conversationId,
+        input.reason,
+        (input.markedAt ?? new Date()).toISOString(),
+      )
+    return info.changes === 1
+  } catch {
+    /* best-effort bookkeeping — never block the harvest */
+    return false
+  }
+}
+
+/** The row's terminal reason, or null when it is still (potentially) labellable. Fail-open: null. */
+export function settleTerminalReason(
+  store: ExperienceStore,
+  experienceId: number,
+): SettleTerminalReason | null {
+  try {
+    const row = store.db
+      .prepare(`SELECT reason FROM settle_terminal WHERE experience_id = ?`)
+      .get(experienceId) as { reason: SettleTerminalReason } | undefined
+    return row?.reason ?? null
+  } catch {
+    return null
+  }
+}
+
+/** Drop the row's terminal mark — called when its experience row settles (a real label outranks a
+ *  derived "never"). Never throws. */
+export function clearSettleTerminal(store: ExperienceStore, experienceId: number): void {
+  try {
+    store.db.prepare(`DELETE FROM settle_terminal WHERE experience_id = ?`).run(experienceId)
+  } catch {
+    /* best-effort — a stale mark on a settled row is accounting noise, not a correctness problem */
   }
 }
 

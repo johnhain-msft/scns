@@ -2175,7 +2175,7 @@ program
         })
         logger.info(
           { task: 'settle-sweep', ...summary, settledIds: summary.settledIds.slice(0, 50) },
-          `settle-sweep: scanned ${summary.conversationsScanned} conversation(s) — settled ${summary.chainSettled} by chain rule, ${summary.followupSettled} by follow-up read, ${summary.followupAbstained} abstained, ${summary.deferredByBackoff} deferred by refusal back-off (reads: ${summary.readsOnNewPairs} new / ${summary.readsOnRetriedPairs} retried)`,
+          `settle-sweep: scanned ${summary.conversationsScanned} conversation(s) — settled ${summary.chainSettled} by chain rule, ${summary.followupSettled} by follow-up read, ${summary.followupAbstained} abstained, ${summary.deferredByBackoff} deferred by refusal back-off, ${summary.terminalMarked} marked terminal (reads: ${summary.readsOnNewPairs} new / ${summary.readsOnRetriedPairs} retried)`,
         )
       } catch (err) {
         logger.warn({ err, task: 'settle-sweep' }, 'settle-sweep failed')
