@@ -67,29 +67,54 @@ describe('affect concepts (#108)', () => {
     expect(concepts('seed').map((c) => c['name'])).toEqual(['drift', 'flailing', 'relief'])
   })
 
-  it('a recurring, badly-ending, UNCOVERED cell becomes an auditable proposal', () => {
-    // pleasant-and-calm episodes that settled as waste — "felt fine, was
-    // waste" — a region no seed covers
+  it('a recurring UNCOVERED cell becomes an auditable proposal, whatever its outcomes', () => {
+    // Resolved tension 2 (docs/affect-invariants.md): recurrence is the only
+    // admission ticket. One cell settles as waste, one settles well — BOTH
+    // recur above the support floor in regions no seed covers, so BOTH mint.
     seedEpisodes([
       ...Array.from({ length: 6 }, () => ({ v: 0.85, a: 0.1, outcome: 0.2 })),
-      // a below-support cell
+      // a below-support cell — recurrence is still required
       { v: -0.1, a: 0.9, outcome: 0.2 },
-      // a well-supported cell that ends WELL — no proposal
+      // a well-supported cell that settles WELL — names a flow state now
       ...Array.from({ length: 6 }, () => ({ v: 0.3, a: 0.3, outcome: 1.0 })),
     ])
     const stats = runAffectConcepts(db, { experienceDbPath: expPath, nowIso: NOW })
-    expect(stats.proposed).toBe(1)
+    expect(stats.proposed).toBe(2)
     const proposals = concepts('proposed')
-    expect(proposals).toHaveLength(1)
-    const p = proposals[0]!
-    expect(p['source']).toBe('cluster')
-    expect(p['support']).toBe(6)
-    // auditable: provenance carries the contributing experience row ids
-    expect(JSON.parse(String(p['provenance']))).toHaveLength(6)
+    expect(proposals).toHaveLength(2)
+    for (const p of proposals) {
+      expect(p['source']).toBe('cluster')
+      expect(p['support']).toBe(6)
+      // auditable: provenance carries the contributing experience row ids
+      expect(JSON.parse(String(p['provenance']))).toHaveLength(6)
+    }
+    // the waste rate is recorded as a PROPERTY of each cluster, not a gate
+    const rates = proposals
+      .map((p) => (JSON.parse(String(p['context'])) as { wasteRate: number }).wasteRate)
+      .sort((a, b) => a - b)
+    expect(rates).toEqual([0, 1])
     // the region brackets the episodes that produced it
-    const region = JSON.parse(String(p['region'])) as { vMin: number; vMax: number }
+    const wasteCell = proposals.find(
+      (p) => (JSON.parse(String(p['context'])) as { wasteRate: number }).wasteRate === 1,
+    )!
+    const region = JSON.parse(String(wasteCell['region'])) as { vMin: number; vMax: number }
     expect(region.vMin).toBeLessThanOrEqual(0.85)
     expect(region.vMax).toBeGreaterThanOrEqual(0.85)
+  })
+
+  it('the recorded waste rate stays current as the cell’s outcomes shift', () => {
+    seedEpisodes(Array.from({ length: 6 }, () => ({ v: 0.85, a: 0.1, outcome: 0.2 })))
+    runAffectConcepts(db, { experienceDbPath: expPath, nowIso: NOW })
+    const before = JSON.parse(String(concepts('proposed')[0]!['context'])) as {
+      wasteRate: number
+    }
+    expect(before.wasteRate).toBe(1)
+
+    // the same cell starts settling well — the property follows the corpus
+    seedEpisodes(Array.from({ length: 6 }, () => ({ v: 0.85, a: 0.1, outcome: 1.0 })))
+    runAffectConcepts(db, { experienceDbPath: expPath, nowIso: NOW })
+    const after = JSON.parse(String(concepts('proposed')[0]!['context'])) as { wasteRate: number }
+    expect(after.wasteRate).toBe(0.5)
   })
 
   it('a cell covered by a seed region never proposes (flailing owns it)', () => {
