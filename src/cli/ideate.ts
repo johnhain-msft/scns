@@ -230,9 +230,15 @@ export async function runIdeate(deps: IdeateDeps, opts: IdeateOptions): Promise<
           `dropped ${res.dropped}). Raw agent response saved to ${join(deps.inboxDir, '.last-response.txt')}.`,
       )
       const preview = res.raw.trim().slice(0, 1200)
-      deps.print(preview === '' ? '  (the agent returned an empty response)' : `── raw preview ──\n${preview}`)
+      deps.print(
+        preview === ''
+          ? '  (the agent returned an empty response)'
+          : `── raw preview ──\n${preview}`,
+      )
     } else {
-      deps.print(`⚠️  ideation did not run (${res.skipReason ?? 'unknown'})${res.error ? `: ${res.error}` : ''}`)
+      deps.print(
+        `⚠️  ideation did not run (${res.skipReason ?? 'unknown'})${res.error ? `: ${res.error}` : ''}`,
+      )
     }
     return summary
   } finally {
@@ -272,7 +278,10 @@ async function buildRealSources(args: {
   const failedTitles = (): string[] => {
     try {
       const store = createSuggestionStore({ rootDir: join(args.scnsDir, 'suggestions') })
-      return store.list().filter((s) => s.status === 'failed').map((s) => s.title)
+      return store
+        .list()
+        .filter((s) => s.status === 'failed')
+        .map((s) => s.title)
     } catch {
       return []
     }
@@ -335,7 +344,6 @@ async function loadNegMemThemes(scnsDir: string) {
     return store.list({ limit: 1000 }).map((m) => ({
       dontRule: m.dontRule,
       category: m.category,
-      confidence: m.confidence,
       pinned: m.pinned ?? false,
       criticStatus: m.criticVerdict?.status ?? null,
     }))

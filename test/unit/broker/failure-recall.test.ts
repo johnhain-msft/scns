@@ -14,7 +14,6 @@ import {
 
 const LESSON: RecallLessonCandidate = {
   rule: "Don't rerun a failed quality gate without reading its log first.",
-  confidence: 0.9,
 }
 
 describe('formatRecallText — the neutral-text contract', () => {
@@ -37,17 +36,24 @@ describe('formatRecallText — the neutral-text contract', () => {
 })
 
 describe('recallForFailure', () => {
-  it('serves the best usable lesson: pinned first, then confidence; suppressed never', async () => {
+  it('serves the best usable lesson: pinned first, then surface order; suppressed never', async () => {
     const service = createFailureRecallService({
       searchLessons: () => [
-        { rule: 'suppressed rule', confidence: 0.99, suppressed: true },
-        { rule: 'ordinary rule', confidence: 0.8 },
-        { rule: 'pinned rule', confidence: 0.5, pinned: true },
+        { rule: 'suppressed rule', suppressed: true },
+        { rule: 'most situationally relevant rule' },
+        { rule: 'pinned rule', pinned: true },
       ],
     })
     const text = await service.recallForFailure('s1', 'shell')
     expect(text).toContain('pinned rule')
     expect(text).not.toContain('suppressed')
+  })
+
+  it("without a pin, the surface's situational-fit order stands", async () => {
+    const service = createFailureRecallService({
+      searchLessons: () => [{ rule: 'best situational match' }, { rule: 'weaker match' }],
+    })
+    expect(await service.recallForFailure('s1', 'shell')).toContain('best situational match')
   })
 
   it('enforces the per-session cap, charged only on delivery', async () => {
@@ -112,36 +118,30 @@ describe('recallForFailure', () => {
 })
 
 /**
- * The routes-never-grades invariant (P4 audit): what makes the recall path
- * structurally unable to grade memories by stored affect is that the
- * candidate type CARRIES no affect — the cli wiring maps NegativeMemory →
- * candidate and drops the affect stamp entirely. Pin that shape so a future
+ * The routes-never-grades invariant (P4 audit) + resolved tension 3: what
+ * makes the recall path structurally unable to grade memories by stored
+ * affect OR capture severity is that the candidate type CARRIES neither —
+ * the cli wiring maps NegativeMemory → candidate and drops the affect stamp
+ * and the sentiment-derived confidence entirely. Pin that shape so a future
  * field addition has to come through this test (and a conscious decision),
  * not by accident.
  */
-describe('routes-never-grades — the candidate type is affect-blind', () => {
-  it('RecallLessonCandidate carries exactly rule/confidence/pinned/suppressed', () => {
-    expectTypeOf<keyof RecallLessonCandidate>().toEqualTypeOf<
-      'rule' | 'confidence' | 'pinned' | 'suppressed'
-    >()
+describe('routes-never-grades — the candidate type is affect- and severity-blind', () => {
+  it('RecallLessonCandidate carries exactly rule/pinned/suppressed', () => {
+    expectTypeOf<keyof RecallLessonCandidate>().toEqualTypeOf<'rule' | 'pinned' | 'suppressed'>()
   })
 
-  it('selection between two otherwise-equal lessons cannot depend on affect (none exists)', async () => {
-    const a: RecallLessonCandidate = {
-      rule: 'A',
-      confidence: 0.9,
-      pinned: false,
-      suppressed: false,
-    }
-    const b: RecallLessonCandidate = {
-      rule: 'B',
-      confidence: 0.9,
-      pinned: false,
-      suppressed: false,
-    }
-    const service = createFailureRecallService({ searchLessons: () => [a, b] })
+  it('two lessons identical but for capture severity select identically', async () => {
+    // The candidate type cannot even express severity: a harshly-captured
+    // lesson and a calmly-captured one map to the same candidate, so
+    // selection is structurally identical (store order decides).
+    const calm: RecallLessonCandidate = { rule: 'A', pinned: false, suppressed: false }
+    const harsh: RecallLessonCandidate = { rule: 'B', pinned: false, suppressed: false }
+    const service = createFailureRecallService({ searchLessons: () => [calm, harsh] })
     const first = await service.recallForFailure('s1', 'tool-x')
-    // Store order decides; nothing else is available to prefer one over the other.
     expect(first).toContain('A')
+
+    const reversed = createFailureRecallService({ searchLessons: () => [harsh, calm] })
+    expect(await reversed.recallForFailure('s1', 'tool-x')).toContain('B')
   })
 })

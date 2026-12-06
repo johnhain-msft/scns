@@ -1,7 +1,7 @@
 /**
  * D1c — memory-derived open gaps. Proves gaps are DERIVED from real corpus signals
  * (recurring negmem themes ≥ minThemeSize, failed outcomes) not a fixed seed; that
- * suppressed/low-confidence/pinned filtering matches the applicator; that gaps cite
+ * suppressed/pinned filtering matches the applicator; that gaps cite
  * counts (evidence-first), seeds stay a base, output dedups + caps, and it's pure.
  */
 import { describe, it, expect } from 'vitest'
@@ -11,13 +11,22 @@ import type { NegMemThemeInput } from '../../../src/ideate/open-gaps.js'
 const SEEDS = [{ source: 'github-issue-5', detail: 'auto-merger refuses dirty tree' }]
 
 function mem(over: Partial<NegMemThemeInput> = {}): NegMemThemeInput {
-  return { dontRule: 'never claim done without tests', category: 'verification', confidence: 0.9, ...over }
+  return {
+    dontRule: 'never claim done without tests',
+    category: 'verification',
+    confidence: 0.9,
+    ...over,
+  }
 }
 
 describe('deriveOpenGaps', () => {
   it('clusters a recurring negmem category into one evidence-cited theme gap', () => {
     const gaps = deriveOpenGaps({
-      negativeMemories: [mem(), mem({ dontRule: 'verify output' }), mem({ dontRule: 'run the suite' })],
+      negativeMemories: [
+        mem(),
+        mem({ dontRule: 'verify output' }),
+        mem({ dontRule: 'run the suite' }),
+      ],
       failed: [],
       seeds: SEEDS,
     })
@@ -34,22 +43,22 @@ describe('deriveOpenGaps', () => {
     expect(gaps.some((g) => g.source === 'github-issue-5')).toBe(true)
   })
 
-  it('drops suppressed + low-confidence memories, but pinned bypass both', () => {
+  it('drops suppressed memories, keeps pinned, and ignores capture severity', () => {
     const gaps = deriveOpenGaps({
       negativeMemories: [
         mem({ criticStatus: 'suppress' }),
         mem({ criticStatus: 'suppress' }),
-        mem({ confidence: 0.1, category: 'noise' }),
-        mem({ confidence: 0.1, category: 'noise' }),
+        // capture severity (confidence) no longer gates reach (resolved tension 3)
+        mem({ confidence: 0.1, category: 'quiet' }),
+        mem({ confidence: 0.1, category: 'quiet' }),
         mem({ pinned: true, confidence: 0.0, category: 'pinned' }),
         mem({ pinned: true, confidence: 0.0, category: 'pinned' }),
       ],
       failed: [],
       seeds: SEEDS,
-      minConfidence: 0.6,
     })
     expect(gaps.some((g) => g.source === 'negmem-theme:verification')).toBe(false)
-    expect(gaps.some((g) => g.source === 'negmem-theme:noise')).toBe(false)
+    expect(gaps.some((g) => g.source === 'negmem-theme:quiet')).toBe(true)
     expect(gaps.some((g) => g.source === 'negmem-theme:pinned')).toBe(true)
   })
 

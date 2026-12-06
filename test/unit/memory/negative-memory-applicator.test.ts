@@ -142,12 +142,10 @@ More content below.`
       const result = applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
       expect(result.appliedCount).toBe(1)
-      expect(result.skippedCount).toBe(0)
 
       const filePath = join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md')
       expect(existsSync(filePath)).toBe(true)
@@ -170,7 +168,6 @@ More content below.`
       applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
@@ -191,7 +188,6 @@ More content below.`
       applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
@@ -202,7 +198,6 @@ More content below.`
       const result = applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
       expect(result.appliedCount).toBe(2)
@@ -221,26 +216,28 @@ More content below.`
       expect(startCount).toBe(1)
     })
 
-    it('filters out low-confidence memories', () => {
+    it('capture severity never grades reach: identical lessons apply identically', () => {
+      // Resolved tension 3 (docs/affect-invariants.md): confidence is set at
+      // capture from sentiment severity, so it must not gate eligibility —
+      // two lessons identical but for capture severity both land.
       const vault = createVault({ rootDir: vaultDir })
-      seedMemory(vault, { id: 'high-conf', dontRule: 'Do not X', confidence: 0.9 })
-      seedMemory(vault, { id: 'low-conf', dontRule: 'Maybe not Y', confidence: 0.5 })
-
-      const result = applyNegativeMemories({
-        vault,
-        projectRoot: projectDir,
-        minConfidence: 0.7,
-        allowUnjudged: true,
+      seedMemory(vault, { id: 'calm', dontRule: 'Do not X', confidence: 0.6, criticStatus: 'keep' })
+      seedMemory(vault, {
+        id: 'harsh',
+        dontRule: 'Do not Y',
+        confidence: 0.95,
+        criticStatus: 'keep',
       })
-      expect(result.appliedCount).toBe(1)
-      expect(result.skippedCount).toBe(1)
+
+      const result = applyNegativeMemories({ vault, projectRoot: projectDir })
+      expect(result.appliedCount).toBe(2)
 
       const content = readFileSync(
         join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
         'utf-8',
       )
       expect(content).toContain('Do not X')
-      expect(content).not.toContain('Maybe not Y')
+      expect(content).toContain('Do not Y')
     })
 
     it('marks vault files as applied with appliedTo path', () => {
@@ -250,7 +247,6 @@ More content below.`
       applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
@@ -281,7 +277,6 @@ More content below.`
       const result = applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
       expect(result.appliedCount).toBe(4)
@@ -301,21 +296,22 @@ More content below.`
       const result = applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
       expect(result.appliedCount).toBe(0)
-      expect(result.skippedCount).toBe(0)
     })
 
     it('does not write file when no eligible memories', () => {
       const vault = createVault({ rootDir: vaultDir })
-      seedMemory(vault, { id: 'low-only', dontRule: 'Low confidence', confidence: 0.3 })
+      seedMemory(vault, {
+        id: 'suppressed-only',
+        dontRule: 'Retired rule',
+        criticStatus: 'suppress',
+      })
 
       applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
@@ -338,7 +334,6 @@ More content below.`
       applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
@@ -362,7 +357,6 @@ More content below.`
       const result = applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
       // Both should be in the block (full regeneration includes all eligible)

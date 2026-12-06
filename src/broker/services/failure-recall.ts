@@ -34,10 +34,15 @@ const RECALL_MAX_RULE_CHARS = 300
 /** Bound the per-session cap bookkeeping (oldest-first eviction). */
 const CAP_MAP_LIMIT = 1024
 
-/** What the lookup surface returns (the correction-lesson surface). */
+/** What the lookup surface returns (the correction-lesson surface).
+ *
+ * Deliberately NO confidence/severity field: candidates arrive in the
+ * surface's own situational-fit order (the store's relevance ranking), and
+ * that order — pinned first — is the whole ranking. Capture-time sentiment
+ * severity must never grade a lesson's reach (resolved tension 3,
+ * docs/affect-invariants.md). */
 export interface RecallLessonCandidate {
   readonly rule: string
-  readonly confidence: number
   readonly pinned?: boolean
   /** Critic-suppressed lessons never reach a prompt. */
   readonly suppressed?: boolean
@@ -116,12 +121,11 @@ export function createFailureRecallService(deps: FailureRecallDeps): FailureReca
         ])
         if (!candidates || candidates.length === 0) return null
 
+        // Pinned lessons lead; otherwise the surface's situational-fit
+        // order stands (stable sort — ties keep their relevance order).
         const usable = candidates
           .filter((c) => !c.suppressed && c.rule.trim() !== '')
-          .sort(
-            (a, b) =>
-              Number(b.pinned ?? false) - Number(a.pinned ?? false) || b.confidence - a.confidence,
-          )
+          .sort((a, b) => Number(b.pinned ?? false) - Number(a.pinned ?? false))
         const best = usable[0]
         if (!best) return null
 

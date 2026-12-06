@@ -76,7 +76,6 @@ export interface ShadowEvalInput {
   readonly projectRoot: string
   /** Override the in-memory gate set (defaults to {@link DEFAULT_SHADOW_VAL_TASKS}). */
   readonly valTasks?: readonly TaskRecord[]
-  readonly minConfidence?: number
   readonly allowUnjudged?: boolean
   /**
    * Parent directory for the throwaway shadow root. Defaults to the OS temp
@@ -198,7 +197,6 @@ export async function runShadowNegativeMemoryEval(
   const report = await computeShadowReport(input)
 
   const { rules: candidateRules } = deriveEligibleRules(vault, {
-    ...(input.minConfidence !== undefined ? { minConfidence: input.minConfidence } : {}),
     ...(input.allowUnjudged !== undefined ? { allowUnjudged: input.allowUnjudged } : {}),
   })
 
