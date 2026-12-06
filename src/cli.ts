@@ -6165,6 +6165,55 @@ program
       })
   })
 
+// ── Claude Code Integration ──────────────────────────────────────────
+
+program
+  .command('install-claude-adapter')
+  .description(
+    'Wire SCNS into Claude Code: hook script + ~/.claude/settings.json entries ' +
+      '(session lifecycle, tool outcomes, memory briefing, situational recall)',
+  )
+  .option('--settings <path>', 'Claude Code settings file (default: ~/.claude/settings.json)')
+  .option('--target <dir>', 'Directory to install the hook script into')
+  .option('--remove', 'Remove the adapter hook entries instead of installing', false)
+  .action(async (opts: { settings?: string; target?: string; remove: boolean }) => {
+    try {
+      const { installClaudeAdapter, ADAPTER_SCRIPT_NAME } =
+        await import('./claude-adapter/install.js')
+      const { fileURLToPath } = await import('node:url')
+      const scriptSourcePath = join(
+        dirname(fileURLToPath(import.meta.url)),
+        'claude-adapter',
+        ADAPTER_SCRIPT_NAME,
+      )
+      const result = installClaudeAdapter({
+        scriptSourcePath,
+        ...(opts.settings ? { settingsPath: opts.settings } : {}),
+        ...(opts.target ? { targetDir: opts.target } : {}),
+        remove: opts.remove,
+      })
+      if (result.removed) {
+        console.log(`SCNS adapter hooks removed from ${result.settingsPath}`)
+      } else {
+        console.log(`SCNS Claude Code adapter installed.`)
+        console.log(`  Hook script:   ${result.scriptPath}`)
+        console.log(`  Settings:      ${result.settingsPath}`)
+      }
+      if (result.backupPath) console.log(`  Settings backup: ${result.backupPath}`)
+      if (!result.removed) {
+        console.log(
+          '\nHooks fire on new Claude Code hook invocations (running sessions pick up ' +
+            'settings changes via the file watcher). Sessions in directories registered ' +
+            'with `scns meta-broker register` feed their project brain; unregistered ' +
+            'directories get read-only briefings and write nothing, by design.',
+        )
+      }
+    } catch (err) {
+      console.error(`Failed: ${err instanceof Error ? err.message : String(err)}`)
+      process.exitCode = 1
+    }
+  })
+
 // Phase 13.12.16 — manual one-shot housekeeping.
 // Useful when the broker DB has grown unboundedly and you want to reclaim
 // space now without waiting for the next dream cycle.
