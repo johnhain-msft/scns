@@ -242,6 +242,42 @@ describe('affect routes (#104)', () => {
       expect((junk.body as { recall: null }).recall).toBeNull()
     })
 
+    it("event: 'success' dispatches to recallForSuccess; absent method answers null", async () => {
+      // Surprising-success trigger (resolved tensions: recall is not
+      // negative-only) — same route, same fail-open posture.
+      broker.setDashboardDeps({
+        failureRecall: {
+          recallForFailure: async () => 'failure lesson',
+          recallForSuccess: async (_s: string, tool: string) => `success lesson for ${tool}`,
+        },
+      })
+      const success = await request(server, 'POST', '/api/affect/recall', {
+        sessionId: 's1',
+        tool: 'shell',
+        event: 'success',
+      })
+      expect((success.body as { recall: string }).recall).toBe('success lesson for shell')
+
+      const failure = await request(server, 'POST', '/api/affect/recall', {
+        sessionId: 's1',
+        tool: 'shell',
+      })
+      expect((failure.body as { recall: string }).recall).toBe('failure lesson')
+
+      // A minimal dep without the success method stays valid: success
+      // events degrade to null instead of erroring.
+      broker.setDashboardDeps({
+        failureRecall: { recallForFailure: async () => 'failure lesson' },
+      })
+      const degraded = await request(server, 'POST', '/api/affect/recall', {
+        sessionId: 's1',
+        tool: 'shell',
+        event: 'success',
+      })
+      expect(degraded.status).toBe(200)
+      expect((degraded.body as { recall: null }).recall).toBeNull()
+    })
+
     it('#107: checkIn rides the consult, gated by its own service', async () => {
       // check-in service alone (recall off): recall null, checkIn true
       broker.setDashboardDeps({

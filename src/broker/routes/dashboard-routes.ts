@@ -183,11 +183,15 @@ export interface DashboardRouteDeps {
     } | null
   }
   /**
-   * #113 — recall on failure, DARK behind SCNS_AFFECT_RECALL=1. Absent →
-   * POST /api/affect/recall answers 404 and nothing is ever injected.
+   * #113 (generalized) — situational recall, DARK behind
+   * SCNS_AFFECT_RECALL=1. Absent → POST /api/affect/recall answers 404 and
+   * nothing is ever injected. `recallForSuccess` is the surprising-success
+   * trigger (recall is not negative-only); optional so a minimal dep still
+   * fits.
    */
   readonly failureRecall?: {
     recallForFailure(sessionId: string, tool: string): Promise<string | null>
+    recallForSuccess?(sessionId: string, tool: string): Promise<string | null>
   }
   /** #106 — the affect gain resolved at startup (0 = every dial at base). */
   readonly affectGain?: number
@@ -1187,13 +1191,15 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
     }
   })
 
-  // #113/#107 — the failure consult: the extension calls this on a FAILED
-  // tool (the rare path; successes keep fire-and-forget). The response
-  // carries the recall text (#113, SCNS_AFFECT_RECALL=1) and the pre-tool
-  // check-in arm (#107, SCNS_AFFECT_ASK=1) — each field gated by its own
-  // service, both strictly opt-in. 404 while NEITHER is enabled — the
-  // extension's fetch helper degrades that to null, which is the
-  // fail-open posture end to end.
+  // #113/#107 — the surprise consult: the extension calls this on a FAILED
+  // tool (the rare path; ordinary successes keep fire-and-forget), and —
+  // once the extension's success path activates — on a locally-gated
+  // surprising success (`event: 'success'`; the server's expectation gate
+  // stays authoritative either way). The response carries the recall text
+  // (#113, SCNS_AFFECT_RECALL=1) and the pre-tool check-in arm (#107,
+  // SCNS_AFFECT_ASK=1) — each field gated by its own service, both strictly
+  // opt-in. 404 while NEITHER is enabled — the extension's fetch helper
+  // degrades that to null, which is the fail-open posture end to end.
   app.post('/api/affect/recall', (req: Request, res: Response, next) => {
     try {
       if (!deps.failureRecall && !deps.pretoolCheckin) {
@@ -1202,9 +1208,10 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
         })
         return
       }
-      const body = req.body as { sessionId?: unknown; tool?: unknown }
+      const body = req.body as { sessionId?: unknown; tool?: unknown; event?: unknown }
       const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
       const tool = typeof body?.tool === 'string' ? body.tool : ''
+      const event = body?.event === 'success' ? 'success' : 'failure'
       if (!sessionId || !tool) {
         res.json({ recall: null, checkIn: false })
         return
@@ -1215,12 +1222,16 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
       } catch {
         checkIn = false
       }
-      if (!deps.failureRecall) {
+      const recallService = deps.failureRecall
+      if (!recallService) {
         res.json({ recall: null, checkIn })
         return
       }
-      deps.failureRecall
-        .recallForFailure(sessionId, tool)
+      const lookup =
+        event === 'success'
+          ? (recallService.recallForSuccess?.(sessionId, tool) ?? Promise.resolve(null))
+          : recallService.recallForFailure(sessionId, tool)
+      lookup
         .then((recall) => res.json({ recall, checkIn }))
         .catch(() => res.json({ recall: null, checkIn }))
     } catch (err) {
