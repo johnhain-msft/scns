@@ -2415,7 +2415,11 @@ program
       broker.broker.setDashboardDeps({ affectStore: affectService, affectGain })
       // #114 — let the hooks route stamp negative memories at capture.
       affectStoreHolder.store = affectService
-      console.log('  Affect state enabled (SCNS_AFFECT=1) — exposure only, gain zero')
+      console.log(
+        affectGain > 0
+          ? `  Affect state enabled (SCNS_AFFECT=1) — dials live, gain ${affectGain}`
+          : '  Affect state enabled (SCNS_AFFECT=1) — exposure only, gain zero',
+      )
 
       // #132 retune — fold v3 ships dark; the operator flips it with
       // SCNS_AFFECT_FOLD_VERSION=3. Activation also relocates the relief
@@ -2444,28 +2448,77 @@ program
         }
       }
 
-      // #113 — recall on failure, DARK behind its OWN flag so SCNS_AFFECT=1
-      // alone stays exposure-only: enabling the state never silently starts
-      // injecting text. Reads the existing negative-memory surface, writes
-      // nothing, capped per session, fail-open end to end.
+      // #113 (generalized) — situational recall, DARK behind its OWN flag so
+      // SCNS_AFFECT=1 alone stays exposure-only: enabling the state never
+      // silently starts injecting text. Reads the existing lesson surfaces
+      // (correction lessons + scoped general lessons), writes nothing, one
+      // shared cap per session across all triggers, fail-open end to end.
+      // Recall is not negative-only (docs/affect-invariants.md): the
+      // surprising-success trigger is served by the same route, and the
+      // #114 capture stamps refine ranking as distance-in-situation only.
       if (process.env['SCNS_AFFECT_RECALL'] === '1') {
         const { createFailureRecallService } = await import('./broker/services/failure-recall.js')
+        const stampOf = (m: {
+          affect?: { valence: number; arousal: number } | null
+        }): { capturedAffect: { valence: number; arousal: number } } | Record<string, never> =>
+          m.affect
+            ? { capturedAffect: { valence: m.affect.valence, arousal: m.affect.arousal } }
+            : {}
+        const correctionRule = (m: {
+          dontRule: string
+          criticVerdict?: { status?: string; revisedRule?: string } | null
+        }): string =>
+          m.criticVerdict?.status === 'revise' && m.criticVerdict.revisedRule
+            ? m.criticVerdict.revisedRule
+            : m.dontRule
         const failureRecall = createFailureRecallService({
           searchLessons: (tool) =>
             // Store order IS the ranking: the search's situational-fit score,
             // with capture severity deliberately absent (resolved tension 3).
             negMemStore.search(tool, 5).map((m) => ({
-              rule:
-                m.criticVerdict?.status === 'revise' && m.criticVerdict.revisedRule
-                  ? m.criticVerdict.revisedRule
-                  : m.dontRule,
+              rule: correctionRule(m),
               pinned: m.pinned ?? false,
               suppressed: m.criticVerdict?.status === 'suppress',
+              ...stampOf(m),
             })),
+          searchGeneralLessons: (tool) => {
+            // Same lexical situational-fit discipline as the store search:
+            // ≥3-char words of the tool name against tags + body.
+            const words = tool
+              .toLowerCase()
+              .split(/[^a-z0-9]+/)
+              .filter((w) => w.length > 2)
+            if (words.length === 0) return []
+            return earlyLessonStore
+              .listAll()
+              .map((l) => {
+                const text = `${l.frontmatter.tags.join(' ')} ${l.body}`.toLowerCase()
+                return { l, score: words.filter((w) => text.includes(w)).length }
+              })
+              .filter((s) => s.score > 0)
+              .sort((a, b) => b.score - a.score)
+              .slice(0, 5)
+              .map((s) => ({ rule: s.l.body }))
+          },
+          listStampedLessons: () =>
+            negMemStore
+              .list({ limit: 1000 })
+              .filter((m) => m.affect && m.criticVerdict?.status !== 'suppress')
+              .map((m) => ({
+                rule: correctionRule(m),
+                pinned: m.pinned ?? false,
+                ...stampOf(m),
+              })),
           getToolExpectation: (sessionId, tool) => affectService.toolExpectation(sessionId, tool),
+          getSessionAffect: (sessionId) => {
+            const snapshot = affectService.get(sessionId)
+            return snapshot ? { valence: snapshot.valence, arousal: snapshot.arousal } : null
+          },
         })
         broker.broker.setDashboardDeps({ failureRecall })
-        console.log('  Affect recall-on-failure enabled (SCNS_AFFECT_RECALL=1) — capped, fail-open')
+        console.log(
+          '  Affect situational recall enabled (SCNS_AFFECT_RECALL=1) — capped, fail-open',
+        )
       }
 
       // #107 — pre-tool check-in, STRICTLY OPT-IN behind its own flag.
