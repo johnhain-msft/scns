@@ -16,10 +16,11 @@
  *  - CLUSTERING: episode signatures from settled, affect-tagged retrieval
  *    rows (#105's columns joined to their outcomes) are bucketed into a
  *    coarse grid of the plane. A cell that keeps recurring (support ≥
- *    MIN_SUPPORT) and ends badly (waste rate ≥ WASTE_RATE_FLOOR), and is
- *    not inside an existing concept's region, becomes an UNNAMED proposal
- *    — a state the system keeps visiting and has no word for. Naming it,
- *    choosing a response, and committing it stay human acts.
+ *    MIN_SUPPORT) and settles as waste often enough (waste rate ≥
+ *    WASTE_RATE_FLOOR), and is not inside an existing concept's region,
+ *    becomes an UNNAMED proposal — a state the system keeps visiting and
+ *    has no word for. Naming it, choosing a response, and committing it
+ *    stay human acts.
  *
  * Governance, per the paper's ontology posture and the issue acceptance:
  *  - MERGE-OR-RETIRE from the start: re-finding a cell updates its row

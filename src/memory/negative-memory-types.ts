@@ -1,6 +1,15 @@
 /**
- * Negative Memory types — stored when the user expresses frustration,
- * corrections, or prohibitions about agent behavior.
+ * Negative Memory types — lessons captured when the user expresses
+ * frustration, corrections, or prohibitions about agent behavior.
+ *
+ * Vocabulary note (operator direction 2026-12-06, docs/affect-invariants.md):
+ * "negative" here names the capture channel (correction feedback), not a
+ * verdict on the memory. A stored entry is a LESSON — what not to repeat in a
+ * situation like this — and its force comes from situational fit and the
+ * critic's judgment, never from how harsh the feedback sounded. The
+ * `NegativeMemory` / `dontRule` identifiers persist in vault frontmatter and
+ * API payloads, so renaming them is a breaking migration deferred to its own
+ * decision.
  */
 
 import type { RecommendedTarget, SentimentSignalType } from './sentiment-analyzer.js'
@@ -39,7 +48,7 @@ export interface AffectAtCapture {
   readonly foldVersion: number
 }
 
-/** A stored negative memory — represents a "don't do this" learning. */
+/** A stored correction lesson: what not to repeat in a situation like this. */
 export interface NegativeMemory {
   readonly id: string
   readonly originalText: string
