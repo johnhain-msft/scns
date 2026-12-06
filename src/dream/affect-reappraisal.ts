@@ -3,13 +3,18 @@
  *
  * Sleep is where emotional conclusions get revisited. Two pieces:
  *
- *  - PRIORITIZED REPLAY ORDER ({@link orderEpisodesBySurprise}): episodes
- *    with the largest during–after gap first (Schaul-style prioritized
- *    experience replay — the transitions with the largest prediction
- *    error carry the most to learn from). This is the canonical ordering
- *    for any dream pass that walks gap-bearing episodes; the settled,
- *    affect-tagged retrieval rows are today's gap-bearing corpus, and the
- *    concepts work (#108) clusters in this order.
+ *  - PRIORITIZED REPLAY ORDER ({@link orderEpisodesBySurprise}): the
+ *    overconfident episodes first — gap < 0, "felt fine, was waste" — by
+ *    descending surprise, then the pessimistic ones (gap ≥ 0), also by
+ *    descending surprise (Schaul-style prioritized experience replay,
+ *    with the gap SIGN as the leading key per src/affect/gap.ts: the two
+ *    directions are not symmetric in value, and the system-confident-and-
+ *    wrong lesson replays before any amount of felt-worse-than-it-was
+ *    calibration; resolved tension 1, docs/affect-invariants.md). This is
+ *    the canonical ordering for any dream pass that walks gap-bearing
+ *    episodes; the settled, affect-tagged retrieval rows are today's
+ *    gap-bearing corpus, and the concepts work (#108) clusters in this
+ *    order.
  *
  *  - RESOLUTION SWEEP ({@link runAffectReappraisal}): an unpleasant
  *    episode counts as RESOLVED once a lesson was extracted from it and
@@ -47,10 +52,12 @@ export interface OrderedEpisode extends GapEpisode {
 }
 
 /**
- * Prioritized replay: largest |during−after| gap first; ties break on the
- * older episode (lower id) so replay order is total and deterministic.
- * Episodes whose gap cannot be computed (junk readings) are dropped —
- * there is nothing to re-appraise without both sides.
+ * Prioritized replay: gap < 0 ("felt fine, was waste" — the system was
+ * confident and wrong) replays before gap ≥ 0, then largest |during−after|
+ * gap first within each class; ties break on the older episode (lower id)
+ * so replay order is total and deterministic. Episodes whose gap cannot be
+ * computed (junk readings) are dropped — there is nothing to re-appraise
+ * without both sides.
  */
 export function orderEpisodesBySurprise(
   episodes: readonly GapEpisode[],
@@ -60,7 +67,10 @@ export function orderEpisodesBySurprise(
     const g = computeDuringAfterGap(e.duringValence, e.settledOutcome)
     if (g) ordered.push({ ...e, gap: g.gap, surprise: g.surprise })
   }
-  ordered.sort((a, b) => b.surprise - a.surprise || a.id - b.id)
+  const overconfident = (e: OrderedEpisode) => (e.gap < 0 ? 0 : 1)
+  ordered.sort(
+    (a, b) => overconfident(a) - overconfident(b) || b.surprise - a.surprise || a.id - b.id,
+  )
   return ordered
 }
 
