@@ -1,0 +1,155 @@
+import { describe, it, expect, beforeAll, afterEach, afterAll, beforeEach } from 'vitest'
+import { screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { http, HttpResponse } from 'msw'
+import { server } from '../../mocks/server'
+import { renderWithProviders } from '../../helpers/render'
+import AskPage from '@/app/ask/page'
+
+const BROKER_URL = 'http://localhost:3456'
+
+const mockOverview = {
+  available: true,
+  nodes: [
+    {
+      nodeId: 'project:recipes-ab12cd34',
+      kind: 'project',
+      projectId: 'recipes-ab12cd34',
+      label: 'recipes-ab12cd34',
+      content: 'root=/Users/someone/recipes status=running',
+    },
+    {
+      nodeId: 'project:trips-99aabbcc',
+      kind: 'project',
+      projectId: 'trips-99aabbcc',
+      label: 'trips-99aabbcc',
+      content: 'root=/Users/someone/trips status=stopped',
+    },
+  ],
+}
+
+const mockAsk = {
+  available: true,
+  question: 'what pie did we like',
+  answers: [
+    {
+      projectId: 'recipes-ab12cd34',
+      hits: [
+        {
+          filePath: 'notes/pie.md',
+          snippet: 'The cherry pie from March was the winner',
+          score: 0.91,
+        },
+      ],
+    },
+  ],
+  global: { queried: true, hits: [] },
+  skipped: [{ projectId: 'trips-99aabbcc', status: 'stopped', reason: 'not-running' }],
+  state: {
+    mood: { valence: 0.12, arousal: 0.3 },
+    region: 'positive-calm',
+    dominantShare: 'rest',
+    activeConcepts: [],
+    sessionsFolded: 42,
+    updatedAtMs: Date.now(),
+  },
+}
+
+beforeAll(() => server.listen({ onUnhandledRequest: 'warn' }))
+afterEach(() => server.resetHandlers())
+afterAll(() => server.close())
+
+async function ask(question: string) {
+  const user = userEvent.setup()
+  await user.type(screen.getByLabelText(/ask your brains/i), question)
+  await user.click(screen.getByRole('button', { name: /^ask$/i }))
+  return user
+}
+
+describe('AskPage', () => {
+  beforeEach(() => {
+    server.use(
+      http.get(`${BROKER_URL}/api/meta/graph/overview`, () => HttpResponse.json(mockOverview)),
+      http.get(`${BROKER_URL}/api/meta/graph/ask`, () => HttpResponse.json(mockAsk)),
+    )
+  })
+
+  it('renders the Ask heading and the question box', () => {
+    renderWithProviders(<AskPage />)
+    expect(screen.getByRole('heading', { name: /ask/i, level: 1 })).toBeInTheDocument()
+    expect(screen.getByLabelText(/ask your brains/i)).toBeInTheDocument()
+  })
+
+  it('answers with per-brain provenance in person names', async () => {
+    renderWithProviders(<AskPage />)
+    await ask('what pie did we like')
+    await waitFor(() => {
+      expect(screen.getByText(/the recipes brain says:/i)).toBeInTheDocument()
+    })
+    expect(screen.getByText(/cherry pie from March/i)).toBeInTheDocument()
+    expect(screen.getByText(/from your notes in notes\/pie\.md/i)).toBeInTheDocument()
+  })
+
+  it('shows the honest state line verbatim', async () => {
+    renderWithProviders(<AskPage />)
+    await ask('what pie did we like')
+    await waitFor(() => {
+      expect(screen.getByText(/state: mood positive-calm/i)).toBeInTheDocument()
+    })
+    expect(screen.getByText(/42 sessions folded/i)).toBeInTheDocument()
+  })
+
+  it('names the brains that did not answer, in person terms', async () => {
+    renderWithProviders(<AskPage />)
+    await ask('what pie did we like')
+    await waitFor(() => {
+      expect(screen.getByText(/didn't answer: trips \(asleep\)/i)).toBeInTheDocument()
+    })
+  })
+
+  it('says no brain had anything when every hit list is empty', async () => {
+    server.use(
+      http.get(`${BROKER_URL}/api/meta/graph/ask`, () =>
+        HttpResponse.json({
+          available: true,
+          question: 'x',
+          answers: [],
+          global: { queried: true, hits: [] },
+          skipped: [],
+          state: null,
+        }),
+      ),
+    )
+    renderWithProviders(<AskPage />)
+    await ask('anything at all')
+    await waitFor(() => {
+      expect(screen.getByText(/no brain had anything for that question/i)).toBeInTheDocument()
+    })
+  })
+
+  it('translates the dark 404 into a person sentence', async () => {
+    server.use(
+      http.get(`${BROKER_URL}/api/meta/graph/ask`, () =>
+        HttpResponse.json({ error: 'meta graph not enabled (SCNS_META_GRAPH=1)' }, { status: 404 }),
+      ),
+    )
+    renderWithProviders(<AskPage />)
+    await ask('hello')
+    await waitFor(() => {
+      expect(screen.getByText(/i can't answer right now\./i)).toBeInTheDocument()
+    })
+  })
+
+  it('translates an available:false reason into a person sentence', async () => {
+    server.use(
+      http.get(`${BROKER_URL}/api/meta/graph/ask`, () =>
+        HttpResponse.json({ available: false, reason: 'no-meta-registry' }),
+      ),
+    )
+    renderWithProviders(<AskPage />)
+    await ask('hello')
+    await waitFor(() => {
+      expect(screen.getByText(/point me at a folder/i)).toBeInTheDocument()
+    })
+  })
+})
