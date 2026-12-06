@@ -46,6 +46,7 @@ import { resolveScnsHome } from '../shared/scns-home.js'
 import { isAbsolutePath } from '../shared/paths.js'
 import { registerDashboardRoutes } from './routes/dashboard-routes.js'
 import { registerMetaGraphRoutes } from './routes/meta-graph-routes.js'
+import { registerMetaProjectsRoutes } from './routes/meta-projects-routes.js'
 import { registerAdminRoutes } from './routes/admin-routes.js'
 import { createRestartManager, type RestartManagerDeps } from './restart-manager.js'
 import { applyOtelSchema } from '../otel/db.js'
@@ -747,6 +748,11 @@ export function createBrokerServer(
     brokerDb: db,
     ...(options?.metaGraphVaultDbPath ? { vaultDbPath: options.metaGraphVaultDbPath } : {}),
   })
+
+  // 11c-quater. Directory registration — the ONE deliberate write companion
+  // to the GET-only meta surfaces above, behind the same flag. Writes the
+  // META registry only; the supervisor's own tick spawns the child.
+  registerMetaProjectsRoutes(app, { metaRegistryDbPath })
 
   // 11d. Secret vault fetch — Phase 13.12.17.
   // Guarded by X-SCNS-Internal-Token header (64-hex token generated at
