@@ -28,11 +28,12 @@ const stubEmbed: EmbedBatchFn = async (texts) =>
   }))
 
 describe('orderEpisodesBySurprise — prioritized replay (fixture with known gaps)', () => {
-  it('largest during–after gap first, deterministic tie-break, junk dropped', () => {
+  it('gap<0 first, then surprise, deterministic tie-break, junk dropped', () => {
     const episodes: GapEpisode[] = [
-      // felt fine, settled waste: |(-0.6) - 0.5| = 1.1
+      // felt fine, settled waste: gap (-0.6) - 0.5 = -1.1 — overconfident
       { id: 1, duringValence: 0.5, settledOutcome: 0.2 },
-      // felt bad, settled accepted: |1.0 - (-0.7)| = 1.7 — the biggest
+      // felt bad, settled accepted: gap 1.0 - (-0.7) = +1.7 — the biggest
+      // SURPRISE, but pessimistic: calibration info, replays after gap<0
       { id: 2, duringValence: -0.7, settledOutcome: 1.0 },
       // reading matched outcome: gap 0
       { id: 3, duringValence: -0.6, settledOutcome: 0.2 },
@@ -42,10 +43,23 @@ describe('orderEpisodesBySurprise — prioritized replay (fixture with known gap
       { id: 5, duringValence: 0.5, settledOutcome: NaN },
     ]
     const ordered = orderEpisodesBySurprise(episodes)
-    expect(ordered.map((e) => e.id)).toEqual([2, 1, 4, 3])
-    expect(ordered[0]!.surprise).toBeCloseTo(1.7, 10)
-    expect(ordered[1]!.surprise).toBeCloseTo(1.1, 10)
+    // Resolved tension 1 (docs/affect-invariants.md): "felt fine, was waste"
+    // is the more valuable replay — the gap SIGN leads, |gap| orders within.
+    expect(ordered.map((e) => e.id)).toEqual([1, 4, 2, 3])
+    expect(ordered[0]!.gap).toBeLessThan(0)
+    expect(ordered[0]!.surprise).toBeCloseTo(1.1, 10)
+    expect(ordered[2]!.surprise).toBeCloseTo(1.7, 10)
     expect(ordered[3]!.surprise).toBeCloseTo(0, 10)
+  })
+
+  it('a smaller overconfident gap still replays before a larger pessimistic one', () => {
+    const ordered = orderEpisodesBySurprise([
+      // pessimistic, huge surprise (gap +1.7)
+      { id: 1, duringValence: -0.7, settledOutcome: 1.0 },
+      // overconfident, modest surprise (gap -0.5)
+      { id: 2, duringValence: 0.3, settledOutcome: 0.4 },
+    ])
+    expect(ordered.map((e) => e.id)).toEqual([2, 1])
   })
 
   it('an empty or all-junk corpus orders to nothing', () => {

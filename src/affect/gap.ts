@@ -14,8 +14,9 @@
  *   gap > 0 — felt worse than it turned out. The reading was too
  *             pessimistic; calibration information, lower stakes.
  *
- * |gap| is the SURPRISE of the episode — the prioritized-replay key the
- * dream path orders by (#114's re-appraisal half).
+ * |gap| is the SURPRISE of the episode — the replay key the dream path
+ * orders by within each sign class (#114's re-appraisal half): all gap < 0
+ * episodes replay first, each class in descending surprise.
  */
 
 export interface DuringAfterGap {
