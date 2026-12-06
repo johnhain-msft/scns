@@ -25,14 +25,20 @@
  * Fail-open everywhere: no broker, slow broker, bad JSON — the hook exits 0
  * with no output and Claude Code proceeds untouched.
  */
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const GLOBAL_BROKER_URL = process.env.SCNS_BROKER_URL || 'http://127.0.0.1:3456'
 const BROKER_TOKEN = process.env.BROKER_TOKEN || ''
-const STATE_DIR =
-  process.env.SCNS_ADAPTER_STATE_DIR || join(homedir(), '.scns', 'claude-adapter')
+const STATE_DIR = process.env.SCNS_ADAPTER_STATE_DIR || join(homedir(), '.scns', 'claude-adapter')
 const ROUTE_TTL_MS = 60_000
 const ROUTE_FAILURE_TTL_MS = 30_000
 const FETCH_TIMEOUT_MS = 1_200
@@ -177,7 +183,11 @@ async function resolveRoute(cwd) {
   const cacheFile = join(STATE_DIR, 'route-cache.json')
   const cached = readRouteCache(cacheFile, cwd, Date.now())
   if (cached) {
-    return { brokerUrl: cached.brokerUrl, writesAllowed: cached.writesAllowed, projectId: cached.projectId }
+    return {
+      brokerUrl: cached.brokerUrl,
+      writesAllowed: cached.writesAllowed,
+      projectId: cached.projectId,
+    }
   }
   let entry = { ...fallback, expiresAtMs: Date.now() + ROUTE_FAILURE_TTL_MS }
   try {
@@ -205,7 +215,11 @@ async function resolveRoute(cwd) {
     /* broker unreachable — short-lived negative cache keeps hooks cheap */
   }
   writeRouteCache(cacheFile, cwd, entry)
-  return { brokerUrl: entry.brokerUrl, writesAllowed: entry.writesAllowed, projectId: entry.projectId }
+  return {
+    brokerUrl: entry.brokerUrl,
+    writesAllowed: entry.writesAllowed,
+    projectId: entry.projectId,
+  }
 }
 
 // ── HTTP + logging ───────────────────────────────────────────────────────
@@ -290,9 +304,19 @@ async function main() {
 
   if (mapped && route.writesAllowed) {
     const timeout = eventName === 'SessionEnd' ? SESSION_END_TIMEOUT_MS : FETCH_TIMEOUT_MS
-    const ok = await postJson(route.brokerUrl, '/api/hooks/' + mapped.event, mapped.body, cwd, timeout)
+    const ok = await postJson(
+      route.brokerUrl,
+      '/api/hooks/' + mapped.event,
+      mapped.body,
+      cwd,
+      timeout,
+    )
     log(
-      eventName + ' → ' + mapped.event + ' @ ' + (route.projectId ?? 'global') +
+      eventName +
+        ' → ' +
+        mapped.event +
+        ' @ ' +
+        (route.projectId ?? 'global') +
         (ok === null ? ' FAILED' : ' ok'),
     )
   } else if (mapped) {
