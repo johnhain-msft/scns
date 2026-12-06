@@ -16,10 +16,13 @@
  *  - CLUSTERING: episode signatures from settled, affect-tagged retrieval
  *    rows (#105's columns joined to their outcomes) are bucketed into a
  *    coarse grid of the plane. A cell that keeps recurring (support ≥
- *    MIN_SUPPORT) and settles as waste often enough (waste rate ≥
- *    WASTE_RATE_FLOOR), and is not inside an existing concept's region,
- *    becomes an UNNAMED proposal — a state the system keeps visiting and
- *    has no word for. Naming it, choosing a response, and committing it
+ *    MIN_SUPPORT) and is not inside an existing concept's region becomes
+ *    an UNNAMED proposal — a state the system keeps visiting and has no
+ *    word for. RECURRENCE is the only admission ticket (resolved tension
+ *    2, docs/affect-invariants.md): a recurring flow state deserves a
+ *    name as much as a recurring failure state, so the cell's waste rate
+ *    is recorded as a PROPERTY of the cluster (in `context`), never used
+ *    to gate it. Naming a cell, choosing a response, and committing it
  *    stay human acts.
  *
  * Governance, per the paper's ontology posture and the issue acceptance:
@@ -38,7 +41,6 @@ import DatabaseCtor from 'better-sqlite3'
 import type Database from 'better-sqlite3'
 
 export const CONCEPT_MIN_SUPPORT = 5
-export const CONCEPT_WASTE_RATE_FLOOR = 0.6
 export const CONCEPT_RETIRE_FLOOR = 2
 export const CONCEPT_ACTIVE_PROPOSAL_CAP = 16
 export const CONCEPT_PROVENANCE_CAP = 32
@@ -176,7 +178,6 @@ export interface ConceptPassOptions {
   /** Path to the experience DB; missing/unreadable ⇒ clustering is a clean zero. */
   readonly experienceDbPath?: string
   readonly minSupport?: number
-  readonly wasteRateFloor?: number
   readonly nowIso?: string
 }
 
@@ -237,7 +238,6 @@ export function runAffectConcepts(
   options: ConceptPassOptions = {},
 ): ConceptStats {
   const minSupport = options.minSupport ?? CONCEPT_MIN_SUPPORT
-  const wasteFloor = options.wasteRateFloor ?? CONCEPT_WASTE_RATE_FLOOR
   const nowIso = options.nowIso ?? new Date().toISOString()
   try {
     ensureAffectConceptsSchema(db)
@@ -285,6 +285,7 @@ export function runAffectConcepts(
        ON CONFLICT(name) DO UPDATE SET
          support = excluded.support,
          provenance = excluded.provenance,
+         context = excluded.context,
          updated_at = excluded.updated_at,
          version = version + CASE WHEN support != excluded.support THEN 1 ELSE 0 END`,
     )
@@ -307,7 +308,9 @@ export function runAffectConcepts(
       }
       const covered = namedRegions.some((r) => inRegion(center.v, center.a, r))
 
-      if (cell.n >= minSupport && wasteRate >= wasteFloor && !covered) {
+      // Recurrence alone admits a cell (resolved tension 2): the waste rate
+      // is recorded on the proposal as a property, never read as a gate.
+      if (cell.n >= minSupport && !covered) {
         if (prior && prior.status === 'retired') continue // retirement is sticky; a human revives
         if (prior && prior.status === 'committed') continue // humans own committed rows
         upsert.run({
