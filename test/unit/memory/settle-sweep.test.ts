@@ -541,3 +541,41 @@ describe('runSettleSweep — a refusal is durable across runs (#17)', () => {
     store.close()
   })
 })
+
+// ── COOPERATIVE YIELD — the sweep must never read as a hang ────────────────────────────────────────
+// Everything in the walk except the ACP read is synchronous (better-sqlite3 + transcript lookups),
+// and live runs usually spend ZERO reads (the budget is deferred by refusal back-off). Before the
+// per-conversation yield, a full-frontier walk was therefore ONE solid block of the broker's event
+// loop — measured live 2026-12-01→03 at ~188s dark per hourly run — and the external watchdog
+// (3×15s /api/health probes) kickstarted the broker mid-sweep at :17:56 every hour from 12-03 on,
+// so the sweep never completed again and the frontier only grew.
+
+describe('runSettleSweep — yields the event loop while walking the frontier', () => {
+  it('macrotasks scheduled before the sweep run BEFORE it finishes', async () => {
+    const store = openExperienceStore(':memory:')
+    const bySession: Record<string, readonly HumanTurn[]> = {}
+    for (let i = 0; i < 200; i++) {
+      const q = `how do i tune retrieval for corpus slice ${i}`
+      mk(store, `conv-${i}`, q)
+      bySession[`conv-${i}`] = [turn(0, q)] // single turn ⇒ nothing settles; the walk still visits
+    }
+
+    // A self-rescheduling immediate: it can only ever fire if the sweep yields a macrotask turn.
+    // A fully synchronous sweep resolves its promise in a microtask, which runs before ANY pending
+    // macrotask — so `ticks` stays 0 deterministically without the yield, timing plays no part.
+    let ticks = 0
+    let im: ReturnType<typeof setImmediate>
+    const tick = () => {
+      ticks++
+      im = setImmediate(tick)
+    }
+    im = setImmediate(tick)
+
+    const summary = await runSettleSweep({ store, transcript: mkTranscript(bySession) })
+    clearImmediate(im)
+
+    expect(summary.conversationsScanned).toBe(200)
+    expect(ticks).toBeGreaterThan(0)
+    store.close()
+  })
+})
