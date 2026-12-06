@@ -5,8 +5,8 @@
  * managed-instructions.ts for the location rationale and legacy migration).
  *
  * Design: full-block regeneration. Each run rebuilds the entire managed
- * block from all eligible memories (confidence ≥ threshold). This is
- * idempotent and deterministic — safe to call on every dream cycle.
+ * block from all critic-eligible memories. This is idempotent and
+ * deterministic — safe to call on every dream cycle.
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -41,7 +41,6 @@ const TARGET_FILE = MANAGED_INSTRUCTIONS_RELATIVE_PATH
 export interface ApplyConfig {
   readonly vault: Vault
   readonly projectRoot: string
-  readonly minConfidence?: number
   /**
    * If true, memories without a critic verdict (legacy entries) are still
    * applied. Default: false — critic must approve before a rule lands in
@@ -54,7 +53,6 @@ export interface ApplyConfig {
 /** Result of a negative memory application run. */
 export interface ApplyResult {
   readonly appliedCount: number
-  readonly skippedCount: number
   readonly suppressedByCriticCount: number
   readonly pendingReviewCount: number
   readonly targetFile: string
@@ -106,11 +104,10 @@ export function extractManagedBlock(content: string): {
 
 /** Eligible negative-memory rules plus the categorization counts. */
 export interface EligibleRulesResult {
-  /** Memories that passed the critic / confidence filter, in store order. */
+  /** Memories that passed the critic filter, in store order. */
   readonly eligible: readonly NegativeMemory[]
   /** The "don't" rule text for each eligible memory (revised text when revised). */
   readonly rules: readonly string[]
-  readonly skippedCount: number
   readonly suppressedByCriticCount: number
   readonly pendingReviewCount: number
   /**
@@ -137,25 +134,28 @@ export const NEGATIVE_MEMORY_SCAN_LIMIT = 1000
 /**
  * A memory's standing against the critic — the ONE definition of "eligible", shared by every
  * consumer so the managed AGENTS.md block and the live per-prompt injection can never disagree.
+ *
+ * Deliberately NOT part of eligibility: the memory's `confidence`. That number is set at
+ * capture from sentiment severity — how harsh the feedback sounded — and "how angry the human
+ * sounded" must never grade a lesson's reach (resolved tension 3, docs/affect-invariants.md).
+ * Severity stays capture metadata; a lesson's force comes from the critic's judgment of the
+ * rule itself (outcome evidence) plus situational fit at the moment of use.
  */
-export type NegativeMemoryEligibility =
-  'eligible' | 'suppressed-by-critic' | 'pending-review' | 'low-confidence'
+export type NegativeMemoryEligibility = 'eligible' | 'suppressed-by-critic' | 'pending-review'
 
 /** Just enough of a negative memory to judge its eligibility (structural, so route deps fit). */
 export interface ClassifiableNegativeMemory {
-  readonly confidence?: number
   readonly pinned?: boolean
   readonly criticVerdict?: { readonly status?: string; readonly revisedRule?: string } | null
 }
 
 export function classifyNegativeMemory(
   mem: ClassifiableNegativeMemory,
-  opts: { readonly minConfidence?: number; readonly allowUnjudged?: boolean } = {},
+  opts: { readonly allowUnjudged?: boolean } = {},
 ): NegativeMemoryEligibility {
-  const { minConfidence = 0.7, allowUnjudged = false } = opts
+  const { allowUnjudged = false } = opts
 
   if (mem.pinned) return 'eligible'
-  if ((mem.confidence ?? 0) < minConfidence) return 'low-confidence'
 
   const status = mem.criticVerdict?.status
   if (!status) return allowUnjudged ? 'eligible' : 'pending-review'
@@ -220,7 +220,6 @@ export function selectInjectableNegativeRules(
   memories: readonly (ClassifiableNegativeMemory & { readonly dontRule?: string })[],
   opts: {
     readonly limit: number
-    readonly minConfidence?: number
     readonly allowUnjudged?: boolean
     readonly relevance?: NegativeRuleRelevance
   },
@@ -263,14 +262,13 @@ export function selectInjectableNegativeRules(
  */
 export function deriveEligibleRules(
   vault: Vault,
-  opts: { readonly minConfidence?: number; readonly allowUnjudged?: boolean } = {},
+  opts: { readonly allowUnjudged?: boolean } = {},
 ): EligibleRulesResult {
   const store = createNegativeMemoryStore(vault)
   const allMemories = store.list({ limit: NEGATIVE_MEMORY_SCAN_LIMIT })
 
   const eligible: NegativeMemory[] = []
   const suppressedRules: string[] = []
-  let skippedCount = 0
   let suppressedByCriticCount = 0
   let pendingReviewCount = 0
 
@@ -278,9 +276,6 @@ export function deriveEligibleRules(
     switch (classifyNegativeMemory(mem, opts)) {
       case 'eligible':
         eligible.push(mem)
-        break
-      case 'low-confidence':
-        skippedCount++
         break
       case 'suppressed-by-critic':
         suppressedByCriticCount++
@@ -303,7 +298,6 @@ export function deriveEligibleRules(
   return {
     eligible,
     rules,
-    skippedCount,
     suppressedByCriticCount,
     pendingReviewCount,
     suppressedRules,
@@ -315,23 +309,17 @@ export function deriveEligibleRules(
 /**
  * Apply negative memories to .github/copilot-instructions.md.
  *
- * Reads ALL memories from the vault with confidence ≥ minConfidence,
+ * Reads ALL memories from the vault, filters by critic eligibility,
  * rebuilds the managed block, and writes/updates the target file.
  * Marks applied memories in the vault with targetApplied: true.
  */
 export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
-  const { vault, projectRoot, minConfidence = 0.7, allowUnjudged = false } = config
+  const { vault, projectRoot, allowUnjudged = false } = config
   const errors: string[] = []
   const targetPath = managedInstructionsPath(projectRoot)
 
-  const {
-    eligible,
-    rules,
-    skippedCount,
-    suppressedByCriticCount,
-    pendingReviewCount,
-    suppressedRules,
-  } = deriveEligibleRules(vault, { minConfidence, allowUnjudged })
+  const { eligible, rules, suppressedByCriticCount, pendingReviewCount, suppressedRules } =
+    deriveEligibleRules(vault, { allowUnjudged })
 
   if (eligible.length === 0) {
     // Phase 13.12.34 — refuse to erase a non-empty existing block.
@@ -358,7 +346,6 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
         if (inner.length > 0) {
           log.warn(
             {
-              skippedCount,
               suppressedByCriticCount,
               pendingReviewCount,
               existingBlockBytes: inner.length,
@@ -367,7 +354,6 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
           )
           return {
             appliedCount: 0,
-            skippedCount,
             suppressedByCriticCount,
             pendingReviewCount,
             targetFile: TARGET_FILE,
@@ -383,12 +369,11 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
     // be the thing that erases them (same Phase 13.12.34 invariant as above).
     if (fileHasNonEmptyBlock(legacyInstructionsPath(projectRoot))) {
       log.warn(
-        { skippedCount, suppressedByCriticCount, pendingReviewCount },
+        { suppressedByCriticCount, pendingReviewCount },
         'No eligible negative memories but legacy instructions block has content — refusing to erase (preserving guardrails)',
       )
       return {
         appliedCount: 0,
-        skippedCount,
         suppressedByCriticCount,
         pendingReviewCount,
         targetFile: TARGET_FILE,
@@ -397,7 +382,7 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
     }
 
     log.info(
-      { skippedCount, suppressedByCriticCount, pendingReviewCount },
+      { suppressedByCriticCount, pendingReviewCount },
       'No eligible negative memories to apply',
     )
     // Even with zero eligible memories we still need to ensure the managed
@@ -408,7 +393,6 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
     migrateLegacyManagedBlock(projectRoot, { droppableRules: suppressedRules })
     return {
       appliedCount: 0,
-      skippedCount,
       suppressedByCriticCount,
       pendingReviewCount,
       targetFile: TARGET_FILE,
@@ -475,7 +459,6 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
 
   return {
     appliedCount: eligible.length,
-    skippedCount,
     suppressedByCriticCount,
     pendingReviewCount,
     targetFile: TARGET_FILE,

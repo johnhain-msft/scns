@@ -281,7 +281,6 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
               logger.info(
                 {
                   applied: negResult.appliedCount,
-                  skipped: negResult.skippedCount,
                   suppressedByCritic: negResult.suppressedByCriticCount,
                   pendingReview: negResult.pendingReviewCount,
                 },

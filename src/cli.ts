@@ -2452,12 +2452,13 @@ program
         const { createFailureRecallService } = await import('./broker/services/failure-recall.js')
         const failureRecall = createFailureRecallService({
           searchLessons: (tool) =>
+            // Store order IS the ranking: the search's situational-fit score,
+            // with capture severity deliberately absent (resolved tension 3).
             negMemStore.search(tool, 5).map((m) => ({
               rule:
                 m.criticVerdict?.status === 'revise' && m.criticVerdict.revisedRule
                   ? m.criticVerdict.revisedRule
                   : m.dontRule,
-              confidence: m.confidence,
               pinned: m.pinned ?? false,
               suppressed: m.criticVerdict?.status === 'suppress',
             })),

@@ -17,11 +17,10 @@
 
 import type { GapSignal } from './types.js'
 
-/** Eligibility mirrors the negative-memory applicator: drop suppressed/low-conf, keep pinned. */
+/** Eligibility mirrors the negative-memory applicator: drop critic-suppressed, keep pinned. */
 export interface NegMemThemeInput {
   readonly dontRule: string
   readonly category: string
-  readonly confidence: number
   readonly pinned?: boolean
   readonly criticStatus?: 'keep' | 'suppress' | 'revise' | null
 }
@@ -32,8 +31,6 @@ export interface DeriveOpenGapsInput {
   readonly failed: readonly string[]
   /** Static seeds kept as a base so gaps are never empty. */
   readonly seeds: readonly GapSignal[]
-  /** Memories below this confidence are dropped unless pinned. Default 0.6. */
-  readonly minConfidence?: number
   /** A category must recur at least this many times to become a theme gap. Default 2. */
   readonly minThemeSize?: number
   /** Cap on total gaps returned. Default 12. */
@@ -56,10 +53,10 @@ function clip(text: string, max: number): string {
   return t.length <= max ? t : t.slice(0, max - 1).trimEnd() + '…'
 }
 
-/** Keep pinned, drop low-confidence + critic-suppressed (matches the applicator filter). */
-function eligible(m: NegMemThemeInput, minConfidence: number): boolean {
+/** Keep pinned, drop critic-suppressed (matches the applicator filter — capture
+ *  severity never grades a lesson's reach; resolved tension 3). */
+function eligible(m: NegMemThemeInput): boolean {
   if (m.pinned) return true
-  if (m.confidence < minConfidence) return false
   return m.criticStatus !== 'suppress'
 }
 
@@ -69,14 +66,13 @@ function eligible(m: NegMemThemeInput, minConfidence: number): boolean {
  * → seeds, de-duplicated by family and capped at `max`.
  */
 export function deriveOpenGaps(input: DeriveOpenGapsInput): GapSignal[] {
-  const minConfidence = input.minConfidence ?? 0.6
   const minThemeSize = input.minThemeSize ?? 2
   const max = input.max ?? 12
 
   // ── Cluster eligible negmems by category → recurring "theme" gaps. ──
   const byCategory = new Map<string, NegMemThemeInput[]>()
   for (const m of input.negativeMemories) {
-    if (!eligible(m, minConfidence)) continue
+    if (!eligible(m)) continue
     const cat = m.category.trim() || 'general'
     const bucket = byCategory.get(cat) ?? []
     bucket.push(m)
@@ -88,10 +84,9 @@ export function deriveOpenGaps(input: DeriveOpenGapsInput): GapSignal[] {
     // Busiest theme first; ties broken by category for stable output.
     .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
     .map(([cat, ms]): GapSignal => {
-      // Representative rule = highest confidence, lexicographic tie-break.
-      const rep = [...ms].sort(
-        (x, y) => y.confidence - x.confidence || x.dontRule.localeCompare(y.dontRule),
-      )[0]!
+      // Representative rule = lexicographic — deterministic without letting
+      // capture severity rank lessons (resolved tension 3).
+      const rep = [...ms].sort((x, y) => x.dontRule.localeCompare(y.dontRule))[0]!
       return {
         source: `negmem-theme:${cat}`,
         detail: `Recurring "${cat}" failure (×${ms.length}) the system keeps repeating: ${clip(rep.dontRule, 90)}`,

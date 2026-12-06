@@ -89,7 +89,6 @@ export interface GatedNegMemLiveDeps {
   /** Rule-judged gate set. Default {@link DEFAULT_BEHAVIORAL_VAL_TASKS} (Q4). */
   readonly valTasks?: readonly TaskRecord[]
   /** Forwarded to `deriveEligibleRules` (same source as the blind path). */
-  readonly minConfidence?: number
   readonly allowUnjudged?: boolean
   /** Non-regression tolerance forwarded to the gate. */
   readonly epsilon?: number
@@ -339,7 +338,6 @@ export async function runGatedNegativeMemoryApplyLive(
   // Eligible "don't" rules — SAME source the blind/shadow paths use. Map rule
   // text → its source memory so only ADOPTED rules get marked applied.
   const { eligible, rules, suppressedRules } = deriveEligibleRules(deps.vault, {
-    ...(deps.minConfidence !== undefined ? { minConfidence: deps.minConfidence } : {}),
     ...(deps.allowUnjudged !== undefined ? { allowUnjudged: deps.allowUnjudged } : {}),
   })
   if (eligible.length === 0) return skipped('no-eligible-rules') // Q1: never erase, just skip
