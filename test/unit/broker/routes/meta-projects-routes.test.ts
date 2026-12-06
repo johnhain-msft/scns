@@ -177,3 +177,134 @@ describe('meta projects registration (POST /api/meta/projects)', () => {
     expect(res.body['error']).toBe('project_mismatch')
   })
 })
+
+// ── GET /api/meta/projects — the LIVE companion read ──────────────────────────────────────────────
+// The brain list used to come from the graph overview, a snapshot the meta-graph-refresh cron
+// rebuilds every 30 minutes — a freshly registered brain was missing from the list for up to half
+// an hour (live-confirmed 2026-12-06). This surface reads the registry itself, so registration is
+// visible on the very next request.
+
+describe('meta projects live list (GET /api/meta/projects)', () => {
+  let db: Database.Database
+  let broker: BrokerServer
+  let server: Server
+  let tempDir: string
+  let metaDbPath: string
+  let projectDir: string
+  const flagBefore = process.env['SCNS_META_GRAPH']
+
+  async function startBroker() {
+    db = openDatabase(':memory:')
+    const eventLog = createEventLog(db)
+    broker = createBrokerServer(db, eventLog, undefined, undefined, {
+      metaRegistryDbPath: metaDbPath,
+    })
+    server = createServer(broker.app)
+    await new Promise<void>((resolve) => server.listen(0, resolve))
+  }
+
+  function get(path: string): Promise<{ status: number; body: Record<string, unknown> }> {
+    return new Promise((resolve, reject) => {
+      const req = httpRequest(
+        {
+          hostname: 'localhost',
+          port: (server.address() as { port: number }).port,
+          path,
+          method: 'GET',
+        },
+        (res) => {
+          let responseBody = ''
+          res.on('data', (chunk: Buffer) => {
+            responseBody += chunk.toString()
+          })
+          res.on('end', () => {
+            resolve({
+              status: res.statusCode!,
+              body: JSON.parse(responseBody) as Record<string, unknown>,
+            })
+          })
+        },
+      )
+      req.on('error', reject)
+      req.end()
+    })
+  }
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), 'scns-meta-projects-list-'))
+    metaDbPath = join(tempDir, 'meta-broker.db')
+    projectDir = join(tempDir, 'some-folder')
+    mkdirSync(projectDir)
+    process.env['SCNS_META_GRAPH'] = '1'
+  })
+
+  afterEach(async () => {
+    if (flagBefore === undefined) delete process.env['SCNS_META_GRAPH']
+    else process.env['SCNS_META_GRAPH'] = flagBefore
+    await broker.close()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    closeDatabase(db)
+    rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  it('answers 404 naming the flag when dark', async () => {
+    process.env['SCNS_META_GRAPH'] = '0'
+    await startBroker()
+    const res = await get('/api/meta/projects')
+    expect(res.status).toBe(404)
+    expect(String(res.body['error'])).toContain('SCNS_META_GRAPH=1')
+  })
+
+  it('degrades to a reason when no registry exists yet', async () => {
+    await startBroker()
+    const res = await get('/api/meta/projects')
+    expect(res.status).toBe(200)
+    expect(res.body['available']).toBe(false)
+    expect(res.body['reason']).toBe('no-meta-registry')
+  })
+
+  it('a freshly registered brain is on the very next list — no snapshot lag', async () => {
+    await startBroker()
+    const registered = await post(server, '/api/meta/projects', { root: projectDir })
+    expect(registered.status).toBe(201)
+
+    const res = await get('/api/meta/projects')
+    expect(res.status).toBe(200)
+    expect(res.body['available']).toBe(true)
+    const projects = res.body['projects'] as Array<Record<string, unknown>>
+    expect(projects).toHaveLength(1)
+    expect(projects[0]).toEqual({
+      projectId: deriveProjectId(projectDir),
+      projectRoot: projectDir,
+      status: 'registered',
+      boundPort: null,
+      lastSeenAt: null,
+    })
+  })
+
+  it('lists every registered project, trimmed to the UI fields', async () => {
+    await startBroker()
+    const otherDir = join(tempDir, 'another-folder')
+    mkdirSync(otherDir)
+    await post(server, '/api/meta/projects', { root: projectDir })
+    await post(server, '/api/meta/projects', { root: otherDir })
+
+    const res = await get('/api/meta/projects')
+    const projects = res.body['projects'] as Array<Record<string, unknown>>
+    expect(projects).toHaveLength(2)
+    const ids = projects.map((p) => p['projectId'])
+    expect(ids).toContain(deriveProjectId(projectDir))
+    expect(ids).toContain(deriveProjectId(otherDir))
+    // Trimmed on purpose: registry internals (pids, thresholds, write targets)
+    // never reach the person-facing list.
+    for (const p of projects) {
+      expect(Object.keys(p).sort()).toEqual([
+        'boundPort',
+        'lastSeenAt',
+        'projectId',
+        'projectRoot',
+        'status',
+      ])
+    }
+  })
+})

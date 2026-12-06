@@ -14,22 +14,24 @@ vi.mock('next/navigation', () => ({
 
 const BROKER_URL = 'http://localhost:3456'
 
-const mockOverview = {
+// The brain list reads the LIVE registry (GET /api/meta/projects), not the
+// cron-built graph overview — a freshly registered brain lists immediately.
+const mockProjects = {
   available: true,
-  nodes: [
+  projects: [
     {
-      nodeId: 'project:recipes-ab12cd34',
-      kind: 'project',
       projectId: 'recipes-ab12cd34',
-      label: 'recipes-ab12cd34',
-      content: 'root=/Users/someone/recipes status=running',
+      projectRoot: '/Users/someone/recipes',
+      status: 'running',
+      boundPort: 3460,
+      lastSeenAt: '2026-12-06 12:00:00',
     },
     {
-      nodeId: 'project:trips-99aabbcc',
-      kind: 'project',
       projectId: 'trips-99aabbcc',
-      label: 'trips-99aabbcc',
-      content: 'root=/Users/someone/trips status=failed',
+      projectRoot: '/Users/someone/trips',
+      status: 'failed',
+      boundPort: null,
+      lastSeenAt: null,
     },
   ],
 }
@@ -44,9 +46,7 @@ afterAll(() => server.close())
 
 describe('SimplePage', () => {
   beforeEach(() => {
-    server.use(
-      http.get(`${BROKER_URL}/api/meta/graph/overview`, () => HttpResponse.json(mockOverview)),
-    )
+    server.use(http.get(`${BROKER_URL}/api/meta/projects`, () => HttpResponse.json(mockProjects)))
   })
 
   it('lists the brains by folder name with plain-language health', async () => {
@@ -64,7 +64,7 @@ describe('SimplePage', () => {
 
   it('explains an empty world in person terms', async () => {
     server.use(
-      http.get(`${BROKER_URL}/api/meta/graph/overview`, () =>
+      http.get(`${BROKER_URL}/api/meta/projects`, () =>
         HttpResponse.json({ available: false, reason: 'no-meta-registry' }),
       ),
     )

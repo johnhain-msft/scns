@@ -8,8 +8,8 @@
  */
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { askBrains, getMetaGraphOverview, ApiError, type AskResponse, type AskHit } from '@/lib/api'
-import { brainsFromOverview, brainNames, personUnavailable, renderStateLine } from '@/lib/brains'
+import { askBrains, listBrainProjects, ApiError, type AskResponse, type AskHit } from '@/lib/api'
+import { brainsFromProjects, brainNames, personUnavailable, renderStateLine } from '@/lib/brains'
 
 interface Exchange {
   readonly id: number
@@ -124,11 +124,11 @@ export function AskChat() {
   const [exchanges, setExchanges] = useState<Exchange[]>([])
   const [question, setQuestion] = useState('')
 
-  // Names for provenance come from the graph overview; when it is dark or
+  // Names for provenance come from the live registry list; when it is dark or
   // unavailable the raw project ids still work as names.
-  const overview = useQuery({ queryKey: ['meta-overview'], queryFn: getMetaGraphOverview })
-  const names = overview.data
-    ? brainNames(brainsFromOverview(overview.data))
+  const projects = useQuery({ queryKey: ['meta-projects'], queryFn: listBrainProjects })
+  const names = projects.data
+    ? brainNames(brainsFromProjects(projects.data))
     : new Map<string, string>()
 
   const pending = exchanges.some((e) => e.pending)

@@ -8,22 +8,24 @@ import AskPage from '@/app/ask/page'
 
 const BROKER_URL = 'http://localhost:3456'
 
-const mockOverview = {
+// Provenance names come from the LIVE registry list (GET /api/meta/projects),
+// not the cron-built graph overview.
+const mockProjects = {
   available: true,
-  nodes: [
+  projects: [
     {
-      nodeId: 'project:recipes-ab12cd34',
-      kind: 'project',
       projectId: 'recipes-ab12cd34',
-      label: 'recipes-ab12cd34',
-      content: 'root=/Users/someone/recipes status=running',
+      projectRoot: '/Users/someone/recipes',
+      status: 'running',
+      boundPort: 3460,
+      lastSeenAt: '2026-12-06 12:00:00',
     },
     {
-      nodeId: 'project:trips-99aabbcc',
-      kind: 'project',
       projectId: 'trips-99aabbcc',
-      label: 'trips-99aabbcc',
-      content: 'root=/Users/someone/trips status=stopped',
+      projectRoot: '/Users/someone/trips',
+      status: 'stopped',
+      boundPort: null,
+      lastSeenAt: null,
     },
   ],
 }
@@ -69,7 +71,7 @@ async function ask(question: string) {
 describe('AskPage', () => {
   beforeEach(() => {
     server.use(
-      http.get(`${BROKER_URL}/api/meta/graph/overview`, () => HttpResponse.json(mockOverview)),
+      http.get(`${BROKER_URL}/api/meta/projects`, () => HttpResponse.json(mockProjects)),
       http.get(`${BROKER_URL}/api/meta/graph/ask`, () => HttpResponse.json(mockAsk)),
     )
   })

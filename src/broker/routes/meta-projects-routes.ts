@@ -1,11 +1,15 @@
 /**
- * Meta registry projects route — the ONE deliberate write on the singleton.
+ * Meta registry projects routes — the ONE deliberate write on the singleton,
+ * and its live companion read.
  *
  * Registration was CLI-only (`scns meta-broker register`); the non-technical
  * UI (docs/plans/non-technical-ui.md, Phase 2's "point it at a folder" door)
  * needs the same operation over HTTP. The meta GRAPH routes stay GET-only by
  * design — this is their companion write, in its own module, writing the META
- * registry (`~/.scns/meta-broker.db`) and never any project DB.
+ * registry (`~/.scns/meta-broker.db`) and never any project DB. The GET lists
+ * the same registry LIVE (read-only per request), because the graph overview
+ * is a cron-built snapshot up to 30 minutes stale — wrong surface for "which
+ * brains exist right now and are they awake".
  *
  * Gating and scope, mirroring the sibling meta surfaces:
  *  - Behind SCNS_META_GRAPH=1; dark answers 404 naming the flag. Children
@@ -22,7 +26,7 @@
  *  - Unlike the GET surfaces (which degrade to explicit reasons), a failed
  *    WRITE reports failure loudly: 400 for bad input, 500 for registry errors.
  */
-import { mkdirSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import type { Request, Response } from 'express'
 import type express from 'express'
@@ -34,6 +38,7 @@ import { deriveProjectId } from '../project-identity.js'
 import {
   applyMetaSchema,
   getProject,
+  listProjects,
   registerProject,
   type ProjectRow,
 } from '../../meta-broker/registry.js'
@@ -55,12 +60,56 @@ function defaultEnabled(): boolean {
   return process.env['SCNS_META_GRAPH'] === '1'
 }
 
+/** One registry row, trimmed to what the person-facing list actually shows. */
+export interface MetaProjectListEntry {
+  readonly projectId: string
+  readonly projectRoot: string
+  readonly status: string
+  readonly boundPort: number | null
+  readonly lastSeenAt: string | null
+}
+
 export function registerMetaProjectsRoutes(
   app: express.Express,
   deps: MetaProjectsRouteDeps,
 ): void {
   const enabled = deps.enabled ?? defaultEnabled
   const deriveRepo = deps.deriveWriteTargetRepo ?? deriveSelfIssueRepoFromGit
+
+  // The LIVE companion read to the write below. The brain list used to come
+  // from /api/meta/graph/overview — a snapshot the meta-graph-refresh cron
+  // rebuilds every 30 minutes, so a freshly registered brain was missing from
+  // the LIST for up to half an hour (live-confirmed 2026-12-06) and statuses
+  // went stale across restarts. This reads the registry itself, read-only per
+  // request, same gating and degrade-to-reason as the sibling meta GETs.
+  app.get('/api/meta/projects', (_req: Request, res: Response) => {
+    if (!enabled()) {
+      res.status(404).json({ error: DARK_ERROR })
+      return
+    }
+    if (!existsSync(deps.metaRegistryDbPath)) {
+      res.status(200).json({ available: false, reason: 'no-meta-registry' })
+      return
+    }
+    let db: InstanceType<typeof Database> | null = null
+    try {
+      db = new Database(deps.metaRegistryDbPath, { readonly: true, fileMustExist: true })
+      const projects: MetaProjectListEntry[] = listProjects(db).map((p) => ({
+        projectId: p.projectId,
+        projectRoot: p.projectRoot,
+        status: p.status,
+        boundPort: p.boundPort,
+        lastSeenAt: p.lastSeenAt,
+      }))
+      res.status(200).json({ available: true, projects })
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      log.warn({ err, metaRegistryDbPath: deps.metaRegistryDbPath }, 'meta projects list failed')
+      res.status(200).json({ available: false, reason: `registry-error: ${message}` })
+    } finally {
+      db?.close()
+    }
+  })
 
   app.post('/api/meta/projects', async (req: Request, res: Response) => {
     if (!enabled()) {
