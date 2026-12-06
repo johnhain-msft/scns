@@ -34,7 +34,8 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const GLOBAL_BROKER_URL = process.env.SCNS_BROKER_URL || 'http://127.0.0.1:3456'
 const BROKER_TOKEN = process.env.BROKER_TOKEN || ''
@@ -357,8 +358,16 @@ async function main() {
   }
 }
 
+// Direct-run guard that holds on win32 too: argv[1] carries backslashes
+// there, so a naive '/'-split basename comparison never matches and the
+// hook silently does nothing. Compare canonical paths instead,
+// case-insensitively on win32 (drive-letter casing varies by invoker).
+const selfPath = fileURLToPath(import.meta.url)
+const invokedPath = typeof process.argv[1] === 'string' ? resolve(process.argv[1]) : ''
 const isDirectRun =
-  process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop() ?? '')
+  process.platform === 'win32'
+    ? selfPath.toLowerCase() === invokedPath.toLowerCase()
+    : selfPath === invokedPath
 if (isDirectRun) {
   main()
     .catch((err) => log('adapter error: ' + String(err && err.message ? err.message : err)))
