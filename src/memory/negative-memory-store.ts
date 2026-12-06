@@ -1,7 +1,7 @@
 /**
- * Negative Memory Store — vault-based storage for "don't do this" memories.
+ * Negative Memory Store — vault-based storage for correction lessons.
  *
- * Stores negative memories as markdown files in `negative/` subdirectory of
+ * Stores the lessons as markdown files in `negative/` subdirectory of
  * the vault. Each file has YAML frontmatter + content body, following the
  * same pattern as MEMORY.md entries.
  *

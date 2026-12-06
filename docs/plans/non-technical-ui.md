@@ -85,6 +85,7 @@ glossary of record:
 | meta-broker, registry          | (never shown) "the part that knows which brain knows" |
 | project / project root         | "a brain" and "its folder"                    |
 | vault, memory entries, chunks  | "what it remembers"                           |
+| negative memories, avoid rules, lessons | "lessons it has learned" — never "negative", never "avoid": a lesson is what worked or didn't *in a situation*, not a verdict |
 | injection / briefing           | (never shown — it just answers)               |
 | affect state, mood             | "how it's been going" (the state line, verbatim from the ask surface) |
 | flags, fold versions, schedulers | (never shown, ever)                         |

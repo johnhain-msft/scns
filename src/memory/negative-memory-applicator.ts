@@ -1,5 +1,5 @@
 /**
- * Negative Memory Applicator — applies learned "don't do this" rules
+ * Negative Memory Applicator — projects learned correction lessons
  * to the instance-owned managed instructions file as a managed fenced block
  * (`.github/instructions/scns-learned.instructions.md`; untracked — see
  * managed-instructions.ts for the location rationale and legacy migration).

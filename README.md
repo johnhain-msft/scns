@@ -305,9 +305,9 @@ runs through a secret sanitizer before it's stored.
 
 - **You stop re-explaining your project.** This is the whole thing. If you work in the
   same repo for weeks, the compounding is real.
-- **Corrections stick.** "Don't use that pattern here" recorded as a negative memory
-  comes back the next time the agent drifts toward it, instead of being a correction you
-  make weekly forever.
+- **Corrections stick.** "Don't use that pattern here" recorded as a lesson comes back
+  the next time the agent drifts toward it, instead of being a correction you make
+  weekly forever.
 - **Per-repo isolation actually holds.** Because it's enforced by separate databases
   rather than by a prompt asking the model to be careful, work context does not bleed into
   personal context.

@@ -34,7 +34,7 @@ const RECALL_MAX_RULE_CHARS = 300
 /** Bound the per-session cap bookkeeping (oldest-first eviction). */
 const CAP_MAP_LIMIT = 1024
 
-/** What the lookup surface returns (negative memories / avoid rules). */
+/** What the lookup surface returns (the correction-lesson surface). */
 export interface RecallLessonCandidate {
   readonly rule: string
   readonly confidence: number

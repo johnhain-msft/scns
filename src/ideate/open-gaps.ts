@@ -5,7 +5,7 @@
  * and its richest, most concrete novelty source is `openGaps`. In D1 that slot was
  * a single hardcoded gap, so synth always re-proposed the same fix. This module
  * REPLACES the static seed with gaps DERIVED from the real corpus:
- *   - recurring negative-memory THEMES (clustered "don't do this" rules), and
+ *   - recurring negative-memory THEMES (clustered correction lessons), and
  *   - failed suggestion outcomes (goals that reached status=failed).
  * Each gap cites the exact count/source it came from (evidence-first), so synth
  * closes real, recurring problems instead of one fixed limitation. The static

@@ -46,7 +46,8 @@ Uses the Copilot SDK to register hooks and tools.
     bullet together. Previews unless `apply=true`; refused on a global route, like a store
   - `scns_suggestions` — list pending SCNS suggestions
   - `scns_status` — system health, observer status, autonomy level, pattern counts
-  - `scns_report_negative_feedback` — record a correction / "don't do X" signal
+  - `scns_report_negative_feedback` — record a correction as a lesson (what not to repeat in
+    a situation like this)
 
   *Agent-to-agent messaging*
   - `scns_send_message` — send a message to another agent

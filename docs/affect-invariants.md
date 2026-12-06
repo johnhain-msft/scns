@@ -17,6 +17,15 @@ switch. A memory stamped with appropriate sadness is as surfaceable as a pleasan
 situation matches. If retrieval ever becomes affect-aware, the similarity it uses must be
 distance-in-situation on the valence/arousal plane — never "prefer positive".
 
+The canonical outcome-in-context illustration (operator direction, 2026-12-06): code full of
+beginner mistakes is the RIGHT artifact when the task is a lesson for students, and the wrong
+one for a secure service. The same artifact, the same emotions around producing it — opposite
+outcomes, decided entirely by the situation. This is why the six-band outcome is
+acceptance-relative rather than an artifact-quality score, and why no stored emotion or outcome
+may ever be read back as a context-free verdict. What a memory carries is facts, the affective
+context around them, and the outcome *in that situation*; retrieval looks for all three
+together, and a *different* kind of outcome than last time can be exactly what we want.
+
 Where this is structural today (verified in the 2026-12-03 audit):
 
 - `RecallLessonCandidate` (failure recall, #113) carries no affect field at all; the wiring
@@ -64,15 +73,28 @@ pattern applies to any new signal: when a value would conflate "the machine had 
 check-in (`SCNS_AFFECT_ASK`), and behavioral dials (`SCNS_AFFECT_GAIN` > 0) are each gated by
 their own flag; at gain zero every dial reads exactly its default (golden-tested).
 
-## Known tensions on file (flagged by the 2026-12-03 audit, decisions pending)
+## Resolved tensions (flagged by the 2026-12-03 audit; resolved per operator direction, 2026-12-06)
 
-- The dream re-appraisal sweep selects only negative-valence episodes for resolution, while the
-  gap spec (`src/affect/gap.ts`) names "felt fine, was waste" as the more valuable replay target.
-  The path is inert in production (no producer stamps event-node affect yet); when it goes live,
-  candidate ordering should follow the gap, not the sign.
-- Concept discovery proposes names only for high-waste regions, so the concept vocabulary is
-  one-sided; recurring *good* regions are never named.
-- Outside the affect layer, a heuristic negative memory's `confidence` is set from the human
-  prompt's sentiment severity and then both gates eligibility and ranks recall — "how angry the
-  human sounded" grading a lesson's reach is the same failure mode this file forbids, predating
-  the affect work.
+The three tensions this section used to carry as "decisions pending" are decided. The common
+direction: emotions and outcomes are contextual, never good or bad in themselves (see the
+student-code illustration under invariant 1); clustering and retrieval treat the whole plane,
+not just the painful parts of it; and nothing anywhere grades a lesson by how loudly it was
+delivered.
+
+- **Re-appraisal follows the gap, not the sign.** Prioritized replay orders by the during–after
+  gap, with gap < 0 ("felt fine, was waste" — the system confident and wrong) replaying first,
+  exactly as `src/affect/gap.ts` specifies. Selecting episodes by negative valence alone was the
+  sign-as-verdict mistake.
+- **Concept discovery names recurring regions, not bad regions.** Clustering admits any region
+  the system keeps visiting; the waste rate is a recorded *property* of a cluster, never its
+  admission ticket. Recurring good regions get vocabulary too — a named flow state is as
+  routable as a named failure state.
+- **Sentiment severity never grades a lesson's reach.** How harsh the human's prompt sounded
+  stays as capture metadata only. A lesson's eligibility and its recall ranking come from
+  situational fit and outcome evidence (the critic's judgment, relevance to the moment), so two
+  lessons identical but for capture severity carry identical force.
+
+The same direction governs mid-turn recall as it generalizes (#113 onward): recall is not
+negative-only. What worked here before is as recallable as what failed here before, matched by
+facts, affective context, and outcome-in-context — invariant 1's licensed form, distance, never
+prefer-positive.
