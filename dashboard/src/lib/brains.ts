@@ -9,7 +9,7 @@
  * in this module may phrase memory as "negative", "avoid", or "don't"
  * (docs/affect-invariants.md).
  */
-import type { AskState, MetaGraphNode, MetaGraphOverview } from './api'
+import type { AskState, MetaProjectsResponse } from './api'
 
 export interface BrainSummary {
   readonly projectId: string
@@ -34,21 +34,23 @@ function humanizeProjectId(projectId: string): string {
 }
 
 /**
- * The graph's project nodes carry `content: "root=<path> status=<word>"`
- * (meta-graph.ts, deriveRegistryGraph). Parse defensively: a node whose
- * content does not match still lists, with the id as its name.
+ * Brains from the LIVE registry list (GET /api/meta/projects). This replaced
+ * the graph-overview node parsing: the overview is a cron-built snapshot up
+ * to 30 minutes stale, so a freshly registered brain was missing from the
+ * list for up to half an hour. The live rows carry the fields directly — no
+ * `content` string to parse.
  */
-export function brainsFromOverview(overview: MetaGraphOverview): BrainSummary[] {
-  const nodes = overview.nodes ?? []
-  return nodes
-    .filter((n: MetaGraphNode) => n.kind === 'project' && n.projectId !== null)
-    .map((n: MetaGraphNode) => {
-      const match = n.content?.match(/^root=(.*) status=(\S+)$/)
-      const root = match ? match[1] : null
-      const status = match ? match[2] : null
-      const name = root ? basename(root) : humanizeProjectId(n.projectId!)
-      return { projectId: n.projectId!, root, status, name: name || n.projectId! }
-    })
+export function brainsFromProjects(res: MetaProjectsResponse): BrainSummary[] {
+  const projects = res.projects ?? []
+  return projects.map((p) => {
+    const name = basename(p.projectRoot) || humanizeProjectId(p.projectId)
+    return {
+      projectId: p.projectId,
+      root: p.projectRoot,
+      status: p.status,
+      name: name || p.projectId,
+    }
+  })
 }
 
 /**

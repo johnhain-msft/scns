@@ -10,8 +10,8 @@
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { getMetaGraphOverview, registerBrainFolder, resolveBrainPath, ApiError } from '@/lib/api'
-import { brainsFromOverview, personStatus, personUnavailable } from '@/lib/brains'
+import { listBrainProjects, registerBrainFolder, resolveBrainPath, ApiError } from '@/lib/api'
+import { brainsFromProjects, personStatus, personUnavailable } from '@/lib/brains'
 import { AskChat } from '@/components/ask-chat'
 import { writeUiMode } from '@/lib/ui-mode'
 
@@ -35,22 +35,25 @@ type DoorPhase =
   | { step: 'trouble'; message: string }
 
 function BrainList() {
-  const overview = useQuery({
-    queryKey: ['meta-overview'],
-    queryFn: getMetaGraphOverview,
+  // The LIVE registry list — the graph overview is a cron-built snapshot up
+  // to 30 minutes stale, which left a freshly registered brain off this list
+  // for up to half an hour.
+  const projects = useQuery({
+    queryKey: ['meta-projects'],
+    queryFn: listBrainProjects,
     refetchInterval: 30_000,
   })
 
-  if (overview.isLoading) {
+  if (projects.isLoading) {
     return <p style={{ opacity: 0.6 }}>Looking around…</p>
   }
-  if (overview.isError) {
+  if (projects.isError) {
     return <p style={{ opacity: 0.6 }}>{personUnavailable(undefined)}</p>
   }
-  if (overview.data!.available === false) {
-    return <p style={{ opacity: 0.6 }}>{personUnavailable(overview.data!.reason)}</p>
+  if (projects.data!.available === false) {
+    return <p style={{ opacity: 0.6 }}>{personUnavailable(projects.data!.reason)}</p>
   }
-  const brains = brainsFromOverview(overview.data!)
+  const brains = brainsFromProjects(projects.data!)
   if (brains.length === 0) {
     return (
       <p style={{ opacity: 0.6 }}>
@@ -100,7 +103,7 @@ function FolderDoor() {
     queryFn: async () => {
       const res = await resolveBrainPath(wakingRoot)
       if (res.resolved) {
-        void queryClient.invalidateQueries({ queryKey: ['meta-overview'] })
+        void queryClient.invalidateQueries({ queryKey: ['meta-projects'] })
       }
       return res
     },
@@ -117,7 +120,7 @@ function FolderDoor() {
     try {
       const res = await registerBrainFolder(root)
       const name = res.project.projectRoot.split(/[/\\]/).filter(Boolean).pop() ?? root
-      void queryClient.invalidateQueries({ queryKey: ['meta-overview'] })
+      void queryClient.invalidateQueries({ queryKey: ['meta-projects'] })
       if (res.project.status === 'running') {
         setPhase({ step: 'awake', name })
       } else {

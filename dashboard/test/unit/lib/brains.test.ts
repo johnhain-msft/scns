@@ -1,50 +1,36 @@
 import { describe, it, expect } from 'vitest'
 import {
-  brainsFromOverview,
+  brainsFromProjects,
   brainNames,
   personStatus,
   personUnavailable,
   renderStateLine,
 } from '@/lib/brains'
-import type { MetaGraphOverview } from '@/lib/api'
+import type { MetaProjectsResponse } from '@/lib/api'
 
-const overview: MetaGraphOverview = {
+const projects: MetaProjectsResponse = {
   available: true,
-  nodes: [
+  projects: [
     {
-      nodeId: 'project:recipes-ab12cd34',
-      kind: 'project',
       projectId: 'recipes-ab12cd34',
-      label: 'recipes-ab12cd34',
-      content: 'root=/Users/someone/Documents/recipes status=running',
+      projectRoot: '/Users/someone/Documents/recipes',
+      status: 'running',
+      boundPort: 3460,
+      lastSeenAt: '2026-12-06 12:00:00',
     },
     {
-      nodeId: 'broker:recipes-ab12cd34',
-      kind: 'broker',
-      projectId: 'recipes-ab12cd34',
-      label: 'recipes-ab12cd34 broker',
-      content: 'status=running port=3460',
-    },
-    {
-      nodeId: 'project:trips-99aabbcc',
-      kind: 'project',
       projectId: 'trips-99aabbcc',
-      label: 'trips-99aabbcc',
-      content: 'root=/Users/someone/trips status=stopped',
-    },
-    {
-      nodeId: 'broker:global',
-      kind: 'broker',
-      projectId: null,
-      label: 'global broker (singleton)',
-      content: null,
+      projectRoot: '/Users/someone/trips',
+      status: 'stopped',
+      boundPort: null,
+      lastSeenAt: null,
     },
   ],
 }
 
-describe('brainsFromOverview', () => {
-  it('lists only project nodes, named by folder, with root and status parsed', () => {
-    const brains = brainsFromOverview(overview)
+describe('brainsFromProjects', () => {
+  it('lists the live registry rows, named by folder', () => {
+    const brains = brainsFromProjects(projects)
     expect(brains).toHaveLength(2)
     expect(brains[0]).toEqual({
       projectId: 'recipes-ab12cd34',
@@ -56,16 +42,16 @@ describe('brainsFromOverview', () => {
     expect(brains[1].status).toBe('stopped')
   })
 
-  it('parses a root containing spaces', () => {
-    const brains = brainsFromOverview({
+  it('names a root containing spaces by its folder', () => {
+    const brains = brainsFromProjects({
       available: true,
-      nodes: [
+      projects: [
         {
-          nodeId: 'project:p-00000000',
-          kind: 'project',
           projectId: 'p-00000000',
-          label: 'p-00000000',
-          content: 'root=/Users/someone/My Great Novel status=registered',
+          projectRoot: '/Users/someone/My Great Novel',
+          status: 'registered',
+          boundPort: null,
+          lastSeenAt: null,
         },
       ],
     })
@@ -74,36 +60,31 @@ describe('brainsFromOverview', () => {
     expect(brains[0].status).toBe('registered')
   })
 
-  it('falls back to a humanized project id when content does not parse', () => {
-    const brains = brainsFromOverview({
+  it('falls back to a humanized project id for a degenerate root', () => {
+    const brains = brainsFromProjects({
       available: true,
-      nodes: [
+      projects: [
         {
-          nodeId: 'project:novel-12345678',
-          kind: 'project',
           projectId: 'novel-12345678',
-          label: 'novel-12345678',
-          content: null,
+          projectRoot: '/',
+          status: 'registered',
+          boundPort: null,
+          lastSeenAt: null,
         },
       ],
     })
-    expect(brains[0]).toEqual({
-      projectId: 'novel-12345678',
-      root: null,
-      status: null,
-      name: 'novel',
-    })
+    expect(brains[0].name).toBe('novel')
   })
 
-  it('handles an empty overview', () => {
-    expect(brainsFromOverview({ available: true, nodes: [] })).toEqual([])
-    expect(brainsFromOverview({ available: false, reason: 'no-meta-registry' })).toEqual([])
+  it('handles an empty or unavailable list', () => {
+    expect(brainsFromProjects({ available: true, projects: [] })).toEqual([])
+    expect(brainsFromProjects({ available: false, reason: 'no-meta-registry' })).toEqual([])
   })
 })
 
 describe('brainNames', () => {
   it('maps project ids to person names', () => {
-    const names = brainNames(brainsFromOverview(overview))
+    const names = brainNames(brainsFromProjects(projects))
     expect(names.get('recipes-ab12cd34')).toBe('recipes')
     expect(names.get('trips-99aabbcc')).toBe('trips')
   })

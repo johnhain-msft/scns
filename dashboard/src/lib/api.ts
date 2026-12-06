@@ -714,6 +714,26 @@ export function registerBrainFolder(root: string): Promise<RegisterBrainResponse
   })
 }
 
+export interface MetaProjectEntry {
+  readonly projectId: string
+  readonly projectRoot: string
+  readonly status: string
+  readonly boundPort: number | null
+  readonly lastSeenAt: string | null
+}
+
+export interface MetaProjectsResponse {
+  readonly available: boolean
+  readonly reason?: string
+  readonly projects?: ReadonlyArray<MetaProjectEntry>
+}
+
+/** The LIVE registry list — unlike the graph overview (a cron-built snapshot
+ *  up to 30 minutes stale), a freshly registered brain is on the next read. */
+export function listBrainProjects(): Promise<MetaProjectsResponse> {
+  return apiFetch<MetaProjectsResponse>('/api/meta/projects')
+}
+
 // ── Events ───────────────────────────────────────────────────
 
 /** @public Dashboard API client — may be used by future dashboard pages. */
