@@ -622,6 +622,98 @@ export async function getOrchestratorOverview(since?: string): Promise<Orchestra
   return apiFetch<OrchestratorOverview>(`/api/orchestrator/overview${qs}`)
 }
 
+// ── Meta graph: ask, overview, resolve, registration ─────────
+// Served by the SINGLETON broker behind SCNS_META_GRAPH=1 — when dark these
+// answer 404 (apiFetch throws ApiError), and the pages translate that into a
+// person sentence. `available: false` bodies are 200s with an explicit reason.
+
+export interface AskHit {
+  readonly filePath: string | null
+  readonly snippet: string
+  readonly score: number | null
+}
+
+export interface AskState {
+  readonly mood: { readonly valence: number; readonly arousal: number }
+  readonly region: string
+  readonly dominantShare: string
+  readonly activeConcepts: ReadonlyArray<string>
+  readonly sessionsFolded: number
+  readonly updatedAtMs: number
+}
+
+export interface AskResponse {
+  readonly available?: boolean
+  readonly reason?: string
+  readonly error?: string
+  readonly question?: string
+  readonly answers?: ReadonlyArray<{ projectId: string; hits: AskHit[] }>
+  readonly global?: { readonly queried: boolean; readonly hits?: AskHit[] }
+  readonly skipped?: ReadonlyArray<{ projectId: string; status: string; reason: string }>
+  readonly state?: AskState | null
+}
+
+export function askBrains(question: string, topK?: number): Promise<AskResponse> {
+  const params = new URLSearchParams({ q: question })
+  if (topK) params.set('top_k', String(topK))
+  return apiFetch<AskResponse>(`/api/meta/graph/ask?${params}`)
+}
+
+export interface MetaGraphNode {
+  readonly nodeId: string
+  readonly kind: string
+  readonly projectId: string | null
+  readonly label: string
+  readonly content: string | null
+  readonly source?: string
+}
+
+export interface MetaGraphOverview {
+  readonly available: boolean
+  readonly reason?: string
+  readonly nodes?: MetaGraphNode[]
+  readonly projects?: ReadonlyArray<{ projectId: string; nodeCount: number }>
+}
+
+export function getMetaGraphOverview(): Promise<MetaGraphOverview> {
+  return apiFetch<MetaGraphOverview>('/api/meta/graph/overview')
+}
+
+export interface MetaResolveResponse {
+  readonly resolved: boolean
+  readonly reason?: string
+  readonly projectId?: string
+  readonly projectRoot?: string
+  readonly boundPort?: number
+  readonly status?: string
+  readonly brokerUrl?: string
+}
+
+export function resolveBrainPath(path: string): Promise<MetaResolveResponse> {
+  const params = new URLSearchParams({ path })
+  return apiFetch<MetaResolveResponse>(`/api/meta/resolve?${params}`)
+}
+
+export interface RegisterBrainResponse {
+  readonly registered: boolean
+  readonly created: boolean
+  readonly project: {
+    readonly projectId: string
+    readonly projectRoot: string
+    readonly status: string
+    readonly [key: string]: unknown
+  }
+}
+
+/** The body field is `root` on purpose — never `cwd`/`working_dir`, which the
+ *  broker's write guard reads as a working-directory claim. */
+export function registerBrainFolder(root: string): Promise<RegisterBrainResponse> {
+  return apiFetch<RegisterBrainResponse>('/api/meta/projects', {
+    method: 'POST',
+    body: JSON.stringify({ root }),
+  })
+}
+
 // ── Events ───────────────────────────────────────────────────
 
 /** @public Dashboard API client — may be used by future dashboard pages. */
