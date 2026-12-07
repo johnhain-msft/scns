@@ -18,6 +18,7 @@ import {
   OtelTracesQuerySchema,
   OtelTimeseriesQuerySchema,
   ExtensionContextSchema,
+  MemoryRememberSchema,
   MemoryStoreSchema,
   CreateNegativeMemorySchema,
   HeuristicNegativeMemorySchema,
@@ -25,6 +26,7 @@ import {
   NegativeMemorySearchSchema,
 } from '../schemas.js'
 import { SuggestionInputSchema, SuggestionSchema } from '../../suggest/types.js'
+import { deriveRememberKey } from '../../memory/remember.js'
 import { randomUUID } from 'node:crypto'
 import { ZodError } from 'zod'
 import {
@@ -888,6 +890,38 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
       const key = parsed.data.key.endsWith('.md') ? parsed.data.key : `${parsed.data.key}.md`
       const result = await deps.memoryStore.store(key, parsed.data.value)
       res.json(result)
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  // ── "Remember this" — the explicit human memory verb ───────────
+  //
+  // A person tells THIS brain to keep something (W4 verb (b), 2026-12-07). The write lands on
+  // the broker that OWNS the memory — the simple surfaces post straight to the owning child (or
+  // here, for the shared brain); the meta layer coordinates reads and never forwards a write.
+  // The standing write-guard already covers it: an operator surface (dashboard/CLI) carries no
+  // cwd claim and passes; a foreign-cwd claim is refused like any other write. The server
+  // derives the key so every kept note lands under `remember/` — path-as-provenance marking it
+  // human-explicit, the one memory class that needs no harvest — and the person's words are
+  // stored VERBATIM (no header line to pollute retrieval snippets).
+
+  app.post('/api/memory/remember', async (req: Request, res: Response, next) => {
+    try {
+      if (!deps.memoryStore) {
+        res.status(503).json({ error: 'Memory store not initialized', stored: false })
+        return
+      }
+      const parsed = MemoryRememberSchema.safeParse(req.body)
+      if (!parsed.success) {
+        res
+          .status(400)
+          .json({ error: parsed.error.issues[0]?.message ?? 'Invalid request', stored: false })
+        return
+      }
+      const key = deriveRememberKey(parsed.data.text, new Date())
+      const result = await deps.memoryStore.store(key, parsed.data.text)
+      res.json({ ...result, rememberedAs: key })
     } catch (err) {
       next(err)
     }

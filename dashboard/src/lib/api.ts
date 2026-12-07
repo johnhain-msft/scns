@@ -11,12 +11,12 @@ export class ApiError extends Error {
   }
 }
 
-async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
+async function apiFetchAt<T>(base: string, path: string, options?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(AUTH_TOKEN ? { Authorization: `Bearer ${AUTH_TOKEN}` } : {}),
   }
-  const res = await fetch(`${BROKER_URL}${path}`, {
+  const res = await fetch(`${base}${path}`, {
     ...options,
     headers: { ...headers, ...(options?.headers as Record<string, string>) },
     cache: 'no-store',
@@ -25,6 +25,23 @@ async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
     throw new ApiError(res.status, await res.text())
   }
   return res.json() as Promise<T>
+}
+
+function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
+  return apiFetchAt<T>(BROKER_URL, path, options)
+}
+
+/**
+ * The broker that OWNS a brain's memory: the shared brain is the main broker itself; a child
+ * brain answers on its own port of the same host. Writes (the "remember this" verb) go straight
+ * to the owner — the meta layer coordinates reads and never forwards a write.
+ */
+export function brainBrokerUrl(boundPort: number | null): string {
+  if (boundPort === null) return BROKER_URL
+  const url = new URL(BROKER_URL)
+  url.port = String(boundPort)
+  // origin drops any path suffix — broker URLs are origin-only by construction.
+  return url.origin
 }
 
 // ── Types matching actual backend contracts ──────────────────
@@ -732,6 +749,23 @@ export interface MetaProjectsResponse {
  *  up to 30 minutes stale), a freshly registered brain is on the next read. */
 export function listBrainProjects(): Promise<MetaProjectsResponse> {
   return apiFetch<MetaProjectsResponse>('/api/meta/projects')
+}
+
+export interface RememberResponse {
+  readonly stored: boolean
+  readonly key?: string
+  /** The vault path the note was kept under (remember/<date>-<slug>-….md). */
+  readonly rememberedAs?: string
+  readonly error?: string
+}
+
+/** The "remember this" verb — an explicit, visible memory write, posted straight to the broker
+ *  that owns the brain (see brainBrokerUrl). */
+export function rememberOnBrain(brokerUrl: string, text: string): Promise<RememberResponse> {
+  return apiFetchAt<RememberResponse>(brokerUrl, '/api/memory/remember', {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  })
 }
 
 // ── Events ───────────────────────────────────────────────────
