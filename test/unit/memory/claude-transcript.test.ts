@@ -156,7 +156,10 @@ describe('createClaudeSessionTranscript', () => {
   }
 
   it('resolves the default dir under HOME and honors the env override', () => {
-    expect(resolveClaudeProjectsDir({ HOME: '/home/u' })).toBe('/home/u/.claude/projects')
+    // join(): the resolver builds the path with the native separator (win32-safe assertion).
+    expect(resolveClaudeProjectsDir({ HOME: '/home/u' })).toBe(
+      join('/home/u', '.claude', 'projects'),
+    )
     expect(resolveClaudeProjectsDir({ [CLAUDE_PROJECTS_DIR_ENV]: '/x/projects' })).toBe(
       '/x/projects',
     )
