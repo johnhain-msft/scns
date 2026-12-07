@@ -203,6 +203,14 @@ export function buildChildSpawnSpec(input: ChildSpawnSpecInput): ChildSpawnSpec 
     // agents' session-hooks).
     OBSERVE_ACTIVE_APP_ENABLED: 'false',
     OBSERVE_SESSION_STORE_ENABLED: 'false',
+    // Failure-memory recall is part of the child posture (John's decision,
+    // 2026-12-07): a per-project brain must consult its OWN negative memory on
+    // tool failures, same as the singleton. Set here in code — not in the
+    // launchd plist — so the posture is visible in the repo and pinned by unit
+    // test rather than depending on host configuration. RECALL only: ASK and
+    // the other broker channels stay off for children unless explicitly
+    // enabled per-project.
+    SCNS_AFFECT_RECALL: '1',
     // WI-6: the supervisor owns port assignment. A child that hits
     // EADDRINUSE must FAIL (supervisor reallocates) — never kill whatever
     // process holds the port to take it.
