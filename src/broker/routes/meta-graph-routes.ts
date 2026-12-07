@@ -57,6 +57,17 @@ export interface MetaGraphRouteDeps {
   readonly brokerDb?: Database.Database
   /** Vault path for affect_concepts; defaults to the global vault. */
   readonly vaultDbPath?: string
+  /**
+   * W5 — the singleton's own event log, for the flag-gated ask-exchange
+   * affect input the GLOBAL brain folds when its own vault answers an ask
+   * (SCNS_AFFECT_ASK_CHANNEL=1). Owning-broker folding only: the fan-out
+   * portion of the ask route never emits — children fold their own
+   * ask-events at their own search seam, and the meta layer never writes
+   * on anyone's behalf.
+   */
+  readonly eventLog?: {
+    affectInput(sessionId: string | null, data: Record<string, unknown>): unknown
+  }
 }
 
 interface AskAnswer {
@@ -203,6 +214,23 @@ export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRou
         }
       } catch (err) {
         log.debug({ err }, 'global self-search failed during ask')
+      }
+    }
+
+    // W5 — the GLOBAL brain answered this ask with its own vault: flag on,
+    // that answering (never the fan-out above) folds one ask-exchange into
+    // ITS mood. This in-process self-search bypasses /api/memory/search, so
+    // the emit lives here; children already fold theirs at their own seam.
+    // KNOWN SELF-REFERENCE, accepted by the operator (2026-12-07): with the
+    // flag on, the state digest returned below already carries the influence
+    // of previous asks — the ask channel is a self-shaping input by intent.
+    // The digest stays an honest DESCRIPTION of state, including the state
+    // asks created; it never performs.
+    if (globalHits !== null && process.env['SCNS_AFFECT_ASK_CHANNEL'] === '1' && deps.eventLog) {
+      try {
+        deps.eventLog.affectInput(null, { kind: 'ask-exchange', surface: 'ask-self' })
+      } catch {
+        /* an affect emission must never break an answer */
       }
     }
 

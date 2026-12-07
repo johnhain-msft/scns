@@ -58,8 +58,8 @@ export interface EventLog {
   taskResultIndexed(sessionId: string | null, data: Record<string, unknown>): Event
   hookReceived(sessionId: string | null, data: Record<string, unknown>): Event
   /** #112 — a structural affect input ({kind: 'novelty' | 'context-pressure'
-   *  | 'settled-outcome', ...}) emitted by the subsystem that computed it.
-   *  Only the affect-state service's fold consumes these. */
+   *  | 'settled-outcome' | 'ask-exchange', ...}) emitted by the subsystem
+   *  that computed it. Only the affect-state service's fold consumes these. */
   affectInput(sessionId: string | null, data: Record<string, unknown>): Event
   qualityCheckCompleted(sessionId: string | null, data: Record<string, unknown>): Event
   sessionHandoffCreated(sessionId: string | null, data: Record<string, unknown>): Event

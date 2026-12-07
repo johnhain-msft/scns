@@ -804,6 +804,18 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
 
   // ── Memory Routes ─────────────────────────────────────────────
 
+  // W5 — the ask channel itself feeds affect, dark behind
+  // SCNS_AFFECT_ASK_CHANNEL (default OFF everywhere, children included;
+  // it arrives only by the operator's deliberate flip — never set by
+  // buildChildSpawnSpec, pinned by test). Flag on, the broker folds ONE
+  // ask-exchange affect input per ask it ANSWERS on its own search
+  // surface — this route is that surface for both a dashboard search and
+  // the meta ask fan-out reaching a child. Mood only: no experience rows,
+  // no memory writes, no recall consults ride this path. The emit is
+  // session-less by construction (these requests carry no session id), so
+  // the fold moves only the repository mood.
+  const askChannelEnabled = (): boolean => process.env['SCNS_AFFECT_ASK_CHANNEL'] === '1'
+
   app.get('/api/memory/search', async (req: Request, res: Response, next) => {
     try {
       if (!deps.memorySearch) {
@@ -827,6 +839,17 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
         topK,
         skipExperience ? { skipExperience: true } : undefined,
       )
+      // W5 — this broker answered an ask (empty queries are not asks).
+      // Emitted AFTER the search succeeded, guarded both ways: the flag
+      // keeps the dark baseline at literally zero events, and an emission
+      // failure must never break the answer.
+      if (askChannelEnabled() && q.trim() !== '') {
+        try {
+          eventLog.affectInput(null, { kind: 'ask-exchange', surface: 'memory-search' })
+        } catch {
+          /* an affect emission must never break an answer */
+        }
+      }
       // T024 [US2]: the live adapter returns { results, experienceId } so the human verdict can bind
       // per-attempt; a legacy array-shaped adapter is wrapped unchanged.
       const shaped =

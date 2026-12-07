@@ -153,6 +153,33 @@ export interface SettledOutcomeNotice {
   readonly answerSource: string | null
 }
 
+/**
+ * #112 — the ONE mapping from a settle notice to the `affect_input` emission
+ * the broker logs (cli.ts wires `onSettle` through this). Pure so the bridge
+ * is pinnable: every settle path funnels through {@link settleHumanOutcome},
+ * and this function decides what the affect fold will see — including the
+ * feedback verb's `human-feedback:<context>` provenance riding as `source`.
+ * A conversation key that is path-shaped (a cwd fallback) is not a hook
+ * session id, so it maps session-less — the fold then moves only the
+ * repository mood.
+ */
+export function settleNoticeToAffectInput(notice: SettledOutcomeNotice): {
+  sessionId: string | null
+  payload: Record<string, unknown>
+} {
+  const conv = notice.conversationId
+  const isSessionKey = conv !== null && !conv.includes('/') && !conv.includes('\\')
+  return {
+    sessionId: isSessionKey ? conv : null,
+    payload: {
+      kind: 'settled-outcome',
+      value: notice.value,
+      experienceId: notice.experienceId,
+      ...(notice.answerSource ? { source: notice.answerSource } : {}),
+    },
+  }
+}
+
 export interface ExperienceStore {
   readonly db: Database.Database
   /**

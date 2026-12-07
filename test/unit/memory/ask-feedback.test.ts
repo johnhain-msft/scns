@@ -12,7 +12,10 @@
  */
 import { describe, expect, it } from 'vitest'
 import { recordAskFeedback } from '../../../src/memory/ask-feedback.js'
-import { openExperienceStore } from '../../../src/memory/experience-store.js'
+import {
+  openExperienceStore,
+  settleNoticeToAffectInput,
+} from '../../../src/memory/experience-store.js'
 
 const BASE = {
   question: 'what temperature does the oven actually run at',
@@ -82,6 +85,31 @@ describe('recordAskFeedback', () => {
     expect(settles).toEqual([
       { value: 0.2, answerSource: 'human-feedback:mid-deploy — not what I needed' },
     ])
+    store.close()
+  })
+
+  it('W5 pin: the broker bridge turns the feedback settle into a settled-outcome affect input carrying the human-feedback provenance', () => {
+    // The exact wiring cli.ts installs: onSettle → settleNoticeToAffectInput
+    // → eventLog.affectInput. Pinned here end to end minus the one-line
+    // event write, so the feedback-carried affect path cannot silently
+    // regress.
+    const store = openExperienceStore(':memory:')
+    const emitted: Array<{ sessionId: string | null; payload: Record<string, unknown> }> = []
+    store.onSettle = (notice) => emitted.push(settleNoticeToAffectInput(notice))
+    const result = recordAskFeedback(store, {
+      ...BASE,
+      outcome: 0.8,
+      context: 'prepping the talk — close enough to use',
+    })!
+    expect(emitted).toHaveLength(1)
+    // Feedback rows carry no hook session id — the fold moves repo mood only.
+    expect(emitted[0]!.sessionId).toBeNull()
+    expect(emitted[0]!.payload).toEqual({
+      kind: 'settled-outcome',
+      value: 0.8,
+      experienceId: result.experienceId,
+      source: 'human-feedback:prepping the talk — close enough to use',
+    })
     store.close()
   })
 
