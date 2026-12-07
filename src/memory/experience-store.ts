@@ -726,13 +726,16 @@ export function clearFollowupRefusal(store: ExperienceStore, experienceId: numbe
 /** Why the human harvest can never label a row. Granular on purpose — a future producer unseals by
  *  reason, never wholesale: `no-transcript` rows become labellable the day a second CLI's transcript
  *  oracle lands; `machine-authored-prior` rows the day a machine-outcome signal exists. */
-export type SettleTerminalReason =
-  | 'undelivered'
-  | 'empty-prompt'
-  | 'machine-authored-prior'
-  | 'no-transcript'
-  | 'not-in-transcript'
-  | 'no-next-turn'
+export const SETTLE_TERMINAL_REASONS = [
+  'undelivered',
+  'empty-prompt',
+  'machine-authored-prior',
+  'no-transcript',
+  'not-in-transcript',
+  'no-next-turn',
+] as const
+
+export type SettleTerminalReason = (typeof SETTLE_TERMINAL_REASONS)[number]
 
 /** Record that the human harvest can never label this row. First mark wins; idempotent. Returns
  *  true only when THIS call created the mark, so the sweep's `terminalMarked` counts new seals
@@ -789,6 +792,19 @@ export function clearSettleTerminal(store: ExperienceStore, experienceId: number
   } catch {
     /* best-effort — a stale mark on a settled row is accounting noise, not a correctness problem */
   }
+}
+
+/** Operator unseal: drop EVERY terminal mark carrying the given reason, so the sweep re-derives
+ *  those rows honestly on its next walk. This is the by-reason granularity the marks were designed
+ *  for — e.g. `no-transcript` rows become labellable the day a second CLI's transcript oracle
+ *  lands, while every other reason stays sealed. Returns the number of marks dropped. Unlike the
+ *  harvest-path helpers this THROWS on storage errors: it runs from an operator command where a
+ *  silent zero would read as "nothing to unseal". */
+export function unsealSettleTerminalByReason(
+  store: ExperienceStore,
+  reason: SettleTerminalReason,
+): number {
+  return store.db.prepare(`DELETE FROM settle_terminal WHERE reason = ?`).run(reason).changes
 }
 
 /** Was this pair EVER refused? Distinguishes a retried read from a first read for the sweep's

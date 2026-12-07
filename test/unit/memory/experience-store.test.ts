@@ -36,6 +36,8 @@ import {
   isFollowupDeferred,
   clearFollowupRefusal,
   markSettleTerminal,
+  SETTLE_TERMINAL_REASONS,
+  unsealSettleTerminalByReason,
   settleTerminalReason,
   annotateAffectState,
   FOLLOWUP_REFUSAL_BACKOFF_BASE_MS,
@@ -1559,6 +1561,46 @@ describe('#147 — markSettleTerminal / settleTerminalReason / clear-on-settle',
     // …and the derived "never labellable" verdict does not outlive the label that disproved it.
     expect(settleTerminalReason(store, id)).toBeNull()
     store.close()
+  })
+
+  // The by-reason granularity exists precisely for "the day a second oracle lands" — unsealing
+  // `no-transcript` must never loosen any other seal.
+  it('unsealSettleTerminalByReason drops exactly the given reason and reports the count', () => {
+    const store = openExperienceStore(':memory:')
+    const a = mkRow(store, 'conv-a')
+    const b = mkRow(store, 'conv-b')
+    const c = mkRow(store, 'conv-c')
+    markSettleTerminal(store, {
+      experienceId: a,
+      conversationId: 'conv-a',
+      reason: 'no-transcript',
+    })
+    markSettleTerminal(store, {
+      experienceId: b,
+      conversationId: 'conv-b',
+      reason: 'no-transcript',
+    })
+    markSettleTerminal(store, { experienceId: c, conversationId: 'conv-c', reason: 'undelivered' })
+    expect(unsealSettleTerminalByReason(store, 'no-transcript')).toBe(2)
+    expect(settleTerminalReason(store, a)).toBeNull()
+    expect(settleTerminalReason(store, b)).toBeNull()
+    expect(settleTerminalReason(store, c)).toBe('undelivered')
+    // Idempotent: a second unseal has nothing left to drop.
+    expect(unsealSettleTerminalByReason(store, 'no-transcript')).toBe(0)
+    store.close()
+  })
+
+  it('SETTLE_TERMINAL_REASONS enumerates every reason the classifier can emit', () => {
+    // The CLI validates --reason against this list; a reason added to the type but not the list
+    // would be impossible to unseal.
+    expect(SETTLE_TERMINAL_REASONS).toEqual([
+      'undelivered',
+      'empty-prompt',
+      'machine-authored-prior',
+      'no-transcript',
+      'not-in-transcript',
+      'no-next-turn',
+    ])
   })
 })
 
