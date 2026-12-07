@@ -657,6 +657,8 @@ export interface AskState {
   readonly activeConcepts: ReadonlyArray<string>
   readonly sessionsFolded: number
   readonly updatedAtMs: number
+  /** Present on brokers that report their fold version with the digest. */
+  readonly foldVersion?: number
 }
 
 export interface AskResponse {
@@ -765,6 +767,42 @@ export function rememberOnBrain(brokerUrl: string, text: string): Promise<Rememb
   return apiFetchAt<RememberResponse>(brokerUrl, '/api/memory/remember', {
     method: 'POST',
     body: JSON.stringify({ text }),
+  })
+}
+
+export interface AskFeedbackPayload {
+  readonly question: string
+  readonly answer: string
+  readonly answeredBy: string
+  /** [0,1] on the engine's 6-pt gradient. */
+  readonly outcome: number
+  /** The person's words on how it landed in THIS situation — required, never a bare verdict. */
+  readonly context: string
+  readonly askedAt?: string
+  readonly affect?: {
+    readonly valence: number
+    readonly arousal: number
+    readonly capturedAtMs: number
+    readonly foldVersion: number
+  }
+}
+
+export interface AskFeedbackResponse {
+  readonly recorded: boolean
+  readonly experienceId?: number
+  readonly settled?: boolean
+  readonly error?: string
+}
+
+/** The ask feedback verb — an explicit outcome-in-context, posted straight to the broker that
+ *  owns the answering brain (per-answer: fan-out answers get per-brain feedback). */
+export function sendAskFeedback(
+  brokerUrl: string,
+  payload: AskFeedbackPayload,
+): Promise<AskFeedbackResponse> {
+  return apiFetchAt<AskFeedbackResponse>(brokerUrl, '/api/experience/feedback', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   })
 }
 

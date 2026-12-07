@@ -8,8 +8,16 @@
  */
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { askBrains, listBrainProjects, ApiError, type AskResponse, type AskHit } from '@/lib/api'
+import {
+  askBrains,
+  brainBrokerUrl,
+  listBrainProjects,
+  ApiError,
+  type AskResponse,
+  type AskHit,
+} from '@/lib/api'
 import { brainsFromProjects, brainNames, personUnavailable, renderStateLine } from '@/lib/brains'
+import { AskFeedback } from '@/components/ask-feedback'
 
 interface Exchange {
   readonly id: number
@@ -17,6 +25,8 @@ interface Exchange {
   readonly response: AskResponse | null
   readonly errorText: string | null
   readonly pending: boolean
+  /** When the answer arrived — the exchange moment the feedback verb reconstructs. */
+  readonly receivedAt: string | null
 }
 
 const questionStyle = {
@@ -62,7 +72,20 @@ function Hits({ hits }: { hits: readonly AskHit[] }) {
   )
 }
 
-function Answer({ exchange, names }: { exchange: Exchange; names: Map<string, string> }) {
+/** The answer as the person saw it — mirrors the Hits rendering. */
+function renderedAnswer(hits: readonly AskHit[]): string {
+  return hits.map((h) => h.snippet.replace(/\s+/g, ' ').trim().slice(0, 240)).join('\n')
+}
+
+function Answer({
+  exchange,
+  names,
+  ports,
+}: {
+  exchange: Exchange
+  names: Map<string, string>
+  ports: Map<string, number | null>
+}) {
   if (exchange.pending) {
     return <div style={answerStyle}>Thinking…</div>
   }
@@ -87,6 +110,7 @@ function Answer({ exchange, names }: { exchange: Exchange; names: Map<string, st
   const globalHits = res.global?.queried ? (res.global.hits ?? []) : []
   const nothing = answering.length === 0 && globalHits.length === 0
   const nameOf = (projectId: string): string => names.get(projectId) ?? projectId
+  const askedAt = exchange.receivedAt ?? ''
 
   return (
     <div style={answerStyle}>
@@ -101,12 +125,30 @@ function Answer({ exchange, names }: { exchange: Exchange; names: Map<string, st
             the {nameOf(answer.projectId)} brain says:
           </strong>
           <Hits hits={answer.hits} />
+          <AskFeedback
+            question={exchange.question}
+            answeredBy={answer.projectId}
+            brainName={nameOf(answer.projectId)}
+            answerText={renderedAnswer(answer.hits)}
+            brokerUrl={brainBrokerUrl(ports.get(answer.projectId) ?? null)}
+            state={res.state}
+            askedAt={askedAt}
+          />
         </div>
       ))}
       {globalHits.length > 0 && (
         <div>
           <strong style={{ fontSize: '0.85rem' }}>the shared brain says:</strong>
           <Hits hits={globalHits} />
+          <AskFeedback
+            question={exchange.question}
+            answeredBy="global"
+            brainName="shared"
+            answerText={renderedAnswer(globalHits)}
+            brokerUrl={brainBrokerUrl(null)}
+            state={res.state}
+            askedAt={askedAt}
+          />
         </div>
       )}
       {nothing && <p style={{ margin: 0 }}>No brain had anything for that question.</p>}
@@ -130,6 +172,11 @@ export function AskChat() {
   const names = projects.data
     ? brainNames(brainsFromProjects(projects.data))
     : new Map<string, string>()
+  // The owning broker per brain — feedback posts straight to the owner, never through the meta
+  // layer (it coordinates reads and never forwards a write).
+  const ports = new Map<string, number | null>(
+    (projects.data?.projects ?? []).map((p) => [p.projectId, p.boundPort]),
+  )
 
   const pending = exchanges.some((e) => e.pending)
 
@@ -141,7 +188,7 @@ export function AskChat() {
     const id = exchanges.length
     setExchanges((prev) => [
       ...prev,
-      { id, question: q, response: null, errorText: null, pending: true },
+      { id, question: q, response: null, errorText: null, pending: true, receivedAt: null },
     ])
     let response: AskResponse | null = null
     let errorText: string | null = null
@@ -150,8 +197,11 @@ export function AskChat() {
     } catch (err) {
       errorText = err instanceof ApiError ? `${err.status}: ${err.body}` : String(err)
     }
+    const receivedAt = new Date().toISOString()
     setExchanges((prev) =>
-      prev.map((ex) => (ex.id === id ? { ...ex, response, errorText, pending: false } : ex)),
+      prev.map((ex) =>
+        ex.id === id ? { ...ex, response, errorText, pending: false, receivedAt } : ex,
+      ),
     )
   }
 
@@ -165,7 +215,7 @@ export function AskChat() {
         {exchanges.map((ex) => (
           <div key={ex.id} style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
             <div style={questionStyle}>{ex.question}</div>
-            <Answer exchange={ex} names={names} />
+            <Answer exchange={ex} names={names} ports={ports} />
           </div>
         ))}
       </div>
