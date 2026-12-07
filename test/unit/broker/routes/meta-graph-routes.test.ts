@@ -261,6 +261,76 @@ describe('meta coordination graph routes (GET /api/meta/graph/*)', () => {
     expect(calls[0]!.opts).toEqual({ skipExperience: true })
   })
 
+  // ── W5 — ask-channel affect: owning-broker folds, the fan-out never ──
+
+  describe('ask-exchange affect emit (dark behind SCNS_AFFECT_ASK_CHANNEL)', () => {
+    const askFlagBefore = process.env['SCNS_AFFECT_ASK_CHANNEL']
+    afterEach(() => {
+      if (askFlagBefore === undefined) delete process.env['SCNS_AFFECT_ASK_CHANNEL']
+      else process.env['SCNS_AFFECT_ASK_CHANNEL'] = askFlagBefore
+    })
+
+    const askEvents = () =>
+      db
+        .prepare("SELECT session_id, payload FROM events WHERE event_type = 'affect_input'")
+        .all() as Array<{ session_id: string | null; payload: string }>
+
+    const wireGlobalSearch = () =>
+      broker.setDashboardDeps({
+        memorySearch: {
+          search: async () => ({
+            results: [{ chunkId: 1, filePath: 'lessons/global.md', content: 'global knowledge' }],
+          }),
+        },
+      })
+
+    it('NEGATIVE CONTROL: flag off (default) ⇒ a fully answered ask emits NOTHING', async () => {
+      delete process.env['SCNS_AFFECT_ASK_CHANNEL']
+      seedRegistry(null)
+      wireGlobalSearch()
+      await request(server, '/api/meta/graph/ask?q=anything')
+      expect(askEvents()).toEqual([])
+    })
+
+    it('flag on ⇒ exactly ONE session-less event — the global brain answering, not the fan-out', async () => {
+      process.env['SCNS_AFFECT_ASK_CHANNEL'] = '1'
+      const child = await startRecorderChild()
+      try {
+        seedRegistry(child.port)
+        wireGlobalSearch()
+        const res = await request(server, '/api/meta/graph/ask?q=anything')
+        expect(res.status).toBe(200)
+        expect((res.body.answers as unknown[]).length).toBe(1) // the child answered too
+        const events = askEvents()
+        // One event, not two: the child folds its own ask-event in its own
+        // process at its own seam — the meta layer never emits on its behalf.
+        expect(events).toHaveLength(1)
+        expect(events[0]!.session_id).toBeNull()
+        const payload = JSON.parse(events[0]!.payload) as Record<string, unknown>
+        expect(payload['kind']).toBe('ask-exchange')
+        expect(payload['surface']).toBe('ask-self')
+      } finally {
+        await new Promise<void>((resolve) => child.server.close(() => resolve()))
+      }
+    })
+
+    it('flag on but the global brain did not answer (no self-search wired) ⇒ zero events', async () => {
+      process.env['SCNS_AFFECT_ASK_CHANNEL'] = '1'
+      const child = await startRecorderChild()
+      try {
+        seedRegistry(child.port)
+        const res = await request(server, '/api/meta/graph/ask?q=anything')
+        expect(res.status).toBe(200)
+        // Children answered through the fan-out, yet this broker's log stays
+        // empty — the pin that the meta route itself never emits.
+        expect((res.body.answers as unknown[]).length).toBe(1)
+        expect(askEvents()).toEqual([])
+      } finally {
+        await new Promise<void>((resolve) => child.server.close(() => resolve()))
+      }
+    })
+  })
+
   it('a full overview + project + ask cycle sends ZERO non-GET requests to the child', async () => {
     const child = await startRecorderChild()
     try {

@@ -77,10 +77,13 @@ describe('buildChildSpawnSpec', () => {
     // Child posture decision (2026-12-07): a per-project brain consults its own
     // negative memory on tool failures, same as the singleton. Pinned in code
     // (not the launchd plist) so the posture survives host reconfiguration.
-    // RECALL only — ASK must NOT ride along for children.
+    // RECALL only — ASK must NOT ride along for children, and neither does the
+    // W5 ask channel: SCNS_AFFECT_ASK_CHANNEL ships dark everywhere and is the
+    // operator's deliberate flip, never part of the default child posture.
     const spec = buildChildSpawnSpec(base)
     expect(spec.env.SCNS_AFFECT_RECALL).toBe('1')
     expect(spec.env.SCNS_AFFECT_ASK).toBeUndefined()
+    expect(spec.env.SCNS_AFFECT_ASK_CHANNEL).toBeUndefined()
   })
 
   it('includes the auto-approve threshold env only when configured', () => {

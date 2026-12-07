@@ -40,6 +40,7 @@ import {
   unsealSettleTerminalByReason,
   settleTerminalReason,
   annotateAffectState,
+  settleNoticeToAffectInput,
   FOLLOWUP_REFUSAL_BACKOFF_BASE_MS,
   FOLLOWUP_REFUSAL_BACKOFF_CAP_MS,
   type ExperienceStore,
@@ -257,6 +258,53 @@ describe('settleRetrievalExperience', () => {
     logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [1] })
     expect(() => settleRetrievalExperience(store, -1, { judgeScore: 1 })).not.toThrow()
     expect(rows(store)[0]!.judge_score).toBeNull() // untouched
+  })
+})
+
+// ── #112 bridge — the ONE settle-notice → affect_input mapping (cli.ts wires onSettle through it) ──
+describe('settleNoticeToAffectInput', () => {
+  it('a hook session key rides as the session id; the payload is the settled outcome', () => {
+    const out = settleNoticeToAffectInput({
+      experienceId: 7,
+      value: 0.8,
+      conversationId: 'session-abc123',
+      answerSource: 'followup:verbatim-re-ask',
+    })
+    expect(out.sessionId).toBe('session-abc123')
+    expect(out.payload).toEqual({
+      kind: 'settled-outcome',
+      value: 0.8,
+      experienceId: 7,
+      source: 'followup:verbatim-re-ask',
+    })
+  })
+
+  it('a path-shaped conversation key (cwd fallback) maps session-less — repo mood only', () => {
+    expect(
+      settleNoticeToAffectInput({
+        experienceId: 1,
+        value: 0.2,
+        conversationId: '/Users/j/Coding_Projects/atlas',
+        answerSource: null,
+      }).sessionId,
+    ).toBeNull()
+    expect(
+      settleNoticeToAffectInput({
+        experienceId: 2,
+        value: 0.2,
+        conversationId: 'C:\\Users\\j\\atlas',
+        answerSource: null,
+      }).sessionId,
+    ).toBeNull()
+    const noConv = settleNoticeToAffectInput({
+      experienceId: 3,
+      value: 1.0,
+      conversationId: null,
+      answerSource: null,
+    })
+    expect(noConv.sessionId).toBeNull()
+    // No source field minted when the settle carried no provenance.
+    expect('source' in noConv.payload).toBe(false)
   })
 })
 

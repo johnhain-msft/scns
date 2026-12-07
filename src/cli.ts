@@ -637,6 +637,7 @@ program
       countExplorations24h,
       countSettledByArm,
       annotateAffectState,
+      settleNoticeToAffectInput,
     } = await import('./memory/experience-store.js')
     // W4 verb (a) — the ask feedback verb: creates AND settles the experience row in one explicit
     // human action (no feedback ⇒ the ask surface stays zero-write).
@@ -785,20 +786,15 @@ program
         // every settle path funnels through (settleHumanOutcome fires this
         // only when a label actually lands). Unconditional like the #102
         // signal forwarding: the event is observability in the log; only the
-        // SCNS_AFFECT-gated service ever folds it. A conversation key that is
-        // a cwd fallback (path-shaped) is not a hook session id, so those
-        // emit session-less — the fold then moves only the repository mood.
+        // SCNS_AFFECT-gated service ever folds it. The notice→emission
+        // mapping lives in settleNoticeToAffectInput (pure, pinned by test)
+        // so the feedback verb's provenance and the session-less path-shaped
+        // conversation keys cannot silently regress here.
         if (experienceStore) {
           experienceStore.onSettle = (notice) => {
             try {
-              const conv = notice.conversationId
-              const isSessionKey = conv !== null && !conv.includes('/') && !conv.includes('\\')
-              broker.eventLog.affectInput(isSessionKey ? conv : null, {
-                kind: 'settled-outcome',
-                value: notice.value,
-                experienceId: notice.experienceId,
-                ...(notice.answerSource ? { source: notice.answerSource } : {}),
-              })
+              const emission = settleNoticeToAffectInput(notice)
+              broker.eventLog.affectInput(emission.sessionId, emission.payload)
             } catch {
               /* an affect emission must never break a settle */
             }

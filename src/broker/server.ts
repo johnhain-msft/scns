@@ -746,6 +746,9 @@ export function createBrokerServer(
     metaRegistryDbPath,
     getMemorySearch: () => dashboardDeps.memorySearch,
     brokerDb: db,
+    // W5 — lets the global brain fold its flag-gated ask-exchange when its
+    // own vault answers an ask (SCNS_AFFECT_ASK_CHANNEL, dark by default).
+    eventLog,
     ...(options?.metaGraphVaultDbPath ? { vaultDbPath: options.metaGraphVaultDbPath } : {}),
   })
 

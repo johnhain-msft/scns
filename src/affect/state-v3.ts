@@ -59,6 +59,16 @@ const VALENCE_RATE = 0.35
 const AROUSAL_UP_RATE = 0.6
 const AROUSAL_DOWN_RATE = 0.3
 
+/** W5 (ask channel) — what sustained asking converges the mood arousal
+ *  toward: engaged, not frantic. The EMA-toward-set-point form is
+ *  deliberate — a saturating up-only bump would ratchet the mood arousal
+ *  monotonically over months of asks, with nothing to bring it back. */
+export const ASK_AROUSAL_TARGET = 0.4
+/** Half the session-fold mood step — one ask is gentler than one session. */
+export const ASK_MOOD_ALPHA = REPO_MOOD_ALPHA * 0.5
+/** Weight of the (usually throwaway) session-half step for an ask. */
+const ASK_SESSION_WEIGHT = 0.35
+
 /** Analyzer-path cutoff, unchanged from v2 — the fallback detector below
  *  (F3) covers the registers the analyzer scores 0. */
 const CORRECTION_SCORE_CUTOFF = 0.7
@@ -543,7 +553,7 @@ export function foldHookEventV3(
   }
 }
 
-export type AffectInputKindV3 = 'novelty' | 'context-pressure' | 'settled-outcome'
+export type AffectInputKindV3 = 'novelty' | 'context-pressure' | 'settled-outcome' | 'ask-exchange'
 
 export function foldAffectInputV3(
   state: AffectV3,
@@ -602,6 +612,43 @@ export function foldAffectInputV3(
         },
       }
     }
+
+    case 'ask-exchange': {
+      // W5 — the ask channel itself feeds affect (emitted only behind
+      // SCNS_AFFECT_ASK_CHANNEL; this fold just defines what an ask feels
+      // like when one arrives). An ask is user-initiated stimulation:
+      // someone turned to this brain and consulted it. The reading is
+      // AROUSAL-ONLY — valence has no target here because an ask carries
+      // no outcome information at ask time (outcomes arrive later through
+      // the feedback verb's settled-outcome), and grading the exchange by
+      // hit count or anything else is pinned out. Session arousal rises
+      // (never falls — an ask must not read as calming a frantic session);
+      // the mood arousal takes a gentle EMA step toward the stimulation
+      // set-point, which is self-limiting in both directions: sustained
+      // asking converges there instead of ratcheting. Mood valence is
+      // untouched. Asks from the dashboard carry no session id, so the
+      // live emits are session-less and only this repo half persists.
+      const decayed = decayedSessionAffectV3(session, repo, nowMs)
+      const arousalStep =
+        AROUSAL_UP_RATE * ASK_SESSION_WEIGHT * (ASK_AROUSAL_TARGET - decayed.arousal)
+      return {
+        session: {
+          ...session,
+          valence: decayed.valence,
+          arousal: clamp01(decayed.arousal + Math.max(0, arousalStep)),
+          updatedAtMs: Math.max(session.updatedAtMs, sanitizeTime(nowMs)),
+          counts: bumpCounts(session.counts, null),
+        },
+        repo: {
+          ...repo,
+          moodArousal: clamp01(
+            repo.moodArousal + ASK_MOOD_ALPHA * (ASK_AROUSAL_TARGET - repo.moodArousal),
+          ),
+          updatedAtMs: Math.max(repo.updatedAtMs, sanitizeTime(nowMs)),
+        },
+      }
+    }
+
     default:
       return state
   }

@@ -218,6 +218,58 @@ describe('state v3 — the #132 retune', () => {
   })
 })
 
+describe('ask-exchange — the ask channel feeds affect (W5, dark behind SCNS_AFFECT_ASK_CHANNEL)', () => {
+  it('is stimulation, not a grade: arousal rises, valence is untouched on both levels', () => {
+    const s0 = fresh()
+    const next = foldAffectInputV3(s0, { kind: 'ask-exchange', surface: 'memory-search' }, T0 + 1)
+    expect(next.session.arousal).toBeGreaterThan(s0.session.arousal)
+    expect(next.session.valence).toBe(s0.session.valence)
+    expect(next.repo.moodValence).toBe(s0.repo.moodValence)
+    expect(next.repo.moodArousal).toBeGreaterThan(s0.repo.moodArousal)
+    // A new repo object — the session-less persist path depends on it.
+    expect(next.repo).not.toBe(s0.repo)
+  })
+
+  it('never reads negative: no field combination produces a valence pull', () => {
+    // Build a clearly positive state, then stack asks — valence must only
+    // ever decay toward rest, never be dragged down by the ask itself.
+    let s = fresh()
+    let t = T0
+    for (let i = 0; i < 3; i += 1) {
+      t += 10_000
+      s = foldAffectInputV3(s, { kind: 'novelty', maxSim: 0.1 }, t)
+    }
+    const before = decayedSessionAffectV3(s.session, s.repo, t)
+    const after = foldAffectInputV3(s, { kind: 'ask-exchange', hits: 0 }, t)
+    // Zero hits included: hit count never grades the exchange.
+    expect(after.session.valence).toBeCloseTo(before.valence, 10)
+    expect(after.repo.moodValence).toBe(s.repo.moodValence)
+  })
+
+  it('mood arousal converges to the set-point instead of ratcheting (EMA both directions)', () => {
+    let s = fresh()
+    let t = T0
+    for (let i = 0; i < 200; i += 1) {
+      t += 60_000
+      s = foldAffectInputV3(s, { kind: 'ask-exchange' }, t)
+    }
+    expect(s.repo.moodArousal).toBeGreaterThan(0.3)
+    expect(s.repo.moodArousal).toBeLessThanOrEqual(0.4)
+    // From above the set-point, sustained asking settles DOWN toward it.
+    const hot = { ...s, repo: { ...s.repo, moodArousal: 0.9 } }
+    const cooled = foldAffectInputV3(hot, { kind: 'ask-exchange' }, t + 60_000)
+    expect(cooled.repo.moodArousal).toBeLessThan(0.9)
+    expect(cooled.repo.moodArousal).toBeGreaterThan(0.4)
+  })
+
+  it('an ask never calms a frantic session (session arousal is up-only)', () => {
+    const s0 = fresh()
+    const frantic = { ...s0, session: { ...s0.session, arousal: 0.95, updatedAtMs: T0 } }
+    const next = foldAffectInputV3(frantic, { kind: 'ask-exchange' }, T0 + 1)
+    expect(next.session.arousal).toBeCloseTo(0.95, 2)
+  })
+})
+
 describe('blendSharesV3 — F4 with both guarantees intact', () => {
   it('is a convex combination over the full grid', () => {
     for (let v = -1; v <= 1.001; v += 0.25) {

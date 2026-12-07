@@ -281,6 +281,58 @@ describe('Dashboard routes', () => {
       expect(calls[1]).toBeUndefined()
       expect((normal.body as Record<string, unknown>).experienceId).toBe(42)
     })
+
+    // W5 — the ask channel feeds affect, dark behind SCNS_AFFECT_ASK_CHANNEL.
+    describe('ask-exchange affect emit', () => {
+      const flagBefore = process.env['SCNS_AFFECT_ASK_CHANNEL']
+      afterEach(() => {
+        if (flagBefore === undefined) delete process.env['SCNS_AFFECT_ASK_CHANNEL']
+        else process.env['SCNS_AFFECT_ASK_CHANNEL'] = flagBefore
+      })
+
+      const askEvents = () =>
+        db
+          .prepare("SELECT session_id, payload FROM events WHERE event_type = 'affect_input'")
+          .all() as Array<{ session_id: string | null; payload: string }>
+
+      const wireSearch = () =>
+        broker.setDashboardDeps({
+          memorySearch: {
+            search: async () => ({ results: [{ chunkId: 1, content: 'hit' }] }),
+          },
+        })
+
+      it('NEGATIVE CONTROL: flag off (default) ⇒ an answered ask emits NOTHING', async () => {
+        delete process.env['SCNS_AFFECT_ASK_CHANNEL']
+        wireSearch()
+        await request(server, 'GET', '/api/memory/search?q=anything')
+        expect(askEvents()).toEqual([])
+      })
+
+      it('flag on ⇒ exactly one session-less ask-exchange per answered ask', async () => {
+        process.env['SCNS_AFFECT_ASK_CHANNEL'] = '1'
+        wireSearch()
+        await request(server, 'GET', '/api/memory/search?q=anything')
+        const events = askEvents()
+        expect(events).toHaveLength(1)
+        expect(events[0]!.session_id).toBeNull()
+        const payload = JSON.parse(events[0]!.payload) as Record<string, unknown>
+        expect(payload['kind']).toBe('ask-exchange')
+        // A second ask → a second event; the meta fan-out's experience=0
+        // rider still counts as an ask (that IS the child's ask seam).
+        await request(server, 'GET', '/api/memory/search?q=more&experience=0')
+        expect(askEvents()).toHaveLength(2)
+      })
+
+      it('flag on but nothing answered ⇒ no emit (no search wired, empty query)', async () => {
+        process.env['SCNS_AFFECT_ASK_CHANNEL'] = '1'
+        await request(server, 'GET', '/api/memory/search?q=unanswerable')
+        expect(askEvents()).toEqual([])
+        wireSearch()
+        await request(server, 'GET', '/api/memory/search?q=%20%20')
+        expect(askEvents()).toEqual([])
+      })
+    })
   })
 
   describe('GET /api/memory/stats', () => {

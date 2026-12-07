@@ -70,8 +70,42 @@ pattern applies to any new signal: when a value would conflate "the machine had 
 ## 5. Dark by default, gain zero by default
 
 `SCNS_AFFECT=1` alone is exposure-only. Text injection (`SCNS_AFFECT_RECALL`), the pre-tool
-check-in (`SCNS_AFFECT_ASK`), and behavioral dials (`SCNS_AFFECT_GAIN` > 0) are each gated by
-their own flag; at gain zero every dial reads exactly its default (golden-tested).
+check-in (`SCNS_AFFECT_ASK`), the ask channel feeding affect (`SCNS_AFFECT_ASK_CHANNEL`,
+invariant 6), and behavioral dials (`SCNS_AFFECT_GAIN` > 0) are each gated by their own flag;
+at gain zero every dial reads exactly its default (golden-tested).
+
+## 6. The ask channel feeds affect — owning broker only, mood only (W5, 2026-12-07)
+
+Behind `SCNS_AFFECT_ASK_CHANNEL=1` (default OFF everywhere, children included —
+`buildChildSpawnSpec` never sets it, pinned by test; it reaches a broker only by the operator's
+deliberate flip, and children see it the way they see every parent env var: inherited on spawn,
+same as `SCNS_AFFECT` and the fold version), a broker folds one `ask-exchange`
+affect input per ask it ANSWERS on its own search surface: the `/api/memory/search` seam (a
+dashboard search, or the meta ask fan-out reaching a child) and the global brain's in-process
+self-search inside `GET /api/meta/graph/ask`. The scoping decision (operator, 2026-12-07,
+"both"): human feedback carries outcomes in by default through the W4 verb, AND the asks
+themselves are a self-shaping input once the flag is on — the brain "should be able to grow on
+its own and start making memories/forming opinions as needed for itself".
+
+The rails, each pinned by test:
+
+- **Owning broker folds; the meta layer never does.** The fan-out portion of the ask route
+  emits nothing — not for children, not for itself. Only the broker whose vault answered folds,
+  in its own process (`meta-graph-routes.test.ts`, `dashboard-routes.test.ts`).
+- **Mood only.** An ask-exchange moves affect state — nothing else. No experience rows, no
+  vault/negative/memory writes, no recall consults ride this path. Writing MEMORY still happens
+  only through an explicit, visible verb; an ask-exchange is an affect input, not a memory.
+- **Stimulation, never a grade.** The fold reading is arousal-only: session arousal rises,
+  the repo mood arousal takes a gentle EMA step toward a set-point (self-limiting — no
+  ratchet). Valence is untouched on both levels: an ask carries no outcome information at ask
+  time (outcomes arrive later via the feedback verb), and hit count never grades the exchange
+  (`state-v3.test.ts`). Defined for fold v3; on a v2 broker the events log but do not fold.
+- **Flag off ⇒ literally zero events.** The dark baseline is the proven-zero ask surface of
+  2026-12-06; the negative-control tests keep it that way.
+- **Known self-reference, accepted knowingly.** With the flag on, the state digest an ask
+  returns already carries the influence of previous asks. This is the point, not a defect —
+  the operator accepted it explicitly (2026-12-07). The digest remains an honest DESCRIPTION
+  of state, including the state asks created; it never performs.
 
 ## Resolved tensions (flagged by the 2026-12-03 audit; resolved per operator direction, 2026-12-06)
 
