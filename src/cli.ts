@@ -657,10 +657,14 @@ program
       countSessionGateAsks,
       recordGateDecision,
     } = await import('./memory/gate-elicitation.js')
-    // GATE 3(b) label validity: the Copilot CLI's own transcript is the ground truth for "did the human
-    // actually type this?". Without it the settle guessed authorship and manufactured ACCEPTs from
-    // sub-agent briefs (live rows 382/678). Read-only, fail-safe, override with SCNS_COPILOT_SESSION_STORE.
+    // GATE 3(b) label validity: the CLIs' own transcripts are the ground truth for "did the human
+    // actually type this?". Without one the settle guessed authorship and manufactured ACCEPTs from
+    // sub-agent briefs (live rows 382/678). Two sources behind one router — the Copilot session
+    // store (override: SCNS_COPILOT_SESSION_STORE) and the Claude Code projects tree (override:
+    // SCNS_CLAUDE_PROJECTS_DIR). All read-only, all fail-safe.
     const { createSessionTranscript } = await import('./memory/session-transcript.js')
+    const { createClaudeSessionTranscript } = await import('./memory/claude-transcript.js')
+    const { createRoutingTranscript } = await import('./memory/routing-transcript.js')
     const { describeAuthorshipFallback, classifyPromptAuthorship } =
       await import('./memory/prompt-authorship.js')
     // QUERY CHAINS (Radlinski & Joachims, KDD 2005) — the PRODUCER for the `used`/`edited` cues, which
@@ -797,10 +801,16 @@ program
             }
           }
         }
-        // Open the transcript oracle once, read-only, for the life of the broker. Degradation is
-        // ANNOUNCED rather than silent: a quiet fallback is how weak labels get mistaken for strong ones.
+        // Open the transcript oracles once, read-only, for the life of the broker. Copilot first
+        // (exact store lookup), then Claude Code (per-session JSONL) — disjoint id spaces, so the
+        // router's first-source-with-turns rule is a claim check, not a preference. Degradation is
+        // ANNOUNCED rather than silent: a quiet fallback is how weak labels get mistaken for strong
+        // ones — and only when EVERY source is down, since one live oracle still carries its CLI.
         try {
-          gateTranscript = createSessionTranscript({ env: process.env })
+          gateTranscript = createRoutingTranscript([
+            createSessionTranscript({ env: process.env }),
+            createClaudeSessionTranscript({ env: process.env }),
+          ])
           if (gateTranscript.mode === 'fallback') {
             console.warn(describeAuthorshipFallback(gateTranscript.reason))
           }
@@ -4920,6 +4930,48 @@ program
 // ── Memory subcommand ────────────────────────────────────────────────
 
 const memory = program.command('memory').description('Inspect scoped lessons and memory vault')
+
+// Operator unseal for settle_terminal marks. Directly operates on the experience DB so it works
+// with the broker down; the next sweep picks the change up without a restart.
+memory
+  .command('unseal')
+  .description(
+    'Drop settle_terminal marks with the given reason so the sweep re-derives those rows — e.g. ' +
+      '--reason no-transcript the day a new transcript oracle makes its sessions labellable',
+  )
+  .requiredOption('--reason <reason>', 'the one terminal reason to unseal (never wholesale)')
+  .option(
+    '--db <path>',
+    'experience DB path (children have their own stores)',
+    join(resolveScnsHome(), '.scns', 'memory', 'experience.db'),
+  )
+  .action(async (opts: { reason: string; db: string }) => {
+    const { openExperienceStore, unsealSettleTerminalByReason, SETTLE_TERMINAL_REASONS } =
+      await import('./memory/experience-store.js')
+    const reason = opts.reason.trim() as import('./memory/experience-store.js').SettleTerminalReason
+    if (!SETTLE_TERMINAL_REASONS.includes(reason)) {
+      console.error(
+        `Unknown reason ${JSON.stringify(opts.reason)} — expected one of: ` +
+          SETTLE_TERMINAL_REASONS.join(', '),
+      )
+      process.exitCode = 2
+      return
+    }
+    if (!existsSync(opts.db)) {
+      console.error(`No experience DB at ${opts.db}`)
+      process.exitCode = 2
+      return
+    }
+    const store = openExperienceStore(opts.db)
+    try {
+      const dropped = unsealSettleTerminalByReason(store, reason)
+      console.log(
+        `Unsealed ${dropped} '${reason}' mark(s) in ${opts.db} — the next settle sweep re-derives them.`,
+      )
+    } finally {
+      store.close()
+    }
+  })
 
 memory
   .command('list')
