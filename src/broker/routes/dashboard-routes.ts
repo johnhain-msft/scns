@@ -18,6 +18,7 @@ import {
   OtelTracesQuerySchema,
   OtelTimeseriesQuerySchema,
   ExtensionContextSchema,
+  AskFeedbackSchema,
   MemoryRememberSchema,
   MemoryStoreSchema,
   CreateNegativeMemorySchema,
@@ -278,6 +279,15 @@ export interface DashboardRouteDeps {
   }
   readonly memoryStore?: {
     store(key: string, value: string): Promise<{ stored: boolean; key: string }>
+  }
+  /**
+   * W4 verb (a) — the ask feedback verb. Creates AND settles the experience row in one explicit
+   * action (see memory/ask-feedback.ts); wired only when the broker has an experience store.
+   */
+  readonly experienceFeedback?: {
+    record(
+      input: import('../../memory/ask-feedback.js').AskFeedbackInput,
+    ): import('../../memory/ask-feedback.js').AskFeedbackResult | null
   }
   /**
    * #71 — explicit, project-bound memory deletion executed INSIDE the owning broker, so no second
@@ -922,6 +932,39 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
       const key = deriveRememberKey(parsed.data.text, new Date())
       const result = await deps.memoryStore.store(key, parsed.data.text)
       res.json({ ...result, rememberedAs: key })
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  // ── Ask feedback — the explicit human outcome verb ──────────────
+  //
+  // W4 verb (a), 2026-12-07: an ask writes NOTHING (the proven-zero baseline) — this verb
+  // reverses that deliberately, only when the person acts. The row is created at FEEDBACK time
+  // from the exchange the person judged, and the human outcome settles in the same action with
+  // provenance `human-feedback:<context>` — an outcome-in-context, never a bare verdict (the
+  // schema refuses an empty context). Posted to the broker that OWNS the answering brain, same
+  // routing as the remember verb; fan-out answers get per-brain feedback, never one global one.
+
+  app.post('/api/experience/feedback', (req: Request, res: Response, next) => {
+    try {
+      if (!deps.experienceFeedback) {
+        res.status(503).json({ error: 'Experience store not initialized', recorded: false })
+        return
+      }
+      const parsed = AskFeedbackSchema.safeParse(req.body)
+      if (!parsed.success) {
+        res
+          .status(400)
+          .json({ error: parsed.error.issues[0]?.message ?? 'Invalid request', recorded: false })
+        return
+      }
+      const result = deps.experienceFeedback.record(parsed.data)
+      if (result === null) {
+        res.status(500).json({ error: 'experience store refused the row', recorded: false })
+        return
+      }
+      res.json({ recorded: true, ...result })
     } catch (err) {
       next(err)
     }

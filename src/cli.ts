@@ -638,6 +638,9 @@ program
       countSettledByArm,
       annotateAffectState,
     } = await import('./memory/experience-store.js')
+    // W4 verb (a) — the ask feedback verb: creates AND settles the experience row in one explicit
+    // human action (no feedback ⇒ the ask surface stays zero-write).
+    const { recordAskFeedback } = await import('./memory/ask-feedback.js')
     // N1 — the REAL human accept/waste emitting surface: a verbatim same-session re-ask settles the
     // prior briefing's EXACT experienceId as `re-asked` (0.2 waste). Additive + fail-safe + no prod flip.
     const { findReaskPriorId } = await import('./memory/reask-detector.js')
@@ -1703,6 +1706,16 @@ program
               return { stored: true, key }
             },
           },
+      // W4 verb (a) — ask feedback: wired only when this broker has an
+      // experience store; the route 503s honestly otherwise.
+      ...(experienceStore
+        ? {
+            experienceFeedback: {
+              record: (input: import('./memory/ask-feedback.js').AskFeedbackInput) =>
+                recordAskFeedback(experienceStore!, input),
+            },
+          }
+        : {}),
       memoryStats: {
         getStats: () => {
           const files = vault.listFiles()
