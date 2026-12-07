@@ -196,6 +196,12 @@ export const MemoryStoreSchema = z.object({
   value: z.string().min(1).max(65536),
 })
 
+/** "Remember this" — the explicit human memory verb. The server derives the key
+ *  (remember/<date>-<slug>-<entropy>.md); the person supplies only their words. */
+export const MemoryRememberSchema = z.object({
+  text: z.string().min(1).max(65536),
+})
+
 // ── Negative Memory schemas ───────────────────────────────────────────────
 
 const SentimentCategory = [

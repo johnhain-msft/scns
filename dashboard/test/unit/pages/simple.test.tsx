@@ -51,8 +51,10 @@ describe('SimplePage', () => {
 
   it('lists the brains by folder name with plain-language health', async () => {
     renderWithProviders(<SimplePage />)
+    // An awake brain's name appears both in the brain list and as a choice in
+    // the "remember this" box — at least one of each is the page working.
     await waitFor(() => {
-      expect(screen.getByText(/the recipes brain/i)).toBeInTheDocument()
+      expect(screen.getAllByText(/the recipes brain/i).length).toBeGreaterThan(0)
     })
     expect(screen.getByText('awake')).toBeInTheDocument()
     expect(screen.getByText(/the trips brain/i)).toBeInTheDocument()

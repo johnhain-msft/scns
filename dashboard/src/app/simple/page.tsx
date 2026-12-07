@@ -13,6 +13,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { listBrainProjects, registerBrainFolder, resolveBrainPath, ApiError } from '@/lib/api'
 import { brainsFromProjects, personStatus, personUnavailable } from '@/lib/brains'
 import { AskChat } from '@/components/ask-chat'
+import { RememberBox } from '@/components/remember-box'
 import { writeUiMode } from '@/lib/ui-mode'
 
 const sectionStyle = {
@@ -213,6 +214,16 @@ export default function SimplePage() {
         from.
       </p>
       <AskChat />
+
+      <section style={sectionStyle} aria-labelledby="remember-heading">
+        <h2 id="remember-heading" style={{ fontSize: '1.1rem' }}>
+          Tell a brain to remember something
+        </h2>
+        <p style={{ opacity: 0.65, fontSize: '0.85rem' }}>
+          Your words, kept exactly as you wrote them — and I&apos;ll tell you where they went.
+        </p>
+        <RememberBox />
+      </section>
 
       <section style={sectionStyle} aria-labelledby="brains-heading">
         <h2 id="brains-heading" style={{ fontSize: '1.1rem' }}>

@@ -1,6 +1,7 @@
 'use client'
 
 import { AskChat } from '@/components/ask-chat'
+import { RememberBox } from '@/components/remember-box'
 
 export default function AskPage() {
   return (
@@ -11,6 +12,13 @@ export default function AskPage() {
         state line the ask surface carries.
       </p>
       <AskChat />
+
+      <section style={{ marginTop: '2rem' }} aria-labelledby="remember-heading">
+        <h2 id="remember-heading" style={{ fontSize: '1.05rem' }}>
+          Tell a brain to remember something
+        </h2>
+        <RememberBox />
+      </section>
     </div>
   )
 }
