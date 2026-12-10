@@ -114,6 +114,20 @@ describe('global-error-handlers', () => {
     process.exitCode = originalExitCode
   })
 
+  it('records the fatal origin and error message for the synchronous exit line', async () => {
+    const exitLineMod = await import('../../../src/shared/exit-line.js')
+    exitLineMod.resetExitReason()
+    await loadAndRegister()
+
+    const handler = handlers.get('uncaughtException')!
+    handler(new Error('EPERM: watch'))
+
+    await vi.waitFor(() => {
+      expect(exitLineMod.getLastExitReason()).toBe('fatal:Uncaught exception: EPERM: watch')
+    })
+    exitLineMod.resetExitReason()
+  })
+
   it('only shuts down once when both handlers fire', async () => {
     const onShutdown = vi.fn().mockResolvedValue(undefined)
     await loadAndRegister({ onShutdown })

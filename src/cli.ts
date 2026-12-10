@@ -81,10 +81,11 @@ program
     const port = parseInt(opts.port, 10)
     const autonomyLevel = parseInt(opts.autonomy, 10)
 
-    // Register global error handlers FIRST so any error during startBroker
-    // (e.g. startup-cleanup failure) is logged to broker_error.log and exits
-    // gracefully with exitCode=1 instead of triggering the Node runtime's
-    // C++ mutex-abort path (observed in prod 2026-04-22).
+    // Register synchronous exit line + global error handlers FIRST so any error
+    // during startBroker (e.g. startup-cleanup failure) is logged and leaves a
+    // durable exit line instead of triggering an unattributed code-1 exit.
+    const { installBrokerExitLine, recordExitReason } = await import('./shared/exit-line.js')
+    installBrokerExitLine()
     const { registerGlobalErrorHandlers: _registerFatalHandlersFirst } =
       await import('./shared/global-error-handlers.js')
     _registerFatalHandlersFirst()
@@ -271,7 +272,9 @@ program
       // a half-started zombie (observers running, no listener) that the
       // supervisor could never health-probe or reap.
       manager.stop()
-      console.error('  Broker failed to start:', err instanceof Error ? err.message : err)
+      const msg = err instanceof Error ? err.message : String(err)
+      recordExitReason(`startup-failure: ${msg}`)
+      console.error('  Broker failed to start:', msg)
       process.exit(1)
     }
     console.log(`  Broker listening on port ${port}`)
@@ -3055,7 +3058,8 @@ program
       experienceStore?.close()
       console.log('SCNS stopped.')
     }
-    const handleSignal = () => {
+    const handleSignal = (signal: string) => {
+      recordExitReason(`signal:${signal}`)
       shutdown()
         .catch((err) => {
           console.error('Shutdown error:', err)
@@ -3080,8 +3084,8 @@ program
           setTimeout(() => process.exit(), exitDelayMs).unref()
         })
     }
-    process.on('SIGINT', handleSignal)
-    process.on('SIGTERM', handleSignal)
+    process.on('SIGINT', () => handleSignal('SIGINT'))
+    process.on('SIGTERM', () => handleSignal('SIGTERM'))
 
     const { registerGlobalErrorHandlers } = await import('./shared/global-error-handlers.js')
     registerGlobalErrorHandlers({ onShutdown: shutdown })

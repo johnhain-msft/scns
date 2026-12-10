@@ -20,6 +20,7 @@ import type Database from 'better-sqlite3'
 import type { HealthCheck } from './health-watchdog.js'
 import { decideSelfHeal, recordSelfHealRestart } from './self-heal.js'
 import { decideSelfHealArming, type SelfHealArmingDecision } from './supervision.js'
+import { recordExitReason } from '../../shared/exit-line.js'
 
 export interface SelfHealTriggerLogger {
   info: (fields: Record<string, unknown>, msg: string) => void
@@ -100,6 +101,7 @@ export function createSelfHealTrigger(deps: SelfHealTriggerDeps): SelfHealTrigge
         .map((c) => c.name)
         .join(',') || 'unknown'
     recordSelfHealRestart(deps.db, `self_heal:${dominant}`)
+    recordExitReason(`self-heal:${dominant}`)
     deps.log.error(
       { failures, dominant, supervision: arming.supervision.kind },
       'Self-heal: draining broker and exiting(1) for supervisor relaunch',

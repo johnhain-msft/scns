@@ -29,6 +29,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type Database from 'better-sqlite3'
 import { logger } from '../shared/logger.js'
+import { readLastExitLine } from '../shared/exit-line.js'
 import { isPortInUse } from '../shared/ports.js'
 export { isPortInUse } from '../shared/ports.js'
 import {
@@ -693,8 +694,11 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
       // Keyed by THIS process's pid, so a stale sibling's exit cannot consume
       // the intent that belonged to a different process.
       const deliberate = proc.pid !== undefined && intentionalStops.delete(proc.pid)
+      const exitLine = readLastExitLine(join(cfg.projectDbDir, projectId, 'child.log'), {
+        pid: proc.pid,
+      })
       log.info(
-        { projectId, pid: proc.pid, code, signal, deliberate },
+        { projectId, pid: proc.pid, code, signal, deliberate, exitLine },
         'meta-supervisor: child exited',
       )
       // A swap deliberately replaces the live entry before stopping blue; blue's
@@ -1321,8 +1325,11 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
             // below), but a later reap or suspend of THIS child must not be
             // overwritten with `failing` just because it came up via a swap.
             const deliberate = childPid !== undefined && intentionalStops.delete(childPid)
+            const exitLine = readLastExitLine(join(cfg.projectDbDir, projectId, 'child.log'), {
+              pid: childPid,
+            })
             log.info(
-              { projectId, pid: childPid, code, signal, deliberate },
+              { projectId, pid: childPid, code, signal, deliberate, exitLine },
               'meta-supervisor: child exited',
             )
             if (live.get(projectId)?.pid !== childPid) return

@@ -16,6 +16,7 @@ import type { CostTracker } from '../../shared/cost-tracker.js'
 import { BrokerError, ConflictError, NotFoundError } from '../errors.js'
 import { isPathInside } from '../path-containment.js'
 import { logger } from '../../shared/logger.js'
+import { recordExitReason } from '../../shared/exit-line.js'
 import type { AgentSpawner } from '../services/agent-spawner.js'
 import { RateRecommendation, type createRateMonitor } from '../../rate-limit/rate-monitor.js'
 import {
@@ -1911,6 +1912,7 @@ export function registerRoutes(app: express.Express, deps: RouteDeps): void {
   // ── Shutdown ───────────────────────────────────────────────
 
   app.post('/api/shutdown', (_req: Request, res: Response) => {
+    recordExitReason('http:/api/shutdown')
     res.json({ success: true, message: 'Shutting down...' })
     const exitDelayMs = Number(process.env.SCNS_SHUTDOWN_EXIT_DELAY_MS ?? '750')
     if (deps.shutdownFn) {
@@ -1934,6 +1936,7 @@ export function registerRoutes(app: express.Express, deps: RouteDeps): void {
   // ── System Stop ─────────────────────────────────────────────
 
   app.post('/api/system/stop', (_req: Request, res: Response) => {
+    recordExitReason('http:/api/system/stop')
     res.json({ acknowledged: true, message: 'Shutdown initiated' })
     if (deps.shutdownFn) {
       const exitDelayMs = Number(process.env.SCNS_SHUTDOWN_EXIT_DELAY_MS ?? '750')
