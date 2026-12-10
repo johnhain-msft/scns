@@ -21,6 +21,7 @@ import type {
   ExtensionTemplateConfig,
   ExtensionReconcileConfig,
 } from '../copilot-extension/extension-template.js'
+import { watchdogPidfilePath } from '../broker/services/broker-pidfile.js'
 
 export interface FsOps {
   mkdirSync(path: string, options: { recursive: boolean }): void
@@ -68,6 +69,8 @@ export interface InstallExtensionOptions {
   readonly port?: number
   /** SCNS_HOME override (tests). */
   readonly scnsHome?: string
+  /** Target platform override (tests). Defaults to `process.platform`. */
+  readonly platform?: NodeJS.Platform
   readonly fs?: FsOps
 }
 
@@ -130,6 +133,7 @@ function buildReconcileConfig(
 
   const port = options.port ?? 3456
   const scnsHome = options.scnsHome ?? resolveScnsHome()
+  const isWin32 = (options.platform ?? process.platform) === 'win32'
   return {
     enabled: true,
     startCommand: {
@@ -137,6 +141,8 @@ function buildReconcileConfig(
       args: [brokerEntry, 'watchdog', 'run', '--port', String(port), '--broker-entry', brokerEntry],
     },
     lockPath: join(scnsHome, '.scns', 'run', 'session-reconcile.lock'),
+    supervisorPidfilePath: isWin32 ? watchdogPidfilePath(scnsHome, port) : null,
+    logPath: isWin32 ? join(scnsHome, '.scns', 'logs', 'watchdog.log') : null,
   }
 }
 

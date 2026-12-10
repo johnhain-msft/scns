@@ -17,7 +17,9 @@ import {
   DEFAULT_RECONCILE_POLL_MS,
   DEFAULT_RECONCILE_PROBE_TIMEOUT_MS,
   DEFAULT_RECONCILE_READY_TIMEOUT_MS,
+  DEFAULT_RECONCILE_WMI_TIMEOUT_MS,
   reconcileRuntimeJs,
+  supervisionLaunchRuntimeJs,
 } from './broker-reconcile.js'
 import { TOOL_DEFINITIONS } from './tool-definitions.js'
 import { routeIdentityRuntimeJs } from './route-identity.js'
@@ -57,10 +59,15 @@ export interface ExtensionReconcileConfig {
   readonly startCommand: { readonly command: string; readonly args: readonly string[] } | null
   /** Cross-session lock so N simultaneous sessions start the stack once. */
   readonly lockPath: string
+  /** Supervision root pidfile (watchdog on win32), or null when externally supervised. */
+  readonly supervisorPidfilePath?: string | null
+  /** Log file for the supervision root launched via WMI, or null to discard output. */
+  readonly logPath?: string | null
   readonly lockTtlMs?: number
   readonly readyTimeoutMs?: number
   readonly pollMs?: number
   readonly probeTimeoutMs?: number
+  readonly wmiTimeoutMs?: number
 }
 
 export interface ExtensionTemplateConfig {
@@ -115,7 +122,7 @@ export function generateExtensionSource(config: ExtensionTemplateConfig): string
 // It forwards lifecycle events, registers SCNS tools, and optionally injects context.
 
 import { joinSession } from "@github/copilot-sdk/extension";
-${reconcile ? 'import { spawn } from "node:child_process";\nimport { mkdirSync, openSync, closeSync, rmSync, statSync } from "node:fs";\nimport { dirname } from "node:path";\n' : ''}
+${reconcile ? 'import { spawn, execFileSync } from "node:child_process";\nimport { mkdirSync, openSync, closeSync, rmSync, statSync, readFileSync } from "node:fs";\nimport { dirname } from "node:path";\n' : ''}
 const BROKER_URL = "${brokerUrl}";
 const BROKER_TOKEN = ${JSON.stringify(brokerToken)};
 const TIMEOUT_MS = ${timeoutMs};
@@ -600,17 +607,23 @@ function generateBrokerReconcile(cfg: ExtensionReconcileConfig): string {
   const readyTimeoutMs = cfg.readyTimeoutMs ?? DEFAULT_RECONCILE_READY_TIMEOUT_MS
   const pollMs = cfg.pollMs ?? DEFAULT_RECONCILE_POLL_MS
   const probeTimeoutMs = cfg.probeTimeoutMs ?? DEFAULT_RECONCILE_PROBE_TIMEOUT_MS
+  const wmiTimeoutMs = cfg.wmiTimeoutMs ?? DEFAULT_RECONCILE_WMI_TIMEOUT_MS
 
   return `const RECONCILE_ENABLED = ${cfg.enabled ? 'true' : 'false'};
 const RECONCILE_COMMAND = ${JSON.stringify(startCommand ? startCommand.command : null)};
 const RECONCILE_ARGS = ${JSON.stringify(startCommand ? startCommand.args : [])};
 const RECONCILE_LOCK_PATH = ${JSON.stringify(cfg.lockPath)};
+const RECONCILE_SUPERVISOR_PIDFILE = ${JSON.stringify(cfg.supervisorPidfilePath ?? null)};
+const RECONCILE_LOG_PATH = ${JSON.stringify(cfg.logPath ?? null)};
 const RECONCILE_LOCK_TTL_MS = ${lockTtlMs};
 const RECONCILE_READY_TIMEOUT_MS = ${readyTimeoutMs};
 const RECONCILE_POLL_MS = ${pollMs};
 const RECONCILE_PROBE_TIMEOUT_MS = ${probeTimeoutMs};
+const RECONCILE_WMI_TIMEOUT_MS = ${wmiTimeoutMs};
 
 ${reconcileRuntimeJs()}
+
+${supervisionLaunchRuntimeJs()}
 
 // A health probe, not a route resolve. ANY HTTP status means the broker's
 // event loop answered; only a transport failure counts as down. Never posts:
@@ -623,6 +636,44 @@ async function probeBrokerHealth() {
       signal: AbortSignal.timeout(RECONCILE_PROBE_TIMEOUT_MS),
     });
     return typeof res.status === "number";
+  } catch {
+    return false;
+  }
+}
+
+function isSupervisorRootAlive() {
+  if (RECONCILE_SUPERVISOR_PIDFILE === null) return true;
+  try {
+    const raw = readFileSync(RECONCILE_SUPERVISOR_PIDFILE, "utf-8");
+    const parsed = JSON.parse(raw);
+    const pid =
+      parsed && typeof parsed === "object" && Number.isInteger(parsed.pid) && parsed.pid > 0
+        ? parsed.pid
+        : null;
+    let pidAlive = false;
+    if (pid !== null) {
+      try {
+        process.kill(pid, 0);
+        pidAlive = true;
+      } catch (err) {
+        pidAlive = Boolean(err && err.code === "EPERM");
+      }
+    }
+    const heartbeatMs =
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.heartbeatMs === "number" &&
+      Number.isFinite(parsed.heartbeatMs) &&
+      parsed.heartbeatMs > 0
+        ? parsed.heartbeatMs
+        : null;
+    let leaseAgeMs = null;
+    try {
+      leaseAgeMs = Date.now() - statSync(RECONCILE_SUPERVISOR_PIDFILE).mtimeMs;
+    } catch {
+      leaseAgeMs = null;
+    }
+    return supervisionRootAlive({ pid, pidAlive, heartbeatMs, leaseAgeMs });
   } catch {
     return false;
   }
@@ -673,8 +724,10 @@ async function ensureBrokerAlive() {
   try {
     const enabled = RECONCILE_ENABLED && process.env.SCNS_SESSION_RECONCILE !== "0";
     const healthy = enabled ? await probeBrokerHealth() : true;
+    const supervisorAlive = enabled ? isSupervisorRootAlive() : true;
     const decision = decideReconcile({
       healthy,
+      supervisorAlive,
       enabled,
       teamMode: IS_TEAM_MODE,
       startCommandConfigured: RECONCILE_COMMAND !== null,
@@ -701,18 +754,26 @@ async function ensureBrokerAlive() {
     }
 
     try {
-      // Detached + unref'd: the supervision root must outlive the Copilot
-      // session that noticed it was missing.
-      const child = spawn(RECONCILE_COMMAND, RECONCILE_ARGS, {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      child.unref();
+      const launched = launchSupervisionRoot();
       const ready = await waitForBrokerReady(RECONCILE_READY_TIMEOUT_MS);
+      const degradedFallback = Boolean(launched.error);
+      const visible = !ready || degradedFallback;
+      const suffix = degradedFallback
+        ? " (WMI launch failed: " +
+          launched.error +
+          "; fell back to detached spawn — this root stops when the session exits)"
+        : "";
       recordBrokerResolution(
-        "[reconcile] broker was down — started supervision root (pid " +
-          (child.pid || "?") + "); ready=" + ready, !ready,
+        "[reconcile] " +
+          decision.reason +
+          " — started supervision root via " +
+          launched.method +
+          " (pid " +
+          (launched.pid || "?") +
+          "); ready=" +
+          ready +
+          suffix,
+        visible,
       );
     } finally {
       releaseReconcileLock();

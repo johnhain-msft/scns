@@ -276,6 +276,37 @@ describe('#61 — install bakes in session-start reconciliation', () => {
     expect(src).not.toContain('ensureBrokerAlive')
   })
 
+  // On Windows the watchdog IS the supervision root; nothing else will notice
+  // it died while the broker it left behind keeps answering /api/health.
+  it('on Windows, watches the watchdog lease and logs launches beside the watchdog', () => {
+    const fs = mockFs()
+    installExtension({
+      extensionDir: 'C:\\ext',
+      fs,
+      brokerEntry: 'C:\\repo\\dist\\cli.js',
+      scnsHome: 'C:\\Users\\jh',
+      port: 3456,
+      platform: 'win32',
+    })
+    const src = fs.writeFileSync.mock.calls[0]![1] as string
+    const line = (name: string) => src.split('\n').find((l) => l.startsWith(`const ${name} =`))
+    expect(line('RECONCILE_SUPERVISOR_PIDFILE')).toContain('watchdog-3456.pid')
+    expect(line('RECONCILE_LOG_PATH')).toContain('watchdog.log')
+  })
+
+  it('elsewhere, leaves the supervision root to launchd/systemd', () => {
+    const fs = mockFs()
+    installExtension({
+      extensionDir: '/tmp/ext',
+      fs,
+      brokerEntry: '/repo/dist/cli.js',
+      scnsHome: '/home/jh',
+      platform: 'darwin',
+    })
+    const src = fs.writeFileSync.mock.calls[0]![1] as string
+    expect(src).toContain('const RECONCILE_SUPERVISOR_PIDFILE = null;')
+  })
+
   it('puts the cross-session lock under SCNS_HOME, not the extension dir', () => {
     const fs = mockFs()
     installExtension({
