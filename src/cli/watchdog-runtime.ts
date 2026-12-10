@@ -19,6 +19,8 @@ import { join } from 'node:path'
 
 import {
   brokerPidfilePath,
+  heartbeatPidfile,
+  readBrokerPidfile,
   readLiveBrokerPid,
   removeBrokerPidfile,
   writeBrokerPidfile,
@@ -151,7 +153,12 @@ export function createWatchdogRestart(
     strategy: cfg.strategy,
     runCommand,
     spawnBroker: seams.spawnBroker ?? defaultSpawnBroker(opts.scnsHome),
-    readLivePid: seams.readLivePid ?? (() => readLiveBrokerPid(cfg.pidfilePath)),
+    readLivePid:
+      seams.readLivePid ??
+      // This pid is about to get `taskkill /T` — a recycled one would take an
+      // unrelated process tree down with it, so pay for the identity check.
+      (() =>
+        readLiveBrokerPid(cfg.pidfilePath, process.kill, process.pid, { verifyIdentity: true })),
     stopPid: (pid) => runCommand(buildStopCommand(opts.platform, pid), { timeoutMs: 15_000 }),
     isAlive: seams.isAlive ?? ((pid) => isProcessAlive(pid)),
     isPortInUse: seams.isPortInUse ?? (() => isPortInUse(opts.port)),
@@ -180,7 +187,16 @@ export interface SingletonClaim {
   /** Pid of the live holder when the claim was refused. */
   readonly heldBy: number | null
   readonly path: string
+  /** Remove the pidfile — only while it still names this holder. */
   release(): void
+  /** Refresh the lease; false once the file no longer names this holder. */
+  heartbeat(): boolean
+}
+
+export interface SingletonClaimOptions {
+  /** Record a lease the holder promises to refresh this often (see `heartbeat`). */
+  readonly heartbeatMs?: number
+  readonly startTimeOf?: (pid: number) => number | null
 }
 
 /**
@@ -193,24 +209,37 @@ export interface SingletonClaim {
  * spawn idempotent.
  *
  * Stale pidfiles self-clean (see `readLiveBrokerPid`), so a watchdog killed
- * with the window close button does not lock out its successor.
+ * with the window close button does not lock out its successor — and neither
+ * does one whose pid the OS has since given to an unrelated process: a claim
+ * happens once per process, so it always pays for the identity check.
  */
-export function claimSingleton(path: string, pid: number = process.pid): SingletonClaim {
-  const holder = readLiveBrokerPid(path, process.kill, pid)
+export function claimSingleton(
+  path: string,
+  pid: number = process.pid,
+  options: SingletonClaimOptions = {},
+): SingletonClaim {
+  const holder = readLiveBrokerPid(path, process.kill, pid, {
+    verifyIdentity: true,
+    ...(options.startTimeOf ? { startTimeOf: options.startTimeOf } : {}),
+  })
   if (holder !== null) {
-    return { acquired: false, heldBy: holder, path, release: () => {} }
+    return { acquired: false, heldBy: holder, path, release: () => {}, heartbeat: () => false }
   }
   writeBrokerPidfile(path, {
     pid,
     port: 0,
     startedAt: Date.now(),
     execPath: process.execPath,
+    ...(options.heartbeatMs !== undefined ? { heartbeatMs: options.heartbeatMs } : {}),
   })
   return {
     acquired: true,
     heldBy: null,
     path,
-    release: () => removeBrokerPidfile(path),
+    release: () => {
+      if (readBrokerPidfile(path)?.pid === pid) removeBrokerPidfile(path)
+    },
+    heartbeat: () => heartbeatPidfile(path, pid),
   }
 }
 
@@ -242,7 +271,9 @@ export async function ensureBrokerUp(
   if (typeof result.status === 'number') {
     return { started: false, reason: 'broker-responsive' }
   }
-  const readLivePid = deps.readLivePid ?? (() => readLiveBrokerPid(cfg.pidfilePath))
+  const readLivePid =
+    deps.readLivePid ??
+    (() => readLiveBrokerPid(cfg.pidfilePath, process.kill, process.pid, { verifyIdentity: true }))
   const livePid = readLivePid()
   if (livePid !== null) {
     // A process exists but is not answering: it may be mid-boot. That is

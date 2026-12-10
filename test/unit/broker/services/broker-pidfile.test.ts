@@ -11,7 +11,16 @@
  */
 
 import { describe, it, expect, vi } from 'vitest'
-import { mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import {
+  mkdtempSync,
+  rmSync,
+  readFileSync,
+  existsSync,
+  writeFileSync,
+  statSync,
+  utimesSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import {
@@ -21,6 +30,8 @@ import {
   removeBrokerPidfile,
   isProcessAlive,
   readLiveBrokerPid,
+  heartbeatPidfile,
+  processStartTimeMs,
   type BrokerPidRecord,
 } from '../../../../src/broker/services/broker-pidfile.js'
 
@@ -197,4 +208,108 @@ describe('readLiveBrokerPid', () => {
       rmSync(home, { recursive: true, force: true })
     }
   })
+})
+
+// A supervisor killed with its Copilot session leaves its pidfile behind, and
+// Windows hands the pid to an unrelated process within hours (2026-12-09: the
+// dead watchdog's 8848 became a tool shell). Signal 0 then reports a phantom
+// holder, and every successor exits "already supervising".
+describe('readLiveBrokerPid — recycled pids', () => {
+  const alive = (): void => {} // signal 0 succeeds: SOME process holds the pid
+
+  it('drops a live pid whose process started AFTER the record was written', () => {
+    const home = tmpHome()
+    try {
+      const p = brokerPidfilePath(home, 3456)
+      writeBrokerPidfile(p, RECORD)
+      const startTimeOf = vi.fn(() => RECORD.startedAt + 60_000)
+      expect(
+        readLiveBrokerPid(p, alive, process.pid, { verifyIdentity: true, startTimeOf }),
+      ).toBeNull()
+      expect(existsSync(p)).toBe(false)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps a genuine holder, whose process predates its own record', () => {
+    const home = tmpHome()
+    try {
+      const p = brokerPidfilePath(home, 3456)
+      writeBrokerPidfile(p, RECORD)
+      const startTimeOf = vi.fn(() => RECORD.startedAt - 2_000)
+      expect(readLiveBrokerPid(p, alive, process.pid, { verifyIdentity: true, startTimeOf })).toBe(
+        RECORD.pid,
+      )
+      expect(existsSync(p)).toBe(true)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('skips the costly identity check while the holder keeps its lease fresh', () => {
+    const home = tmpHome()
+    try {
+      const p = brokerPidfilePath(home, 3456)
+      writeBrokerPidfile(p, { ...RECORD, heartbeatMs: 10_000 })
+      const startTimeOf = vi.fn(() => RECORD.startedAt + 60_000)
+      expect(readLiveBrokerPid(p, alive, process.pid, { startTimeOf })).toBe(RECORD.pid)
+      expect(startTimeOf).not.toHaveBeenCalled()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('checks identity once the lease has gone stale, and drops a recycled pid', () => {
+    const home = tmpHome()
+    try {
+      const p = brokerPidfilePath(home, 3456)
+      writeBrokerPidfile(p, { ...RECORD, heartbeatMs: 10_000 })
+      const tenMinutesAgo = new Date(Date.now() - 600_000)
+      utimesSync(p, tenMinutesAgo, tenMinutesAgo)
+      const startTimeOf = vi.fn(() => RECORD.startedAt + 60_000)
+      expect(readLiveBrokerPid(p, alive, process.pid, { startTimeOf })).toBeNull()
+      expect(startTimeOf).toHaveBeenCalledWith(RECORD.pid)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('heartbeatPidfile', () => {
+  it('refreshes the lease only while the pidfile still names this process', () => {
+    const home = tmpHome()
+    try {
+      const p = brokerPidfilePath(home, 3456)
+      writeBrokerPidfile(p, { ...RECORD, heartbeatMs: 10_000 })
+      const old = new Date(Date.now() - 600_000)
+      utimesSync(p, old, old)
+
+      expect(heartbeatPidfile(p, 1111)).toBe(false)
+      expect(Date.now() - statSync(p).mtimeMs).toBeGreaterThan(500_000)
+
+      expect(heartbeatPidfile(p, RECORD.pid)).toBe(true)
+      expect(Date.now() - statSync(p).mtimeMs).toBeLessThan(5_000)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('processStartTimeMs', () => {
+  it('reports when a real process started', () => {
+    const before = Date.now()
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+      stdio: 'ignore',
+    })
+    const after = Date.now()
+    try {
+      const started = processStartTimeMs(child.pid!)
+      expect(started).not.toBeNull()
+      expect(started!).toBeGreaterThanOrEqual(before - 2_000)
+      expect(started!).toBeLessThanOrEqual(after + 2_000)
+    } finally {
+      child.kill()
+    }
+  }, 30_000)
 })
