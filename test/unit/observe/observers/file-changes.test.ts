@@ -1,10 +1,17 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { createFileChangeObserver } from '../../../../src/observe/observers/file-changes.js'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  createFileChangeObserver,
+  createNativeFileWatcher,
+} from '../../../../src/observe/observers/file-changes.js'
 import type { FileWatcher } from '../../../../src/observe/observers/file-changes.js'
 import { ObservationType } from '../../../../src/observe/types.js'
 import type { ObserverConfig } from '../../../../src/observe/types.js'
 import { createDailyLogWriter } from '../../../../src/observe/daily-log-writer.js'
 import { createPrivacyFilter } from '../../../../src/observe/privacy-filter.js'
+import { logger } from '../../../../src/shared/logger.js'
 
 function createMockWatcher() {
   const callbacks = new Map<string, (event: string, filename: string | null) => void>()
@@ -441,4 +448,189 @@ describe('FileChangeObserver', () => {
 
     expect(observer.type).toBe(ObservationType.FileChange)
   })
+
+  describe('watcher error recovery', () => {
+    function createErrorableMockWatcher() {
+      const callbacks = new Map<string, (event: string, filename: string | null) => void>()
+      const errorCallbacks = new Map<string, (err: NodeJS.ErrnoException) => void>()
+      const watchCalls = new Map<string, number>()
+      const closedCounts = new Map<string, number>()
+
+      const watcher: FileWatcher = {
+        watch(dir, _options, callback, onError) {
+          watchCalls.set(dir, (watchCalls.get(dir) ?? 0) + 1)
+          callbacks.set(dir, callback)
+          if (onError) errorCallbacks.set(dir, onError)
+          else errorCallbacks.delete(dir)
+          return {
+            close() {
+              closedCounts.set(dir, (closedCounts.get(dir) ?? 0) + 1)
+            },
+          }
+        },
+      }
+
+      return {
+        watcher,
+        trigger(dir: string, event: string, filename: string | null) {
+          callbacks.get(dir)?.(event, filename)
+        },
+        emitError(dir: string, err: NodeJS.ErrnoException) {
+          const cb = errorCallbacks.get(dir)
+          if (!cb) throw err
+          cb(err)
+        },
+        watchCount(dir: string) {
+          return watchCalls.get(dir) ?? 0
+        },
+        closedCount(dir: string) {
+          return closedCounts.get(dir) ?? 0
+        },
+      }
+    }
+
+    it('logs one WARN, closes handle, keeps running, and re-arms after backoff when dir still exists', () => {
+      const mock = createErrorableMockWatcher()
+      const { writer, entries } = createMockLogWriter()
+      const warnSpy = vi.fn()
+      const childSpy = vi.spyOn(logger, 'child').mockReturnValue({
+        warn: warnSpy,
+        error: vi.fn(),
+        info: vi.fn(),
+        debug: vi.fn(),
+      } as unknown as ReturnType<typeof logger.child>)
+
+      try {
+        const observer = createFileChangeObserver({
+          watcher: mock.watcher,
+          logWriter: writer,
+          privacyFilter: createTestPrivacyFilter(),
+          config: defaultConfig(['/project']),
+          debounceMs: 50,
+          rearmBackoffMs: 1_000,
+          dirExists: () => true,
+        })
+
+        observer.start()
+        expect(mock.watchCount('/project')).toBe(1)
+
+        const err = Object.assign(new Error('operation not permitted, watch'), { code: 'EPERM' })
+        expect(() => mock.emitError('/project', err)).not.toThrow()
+        // Duplicate error from the same failing handle must be ignored (only one WARN/close)
+        expect(() => mock.emitError('/project', err)).not.toThrow()
+
+        expect(observer.isRunning()).toBe(true)
+        expect(mock.closedCount('/project')).toBe(1)
+        expect(warnSpy).toHaveBeenCalledTimes(1)
+        expect(warnSpy.mock.calls[0]![0]).toMatchObject({ dir: '/project', code: 'EPERM' })
+
+        // Before backoff elapses, not yet re-armed
+        vi.advanceTimersByTime(500)
+        expect(mock.watchCount('/project')).toBe(1)
+
+        // After backoff elapses, re-armed and delivering events again
+        vi.advanceTimersByTime(600)
+        expect(mock.watchCount('/project')).toBe(2)
+
+        mock.trigger('/project', 'change', 'recovered.ts')
+        vi.advanceTimersByTime(100)
+        expect(entries).toHaveLength(1)
+        expect(entries[0]).toContain('recovered.ts')
+
+        observer.stop()
+      } finally {
+        childSpy.mockRestore()
+      }
+    })
+
+    it('drops the dir without re-arming when it no longer exists', () => {
+      const mock = createErrorableMockWatcher()
+      const { writer } = createMockLogWriter()
+      let exists = true
+
+      const observer = createFileChangeObserver({
+        watcher: mock.watcher,
+        logWriter: writer,
+        privacyFilter: createTestPrivacyFilter(),
+        config: defaultConfig(['/ephemeral']),
+        rearmBackoffMs: 1_000,
+        dirExists: () => exists,
+      })
+
+      observer.start()
+      exists = false
+
+      const err = Object.assign(new Error('operation not permitted, watch'), { code: 'EPERM' })
+      expect(() => mock.emitError('/ephemeral', err)).not.toThrow()
+
+      expect(observer.isRunning()).toBe(true)
+      expect(mock.closedCount('/ephemeral')).toBe(1)
+
+      vi.advanceTimersByTime(5_000)
+      expect(mock.watchCount('/ephemeral')).toBe(1)
+      observer.stop()
+    })
+
+    it('stop() cancels pending re-arm timers', () => {
+      const mock = createErrorableMockWatcher()
+      const { writer } = createMockLogWriter()
+      const observer = createFileChangeObserver({
+        watcher: mock.watcher,
+        logWriter: writer,
+        privacyFilter: createTestPrivacyFilter(),
+        config: defaultConfig(['/project']),
+        rearmBackoffMs: 1_000,
+        dirExists: () => true,
+      })
+
+      observer.start()
+      const err = Object.assign(new Error('operation not permitted, watch'), { code: 'EPERM' })
+      mock.emitError('/project', err)
+
+      observer.stop()
+      vi.advanceTimersByTime(5_000)
+      expect(mock.watchCount('/project')).toBe(1)
+    })
+  })
 })
+
+describe.runIf(process.platform === 'win32')(
+  'FileChangeObserver — real Windows recursive watch + delete',
+  () => {
+    it('removing a recursively watched temp dir raises no uncaughtException', async () => {
+      const root = mkdtempSync(join(tmpdir(), 'scns-watch-err-'))
+      const watched = join(root, 'target')
+      const nested = join(watched, 'sub')
+      mkdirSync(nested, { recursive: true })
+      writeFileSync(join(nested, 'file.txt'), 'hello', 'utf-8')
+
+      const uncaught: unknown[] = []
+      const onUncaught = (err: unknown) => {
+        uncaught.push(err)
+      }
+      process.on('uncaughtException', onUncaught)
+
+      const { writer } = createMockLogWriter()
+      const observer = createFileChangeObserver({
+        watcher: createNativeFileWatcher(),
+        logWriter: writer,
+        privacyFilter: createTestPrivacyFilter(),
+        config: defaultConfig([watched]),
+        rearmBackoffMs: 100,
+      })
+
+      try {
+        observer.start()
+        expect(observer.isRunning()).toBe(true)
+        rmSync(watched, { recursive: true, force: true })
+        await new Promise((r) => setTimeout(r, 400))
+        expect(uncaught).toEqual([])
+        expect(observer.isRunning()).toBe(true)
+      } finally {
+        observer.stop()
+        process.off('uncaughtException', onUncaught)
+        rmSync(root, { recursive: true, force: true })
+      }
+    })
+  },
+)

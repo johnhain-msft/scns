@@ -6,7 +6,11 @@ import { createConfigChangeObserver } from '../../../../src/observe/discovery/co
 import type { ConfigChangeObserverOptions } from '../../../../src/observe/discovery/config-change-observer.js'
 import type { Observation } from '../../../../src/observe/types.js'
 import { ObservationType } from '../../../../src/observe/types.js'
-import type { FileWatcher } from '../../../../src/observe/observers/file-changes.js'
+import {
+  createNativeFileWatcher,
+  type FileWatcher,
+} from '../../../../src/observe/observers/file-changes.js'
+import { logger } from '../../../../src/shared/logger.js'
 
 function makeTempDir(): string {
   return mkdtempSync(join(tmpdir(), 'scns-config-change-observer-'))
@@ -424,4 +428,156 @@ describe('createConfigChangeObserver', () => {
       expect(obs.timestamp).toBeTruthy()
     })
   })
+
+  describe('watcher error recovery', () => {
+    function createErrorableMockWatcher() {
+      const callbacks = new Map<string, WatchCallback>()
+      const errorCallbacks = new Map<string, (err: NodeJS.ErrnoException) => void>()
+      const watchCalls = new Map<string, number>()
+      const closedCounts = new Map<string, number>()
+
+      const watcher: FileWatcher = {
+        watch(dir, _options, callback, onError) {
+          watchCalls.set(dir, (watchCalls.get(dir) ?? 0) + 1)
+          callbacks.set(dir, callback)
+          if (onError) errorCallbacks.set(dir, onError)
+          else errorCallbacks.delete(dir)
+          return {
+            close() {
+              closedCounts.set(dir, (closedCounts.get(dir) ?? 0) + 1)
+            },
+          }
+        },
+      }
+
+      return {
+        watcher,
+        trigger(dir: string) {
+          callbacks.get(dir)?.('change', 'settings.json')
+        },
+        emitError(dir: string, err: NodeJS.ErrnoException) {
+          const cb = errorCallbacks.get(dir)
+          if (!cb) throw err
+          cb(err)
+        },
+        watchCount(dir: string) {
+          return watchCalls.get(dir) ?? 0
+        },
+        closedCount(dir: string) {
+          return closedCounts.get(dir) ?? 0
+        },
+      }
+    }
+
+    it('logs one WARN, closes handle, keeps running, and re-arms when dir still exists', () => {
+      writeSettingsJson(tempHome, { 'srv-1': { command: 'node', args: [] } })
+      const claudeDir = join(tempHome, '.claude')
+      const mock = createErrorableMockWatcher()
+      const warnSpy = vi.fn()
+      const childSpy = vi.spyOn(logger, 'child').mockReturnValue({
+        warn: warnSpy,
+        error: vi.fn(),
+        info: vi.fn(),
+        debug: vi.fn(),
+      } as unknown as ReturnType<typeof logger.child>)
+
+      try {
+        const { observer, mockLogWriter } = makeObserver({
+          watcher: mock.watcher,
+          rearmBackoffMs: 1_000,
+        })
+        observer.start()
+        expect(mock.watchCount(claudeDir)).toBe(1)
+
+        const err = Object.assign(new Error('operation not permitted, watch'), { code: 'EPERM' })
+        expect(() => mock.emitError(claudeDir, err)).not.toThrow()
+        expect(() => mock.emitError(claudeDir, err)).not.toThrow()
+
+        expect(observer.isRunning()).toBe(true)
+        expect(mock.closedCount(claudeDir)).toBe(1)
+        expect(warnSpy).toHaveBeenCalledTimes(1)
+        expect(warnSpy.mock.calls[0]![0]).toMatchObject({ dir: claudeDir, code: 'EPERM' })
+
+        vi.advanceTimersByTime(1_100)
+        expect(mock.watchCount(claudeDir)).toBe(2)
+
+        writeSettingsJson(tempHome, {
+          'srv-1': { command: 'node', args: [] },
+          'srv-2': { command: 'node', args: [] },
+        })
+        mock.trigger(claudeDir)
+        vi.advanceTimersByTime(600)
+        expect(mockLogWriter.getWritten()).toHaveLength(1)
+        expect(mockLogWriter.getWritten()[0]!.content).toBe('MCP server added: srv-2')
+
+        observer.stop()
+      } finally {
+        childSpy.mockRestore()
+      }
+    })
+
+    it('drops the dir without re-arming once deleted', () => {
+      writeSettingsJson(tempHome, {})
+      const claudeDir = join(tempHome, '.claude')
+      const mock = createErrorableMockWatcher()
+
+      const { observer } = makeObserver({
+        watcher: mock.watcher,
+        rearmBackoffMs: 1_000,
+      })
+      observer.start()
+      rmSync(claudeDir, { recursive: true, force: true })
+
+      const err = Object.assign(new Error('operation not permitted, watch'), { code: 'EPERM' })
+      expect(() => mock.emitError(claudeDir, err)).not.toThrow()
+
+      expect(observer.isRunning()).toBe(true)
+      expect(mock.closedCount(claudeDir)).toBe(1)
+
+      vi.advanceTimersByTime(5_000)
+      expect(mock.watchCount(claudeDir)).toBe(1)
+      observer.stop()
+    })
+  })
 })
+
+describe.runIf(process.platform === 'win32')(
+  'createConfigChangeObserver — real Windows recursive watch + delete',
+  () => {
+    it('removing a watched config dir raises no uncaughtException', async () => {
+      const tempHome = makeTempDir()
+      const tempCwd = makeTempDir()
+      const claudeDir = join(tempHome, '.claude')
+      writeSettingsJson(tempHome, {})
+
+      const uncaught: unknown[] = []
+      const onUncaught = (err: unknown) => {
+        uncaught.push(err)
+      }
+      process.on('uncaughtException', onUncaught)
+
+      const observer = createConfigChangeObserver({
+        logWriter: createMockLogWriter(),
+        config: { enabled: true, optIn: false },
+        watcher: createNativeFileWatcher(),
+        homeDir: tempHome,
+        cwd: tempCwd,
+        rearmBackoffMs: 100,
+      })
+
+      try {
+        observer.start()
+        expect(observer.isRunning()).toBe(true)
+        rmSync(claudeDir, { recursive: true, force: true })
+        await new Promise((r) => setTimeout(r, 400))
+        expect(uncaught).toEqual([])
+        expect(observer.isRunning()).toBe(true)
+      } finally {
+        observer.stop()
+        process.off('uncaughtException', onUncaught)
+        rmSync(tempHome, { recursive: true, force: true })
+        rmSync(tempCwd, { recursive: true, force: true })
+      }
+    })
+  },
+)
