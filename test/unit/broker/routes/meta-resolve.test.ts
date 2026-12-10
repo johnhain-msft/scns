@@ -179,8 +179,8 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     expect(res.body.brokerUrl).toBe('http://127.0.0.1:3500')
   })
 
-  it('refuses a running row once the supervisor heartbeat itself goes stale (>60s)', async () => {
-    seedProject('running', 3500, new Date(Date.now() - 10_000).toISOString())
+  it('refuses a running row once both the supervisor heartbeat and row last_seen_at are stale (>60s)', async () => {
+    seedProject('running', 3500, new Date(Date.now() - 90_000).toISOString())
     const meta = new Database(metaDbPath)
     recordSupervisorHeartbeat(meta, Date.now() - 90_000)
     meta.close()
@@ -197,6 +197,21 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     const verifyMeta = new Database(metaDbPath, { readonly: true })
     expect(getProject(verifyMeta, 'cosmere-rpg')!.lastResolvedAt).toBeNull()
     verifyMeta.close()
+  })
+
+  it('stays routable on a mixed-version rollback where row last_seen_at is fresh even if heartbeat is stale', async () => {
+    seedProject('running', 3500, new Date(Date.now() - 10_000).toISOString())
+    const meta = new Database(metaDbPath)
+    recordSupervisorHeartbeat(meta, Date.now() - 90_000)
+    meta.close()
+
+    const res = await request(
+      server,
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+    )
+    expect(res.status).toBe(200)
+    expect(res.body.resolved).toBe(true)
+    expect(res.body.brokerUrl).toBe('http://127.0.0.1:3500')
   })
 
   it('createMetaSupervisor stamps supervisor_heartbeat_at during tickOnce', async () => {

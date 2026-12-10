@@ -160,7 +160,8 @@ export function isProcessAlive(pid: number, kill: KillProbe = process.kill): boo
  * When the process now holding `pid` started (epoch ms), or null when the OS
  * cannot say. Null always degrades to the old liveness-only behaviour.
  *
- * win32 asks .NET (one PowerShell launch, ~1s); linux reads /proc. Other
+ * win32 asks WMI/CIM (`Win32_Process`, one PowerShell launch, ~1s — readable
+ * even for SYSTEM/elevated processes without admin); linux reads /proc. Other
  * platforms return null rather than parse `ps` output this suite cannot run.
  */
 export function processStartTimeMs(
@@ -273,26 +274,17 @@ export function readLiveBrokerPid(
   const leaseLapsed =
     record.heartbeatMs !== undefined &&
     leaseAgeMs(path, now) > pidfileLeaseStaleAfterMs(record.heartbeatMs)
-  if (options.verifyIdentity === true || leaseLapsed) {
-    const startTimeOf = options.startTimeOf ?? processStartTimeMs
-    const started = record.startedAt > 0 ? startTimeOf(record.pid) : null
-    const recycled =
-      started !== null &&
-      record.startedAt > 0 &&
-      started > record.startedAt + PID_REUSE_TOLERANCE_MS
-    // A lease-bearing holder whose lease lapsed must be positively corroborated
-    // as predating its pidfile; if the OS cannot inspect the process (protected
-    // process, access denied, or failed lookup), drop the stale pidfile so a
-    // recycled pid can never wedge successors forever. Non-leased records
-    // (older builds) keep degrading to liveness when start time is unknown.
-    if (recycled || (leaseLapsed && started === null)) {
-      removeBrokerPidfile(path)
-      return null
-    }
+  if (
+    (options.verifyIdentity === true || leaseLapsed) &&
+    isRecycledPid(record, options.startTimeOf)
+  ) {
+    removeBrokerPidfile(path)
+    return null
   }
-  // A lapsed lease on a GENUINE holder (start time confirmed to predate the
-  // record) means it is alive but not beating (wedged, or just resumed from
-  // sleep). Still alive: never start a second.
+  // A lapsed lease on a GENUINE holder — or when the OS lookup transiently
+  // fails — keeps the pidfile rather than risking two concurrent supervisors.
+  // On Windows, CIM reads CreationDate even for SYSTEM/PPL processes, so real
+  // recycled pids are caught by `isRecycledPid` above.
   return record.pid
 }
 

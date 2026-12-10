@@ -275,7 +275,7 @@ describe('readLiveBrokerPid — recycled pids', () => {
     }
   })
 
-  it('drops a lapsed-lease pidfile when process start time cannot be read (uncorroborated holder)', () => {
+  it('keeps a lapsed-lease pidfile when startTimeOf transiently returns null (never split-brains a sleeping holder)', () => {
     const home = tmpHome()
     try {
       const p = brokerPidfilePath(home, 3456)
@@ -283,8 +283,8 @@ describe('readLiveBrokerPid — recycled pids', () => {
       const tenMinutesAgo = new Date(Date.now() - 600_000)
       utimesSync(p, tenMinutesAgo, tenMinutesAgo)
       const startTimeOf = vi.fn(() => null)
-      expect(readLiveBrokerPid(p, alive, process.pid, { startTimeOf })).toBeNull()
-      expect(existsSync(p)).toBe(false)
+      expect(readLiveBrokerPid(p, alive, process.pid, { startTimeOf })).toBe(RECORD.pid)
+      expect(existsSync(p)).toBe(true)
     } finally {
       rmSync(home, { recursive: true, force: true })
     }

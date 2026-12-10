@@ -72,10 +72,11 @@ export const SUPERVISOR_HEARTBEAT_KEY = 'supervisor_heartbeat_at'
  * True when a `running` row can no longer be trusted because supervision went
  * silent for more than {@link RUNNING_ROW_STALE_MS}.
  *
- * When `supervisorHeartbeatAt` is present and valid, staleness is judged by the
- * supervisor's own heartbeat so one slow serial action (e.g. a 55s restart on
- * another project) cannot make healthy siblings appear stale. When absent
- * (legacy DB or direct unit fixtures), falls back to the row's `lastSeenAt`.
+ * Freshness from EITHER the supervisor's `meta_state` heartbeat (protects
+ * healthy siblings during a slow serial tick) OR the row's own `lastSeenAt`
+ * (protects mixed-version rollbacks where an older meta-broker does not write
+ * `meta_state`) counts as live. Stale only when every available timestamp is
+ * older than {@link RUNNING_ROW_STALE_MS}.
  */
 export function isRunningRowStale(
   row: Pick<ProjectRow, 'status' | 'lastSeenAt'>,
@@ -83,15 +84,17 @@ export function isRunningRowStale(
   supervisorHeartbeatAt?: string | null,
 ): boolean {
   if (row.status !== 'running') return false
-  if (supervisorHeartbeatAt !== undefined && supervisorHeartbeatAt !== null) {
-    const hb = Date.parse(supervisorHeartbeatAt)
-    if (Number.isFinite(hb)) {
-      return nowMs - hb > RUNNING_ROW_STALE_MS
-    }
-  }
-  if (row.lastSeenAt === null) return false
-  const seen = Date.parse(row.lastSeenAt)
-  return Number.isFinite(seen) && nowMs - seen > RUNNING_ROW_STALE_MS
+  const hb =
+    supervisorHeartbeatAt !== undefined && supervisorHeartbeatAt !== null
+      ? Date.parse(supervisorHeartbeatAt)
+      : Number.NaN
+  const seen = row.lastSeenAt !== null ? Date.parse(row.lastSeenAt) : Number.NaN
+  const hasHb = Number.isFinite(hb)
+  const hasSeen = Number.isFinite(seen)
+  if (!hasHb && !hasSeen) return false
+  if (hasHb && nowMs - hb <= RUNNING_ROW_STALE_MS) return false
+  if (hasSeen && nowMs - seen <= RUNNING_ROW_STALE_MS) return false
+  return true
 }
 
 /** Stamp the supervisor liveness heartbeat in `meta_state`. */
