@@ -42,6 +42,7 @@ import { shutdownMiddleware, type ShutdownManager } from './shutdown.js'
 import { registerTools } from './tools/register-tools.js'
 import { registerRoutes } from './routes/index.js'
 import {
+  getSupervisorHeartbeatAt,
   isRunningRowStale,
   resolveProjectForPath,
   wakeIdleProject,
@@ -807,7 +808,8 @@ export function createBrokerServer(
       // not a child: routing to its port hands the session a dead URL for its
       // whole life. `child-failing` is retryable in every shipped extension, so
       // the session waits for supervision to come back instead.
-      if (isRunningRowStale(project)) {
+      const supervisorHeartbeatAt = getSupervisorHeartbeatAt(metaDb)
+      if (isRunningRowStale(project, Date.now(), supervisorHeartbeatAt)) {
         res.status(200).json({
           resolved: false,
           reason: 'child-failing',

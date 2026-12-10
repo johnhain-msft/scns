@@ -45,6 +45,7 @@ import {
   listProjects,
   persistDesiredPort,
   recordHealthFailure,
+  recordSupervisorHeartbeat,
   resetHealthFailures,
   stickyDesiredPort,
   updateChildState,
@@ -158,6 +159,8 @@ const DEFAULT_POLICY: TickPolicy = {
 }
 
 const DEFAULT_INTERVAL_MS = 5_000
+/** Heartbeat cadence written to `meta_state` so slow serial ticks never age out healthy siblings. */
+const SUPERVISOR_HEARTBEAT_INTERVAL_MS = 15_000
 
 /** Grace for each escalation step of a deliberate stop to take effect. */
 const STOP_GRACE_MS = 5_000
@@ -400,8 +403,17 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
    */
   const prunedAdoptions = new Map<string, number>()
   let timer: ReturnType<typeof setTimeout> | null = null
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null
   let stopped = false
   let coldStartSweepDone = false
+
+  function pulseSupervisorHeartbeat(): void {
+    try {
+      recordSupervisorHeartbeat(cfg.db, now())
+    } catch {
+      /* db may be closed during shutdown */
+    }
+  }
 
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
@@ -1453,57 +1465,66 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
   }
 
   async function tickOnce(): Promise<void> {
-    if (!coldStartSweepDone) {
-      coldStartSweepDone = true
-      await parkStaleColdStartProjects()
-    }
-    // An adopted child has no exit event; this is its equivalent.
-    pruneDeadAdopted()
-    const plan = planTick(cfg.db, {
-      nowMs: now(),
-      policy,
-      restartHistoryByProject: restartHistory,
-      lastRestartByProject: lastRestart,
-      idleMsByProject: lastRequestAgeMs,
-      lastReapAttemptByProject: lastReapAttempt,
-    })
-    for (const action of plan.actions) {
-      try {
-        switch (action.kind) {
-          case 'spawn':
-            if (!live.has(action.projectId)) {
-              // A planned spawn is a fresh start — first spawn, operator
-              // `meta reset`, or a failed-retry. The previous incarnation's
-              // in-memory restart charges must not carry over (a reset project
-              // inheriting a spent budget re-suspends on its first failure
-              // streak having been given zero new restarts). Stamp the attempt
-              // BEFORE spawning so a spawn that throws (anchored port still
-              // occupied by a zombie) re-arms the failed-retry backoff instead
-              // of being re-planned — port-probed and error-logged — every tick.
-              restartHistory.delete(action.projectId)
-              lastRestart.set(action.projectId, now())
-              await spawnChild(action.projectId, action.projectRoot)
-            }
-            break
-          case 'probe':
-            await probeChild(action.projectId, action.boundPort, action.instanceId)
-            break
-          case 'restart':
-            await restartChild(action.projectId)
-            break
-          case 'suspend':
-            await suspendChild(action.projectId, action.reason)
-            break
-          case 'stop-idle':
-            await stopIdleChild(action.projectId, action.reason)
-            break
-          case 'stop-operator':
-            await stopOperatorChild(action.projectId, action.boundPort, action.reason)
-            break
-        }
-      } catch (err) {
-        log.error({ err, action }, 'meta-supervisor: tick action failed')
+    pulseSupervisorHeartbeat()
+    const inTickHeartbeat = setInterval(pulseSupervisorHeartbeat, SUPERVISOR_HEARTBEAT_INTERVAL_MS)
+    inTickHeartbeat.unref()
+    try {
+      if (!coldStartSweepDone) {
+        coldStartSweepDone = true
+        await parkStaleColdStartProjects()
       }
+      // An adopted child has no exit event; this is its equivalent.
+      pruneDeadAdopted()
+      const plan = planTick(cfg.db, {
+        nowMs: now(),
+        policy,
+        restartHistoryByProject: restartHistory,
+        lastRestartByProject: lastRestart,
+        idleMsByProject: lastRequestAgeMs,
+        lastReapAttemptByProject: lastReapAttempt,
+      })
+      for (const action of plan.actions) {
+        try {
+          switch (action.kind) {
+            case 'spawn':
+              if (!live.has(action.projectId)) {
+                // A planned spawn is a fresh start — first spawn, operator
+                // `meta reset`, or a failed-retry. The previous incarnation's
+                // in-memory restart charges must not carry over (a reset project
+                // inheriting a spent budget re-suspends on its first failure
+                // streak having been given zero new restarts). Stamp the attempt
+                // BEFORE spawning so a spawn that throws (anchored port still
+                // occupied by a zombie) re-arms the failed-retry backoff instead
+                // of being re-planned — port-probed and error-logged — every tick.
+                restartHistory.delete(action.projectId)
+                lastRestart.set(action.projectId, now())
+                await spawnChild(action.projectId, action.projectRoot)
+              }
+              break
+            case 'probe':
+              await probeChild(action.projectId, action.boundPort, action.instanceId)
+              break
+            case 'restart':
+              await restartChild(action.projectId)
+              break
+            case 'suspend':
+              await suspendChild(action.projectId, action.reason)
+              break
+            case 'stop-idle':
+              await stopIdleChild(action.projectId, action.reason)
+              break
+            case 'stop-operator':
+              await stopOperatorChild(action.projectId, action.boundPort, action.reason)
+              break
+          }
+        } catch (err) {
+          log.error({ err, action }, 'meta-supervisor: tick action failed')
+        }
+        pulseSupervisorHeartbeat()
+      }
+    } finally {
+      clearInterval(inTickHeartbeat)
+      pulseSupervisorHeartbeat()
     }
   }
 
@@ -1519,11 +1540,18 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
   return {
     start(): void {
       log.info({ intervalMs, brokerEntry: cfg.brokerEntry }, 'meta-supervisor: starting')
+      pulseSupervisorHeartbeat()
+      heartbeatTimer = setInterval(pulseSupervisorHeartbeat, SUPERVISOR_HEARTBEAT_INTERVAL_MS)
+      heartbeatTimer.unref()
       scheduleNext()
     },
     async stop(): Promise<void> {
       stopped = true
       if (timer) clearTimeout(timer)
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer)
+        heartbeatTimer = null
+      }
       log.info({ children: live.size }, 'meta-supervisor: stopping')
 
       // Shutdown stops children in PARALLEL and does not route through
