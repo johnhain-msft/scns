@@ -11,7 +11,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest'
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import {
   mkdtempSync,
   rmSync,
@@ -274,6 +274,51 @@ describe('readLiveBrokerPid — recycled pids', () => {
       rmSync(home, { recursive: true, force: true })
     }
   })
+
+  it('drops a lapsed-lease pidfile when process start time cannot be read (uncorroborated holder)', () => {
+    const home = tmpHome()
+    try {
+      const p = brokerPidfilePath(home, 3456)
+      writeBrokerPidfile(p, { ...RECORD, heartbeatMs: 10_000 })
+      const tenMinutesAgo = new Date(Date.now() - 600_000)
+      utimesSync(p, tenMinutesAgo, tenMinutesAgo)
+      const startTimeOf = vi.fn(() => null)
+      expect(readLiveBrokerPid(p, alive, process.pid, { startTimeOf })).toBeNull()
+      expect(existsSync(p)).toBe(false)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps a genuine holder with a lapsed lease when startTimeOf confirms it predates the record', () => {
+    const home = tmpHome()
+    try {
+      const p = brokerPidfilePath(home, 3456)
+      writeBrokerPidfile(p, { ...RECORD, heartbeatMs: 10_000 })
+      const tenMinutesAgo = new Date(Date.now() - 600_000)
+      utimesSync(p, tenMinutesAgo, tenMinutesAgo)
+      const startTimeOf = vi.fn(() => RECORD.startedAt - 2_000)
+      expect(readLiveBrokerPid(p, alive, process.pid, { startTimeOf })).toBe(RECORD.pid)
+      expect(existsSync(p)).toBe(true)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps a non-leased pidfile when startTimeOf returns null (older builds / unsupported OS)', () => {
+    const home = tmpHome()
+    try {
+      const p = brokerPidfilePath(home, 3456)
+      writeBrokerPidfile(p, RECORD)
+      const startTimeOf = vi.fn(() => null)
+      expect(readLiveBrokerPid(p, alive, process.pid, { verifyIdentity: true, startTimeOf })).toBe(
+        RECORD.pid,
+      )
+      expect(existsSync(p)).toBe(true)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('heartbeatPidfile', () => {
@@ -312,4 +357,44 @@ describe('processStartTimeMs', () => {
       child.kill()
     }
   }, 30_000)
+
+  it.runIf(process.platform === 'win32')(
+    'reads start time for a SYSTEM-owned process (svchost) and reclaims a stale pidfile holding it',
+    () => {
+      const lookup = spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          '(Get-CimInstance Win32_Process -Filter "Name=\'svchost.exe\'" | Select-Object -First 1).ProcessId',
+        ],
+        { encoding: 'utf-8', windowsHide: true, timeout: 15_000 },
+      )
+      const svchostPid = Number(lookup.stdout.trim())
+      expect(Number.isInteger(svchostPid) && svchostPid > 0).toBe(true)
+
+      const started = processStartTimeMs(svchostPid)
+      expect(started).not.toBeNull()
+
+      const home = tmpHome()
+      try {
+        const p = brokerPidfilePath(home, 3456)
+        writeBrokerPidfile(p, {
+          pid: svchostPid,
+          port: 3456,
+          startedAt: started! - 3_600_000,
+          execPath: process.execPath,
+          heartbeatMs: 10_000,
+        })
+        const oneHourAgo = new Date(Date.now() - 3_600_000)
+        utimesSync(p, oneHourAgo, oneHourAgo)
+        expect(readLiveBrokerPid(p, process.kill, process.pid, { verifyIdentity: true })).toBeNull()
+        expect(existsSync(p)).toBe(false)
+      } finally {
+        rmSync(home, { recursive: true, force: true })
+      }
+    },
+    30_000,
+  )
 })

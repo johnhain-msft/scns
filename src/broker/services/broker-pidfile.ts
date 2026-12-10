@@ -170,13 +170,17 @@ export function processStartTimeMs(
   if (!Number.isInteger(pid) || pid <= 0) return null
   try {
     if (platform === 'win32') {
+      // Query WMI/CIM rather than .NET Process.StartTime: GetProcessById().StartTime
+      // fails with Access Denied for SYSTEM/service/elevated processes (svchost,
+      // lsass, WmiPrvSE) when called without admin rights, whereas CIM Win32_Process
+      // returns CreationDate for those processes under a standard user token.
       const res = spawnSync(
         'powershell.exe',
         [
           '-NoProfile',
           '-NonInteractive',
           '-Command',
-          `[Console]::Out.Write([System.Diagnostics.Process]::GetProcessById(${pid}).StartTime.ToUniversalTime().ToString('o'))`,
+          `$p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=${pid}' -Property CreationDate; if ($p -and $p.CreationDate) { [Console]::Out.Write($p.CreationDate.ToUniversalTime().ToString('o')) }`,
         ],
         { encoding: 'utf-8', windowsHide: true, timeout: 15_000 },
       )
@@ -269,15 +273,26 @@ export function readLiveBrokerPid(
   const leaseLapsed =
     record.heartbeatMs !== undefined &&
     leaseAgeMs(path, now) > pidfileLeaseStaleAfterMs(record.heartbeatMs)
-  if (
-    (options.verifyIdentity === true || leaseLapsed) &&
-    isRecycledPid(record, options.startTimeOf)
-  ) {
-    removeBrokerPidfile(path)
-    return null
+  if (options.verifyIdentity === true || leaseLapsed) {
+    const startTimeOf = options.startTimeOf ?? processStartTimeMs
+    const started = record.startedAt > 0 ? startTimeOf(record.pid) : null
+    const recycled =
+      started !== null &&
+      record.startedAt > 0 &&
+      started > record.startedAt + PID_REUSE_TOLERANCE_MS
+    // A lease-bearing holder whose lease lapsed must be positively corroborated
+    // as predating its pidfile; if the OS cannot inspect the process (protected
+    // process, access denied, or failed lookup), drop the stale pidfile so a
+    // recycled pid can never wedge successors forever. Non-leased records
+    // (older builds) keep degrading to liveness when start time is unknown.
+    if (recycled || (leaseLapsed && started === null)) {
+      removeBrokerPidfile(path)
+      return null
+    }
   }
-  // A lapsed lease on a GENUINE holder means it is alive but not beating
-  // (wedged, or just resumed from sleep). Still alive: never start a second.
+  // A lapsed lease on a GENUINE holder (start time confirmed to predate the
+  // record) means it is alive but not beating (wedged, or just resumed from
+  // sleep). Still alive: never start a second.
   return record.pid
 }
 
