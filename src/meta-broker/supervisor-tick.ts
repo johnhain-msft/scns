@@ -357,6 +357,19 @@ function buildRestartInput(proj: ProjectRow, input: PlanTickInput): RestartDecis
   }
 }
 
+export function shouldParkAtColdStart(
+  proj: Pick<ProjectRow, 'status' | 'lastResolvedAt'>,
+  nowMs: number,
+  idleTimeoutMs: number = DEFAULT_IDLE_TIMEOUT_MS,
+): boolean {
+  if (proj.status !== 'running') return false
+  if (idleTimeoutMs <= 0) return false
+  if (proj.lastResolvedAt === null) return false
+  const resolvedAtMs = Date.parse(proj.lastResolvedAt)
+  if (Number.isNaN(resolvedAtMs)) return false
+  return nowMs - resolvedAtMs >= idleTimeoutMs
+}
+
 export function planTick(db: Database.Database, input: PlanTickInput): TickPlan {
   const projects = listProjects(db)
   const actions: TickAction[] = []

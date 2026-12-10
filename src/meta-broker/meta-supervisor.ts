@@ -52,7 +52,12 @@ import {
 } from './registry.js'
 import { allocatePort } from './port-allocator.js'
 import { swapChildBroker, type ChildSwapConfig, type ChildSwapResult } from './child-blue-green.js'
-import { planTick, DEFAULT_IDLE_TIMEOUT_MS, type TickPolicy } from './supervisor-tick.js'
+import {
+  planTick,
+  shouldParkAtColdStart,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  type TickPolicy,
+} from './supervisor-tick.js'
 
 const log = logger.child({ module: 'meta-supervisor' })
 
@@ -396,6 +401,7 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
   const prunedAdoptions = new Map<string, number>()
   let timer: ReturnType<typeof setTimeout> | null = null
   let stopped = false
+  let coldStartSweepDone = false
 
   const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
@@ -1409,7 +1415,48 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
     })
   }
 
+  /**
+   * Cold-start parking (fix e): when a fresh supervisor sees a `running` row
+   * with no live child and `last_resolved_at` already past the idle timeout,
+   * park it as `stopped`/`idle` so it wakes on demand instead of booting a
+   * broker only to reap it hours later. Null/unparseable `last_resolved_at` or
+   * an occupied port never parks.
+   */
+  async function parkStaleColdStartProjects(): Promise<void> {
+    const idleTimeoutMs = policy.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
+    if (idleTimeoutMs <= 0) return
+    const nowMs = now()
+    for (const proj of listProjects(cfg.db)) {
+      if (live.has(proj.projectId)) continue
+      if (!shouldParkAtColdStart(proj, nowMs, idleTimeoutMs)) continue
+      try {
+        const portToCheck = proj.boundPort ?? proj.desiredPort
+        if (portToCheck !== null && (await portInUse(portToCheck))) continue
+        const idleMs = nowMs - Date.parse(proj.lastResolvedAt!)
+        log.info(
+          { projectId: proj.projectId, lastResolvedAt: proj.lastResolvedAt, idleMs },
+          'meta-supervisor: parking stale running row at cold start as stopped/idle (wakes on demand)',
+        )
+        resetHealthFailures(cfg.db, proj.projectId)
+        updateChildState(cfg.db, proj.projectId, {
+          status: 'stopped',
+          stoppedReason: 'idle',
+          boundPort: null,
+          childPid: null,
+          instanceId: null,
+          lastSeenAt: new Date(nowMs).toISOString(),
+        })
+      } catch {
+        /* project removed or port probe failed — fail safe and let normal tick handle it */
+      }
+    }
+  }
+
   async function tickOnce(): Promise<void> {
+    if (!coldStartSweepDone) {
+      coldStartSweepDone = true
+      await parkStaleColdStartProjects()
+    }
     // An adopted child has no exit event; this is its equivalent.
     pruneDeadAdopted()
     const plan = planTick(cfg.db, {
