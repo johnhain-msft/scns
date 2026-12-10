@@ -641,13 +641,143 @@ describe('#61 — session-start reconciliation', () => {
     expect(src).not.toContain('shell: true')
   })
 
-  it('spawns detached and unref-ed so the stack outlives the Copilot session', () => {
-    const src = generateExtensionSource({
-      brokerUrl: 'http://localhost:3456',
-      reconcile: RECONCILE,
+  // 2026-12-09: copilot.exe runs every extension host in a kill-on-close job
+  // that allows no breakaway, so a `detached` child is still a member of it and
+  // died with the session that started it — taking the meta-broker and every
+  // project broker with it. These run the GENERATED reconcile code with its I/O
+  // stubbed, because what matters is what it launches, and how.
+  describe('launching the supervision root', () => {
+    const PIDFILE = 'C:\\Users\\jh\\.scns\\run\\watchdog-3456.pid'
+    const LOG = 'C:\\Users\\jh\\.scns\\logs\\watchdog.log'
+
+    function runReconcile(opts: {
+      brokerAnswers: boolean
+      pidfile: string | null
+      pidAlive?: boolean
+      leaseAgeMs?: number
+      wmi: () => string
+    }) {
+      const src = generateExtensionSource({
+        brokerUrl: 'http://localhost:3456',
+        reconcile: { ...RECONCILE, supervisorPidfilePath: PIDFILE, logPath: LOG },
+      })
+      const from = src.indexOf('// ── Session-start reconciliation (#61 option A)')
+      const to = src.indexOf('// ── Extension entry point', from)
+      const block = src.slice(from, to)
+
+      const enoent = (): never => {
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+      }
+      const calls = {
+        wmi: [] as string[][],
+        spawn: [] as unknown[][],
+        recorded: [] as Array<[string, boolean | undefined]>,
+      }
+      const fakeProcess = {
+        platform: 'win32',
+        env: {},
+        pid: 1,
+        kill: (): void => {
+          if (opts.pidAlive === false) enoent()
+        },
+      }
+      const factory = new Function(
+        'spawn',
+        'execFileSync',
+        'mkdirSync',
+        'openSync',
+        'closeSync',
+        'rmSync',
+        'statSync',
+        'readFileSync',
+        'appendFileSync',
+        'dirname',
+        'fetch',
+        'process',
+        'AbortSignal',
+        'authHeaders',
+        'recordBrokerResolution',
+        'IS_TEAM_MODE',
+        'BROKER_URL',
+        `${block}; return ensureBrokerAlive;`,
+      )
+      const ensureBrokerAlive = factory(
+        (...args: unknown[]) => {
+          calls.spawn.push(args)
+          return { pid: 999, unref: () => {} }
+        },
+        (file: string, args: string[]) => {
+          calls.wmi.push([file, ...args])
+          return opts.wmi()
+        },
+        () => undefined,
+        () => 3,
+        () => undefined,
+        () => undefined,
+        (p: string) =>
+          p === PIDFILE ? { mtimeMs: Date.now() - (opts.leaseAgeMs ?? 0) } : enoent(),
+        (p: string) => (p === PIDFILE && opts.pidfile !== null ? opts.pidfile : enoent()),
+        () => undefined,
+        (p: string) => p.slice(0, p.lastIndexOf('\\')),
+        async () => {
+          if (!opts.brokerAnswers) throw new Error('ECONNREFUSED')
+          return { status: 200 }
+        },
+        fakeProcess,
+        AbortSignal,
+        () => ({}),
+        (message: string, visible?: boolean) => calls.recorded.push([message, visible]),
+        false,
+        'http://localhost:3456',
+      ) as () => Promise<void>
+      return { ensureBrokerAlive, calls }
+    }
+
+    it('starts the root through WMI when the broker answers but no supervisor holds a lease', async () => {
+      const { ensureBrokerAlive, calls } = runReconcile({
+        brokerAnswers: true,
+        pidfile: null,
+        wmi: () => '0 4321',
+      })
+      await ensureBrokerAlive()
+      expect(calls.wmi).toHaveLength(1)
+      expect(calls.wmi[0]![0]).toBe('powershell.exe')
+      expect(calls.wmi[0]!.join(' ')).toContain('Win32_Process')
+      expect(calls.spawn).toHaveLength(0)
+      const [message, visible] = calls.recorded.at(-1)!
+      expect(message).toContain('supervisor-down')
+      expect(message).toContain('via wmi (pid 4321)')
+      expect(visible).toBe(false)
     })
-    expect(src).toContain('detached: true')
-    expect(src).toContain('.unref()')
+
+    it('leaves a live, leased supervision root alone', async () => {
+      const { ensureBrokerAlive, calls } = runReconcile({
+        brokerAnswers: true,
+        pidfile: JSON.stringify({ pid: 77, port: 0, startedAt: 1, heartbeatMs: 10_000 }),
+        leaseAgeMs: 2_000,
+        wmi: () => '0 4321',
+      })
+      await ensureBrokerAlive()
+      expect(calls.wmi).toHaveLength(0)
+      expect(calls.spawn).toHaveLength(0)
+    })
+
+    it('falls back to a detached spawn when WMI fails, and says loudly that it will not last', async () => {
+      const { ensureBrokerAlive, calls } = runReconcile({
+        brokerAnswers: true,
+        pidfile: null,
+        wmi: () => {
+          throw new Error('blocked by policy')
+        },
+      })
+      await ensureBrokerAlive()
+      expect(calls.spawn).toHaveLength(1)
+      expect(calls.spawn[0]![2]).toMatchObject({ detached: true })
+      const [message, visible] = calls.recorded.at(-1)!
+      expect(message).toContain('blocked by policy')
+      expect(message).toContain('stops when the session exits')
+      expect(visible).toBe(true)
+    })
   })
 
   it('honours the SCNS_SESSION_RECONCILE=0 kill-switch', () => {
@@ -751,6 +881,8 @@ describe('#61 — generated source parses as a real ES module', () => {
             args: ['C:\\Users\\jh\\scns\\dist\\cli.js', 'watchdog', 'run'],
           },
           lockPath: 'C:\\Users\\jh\\.scns\\run\\session-reconcile.lock',
+          supervisorPidfilePath: 'C:\\Users\\jh\\.scns\\run\\watchdog-3456.pid',
+          logPath: 'C:\\Users\\jh\\.scns\\logs\\watchdog.log',
         },
       }),
     )

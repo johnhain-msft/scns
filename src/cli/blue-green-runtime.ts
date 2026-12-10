@@ -329,7 +329,11 @@ function resolvePlatformDeps(
           return null
         }
       }),
-    readLivePid: seams.readLivePid ?? ((): number | null => readLiveBrokerPid(pidfilePath)),
+    readLivePid:
+      seams.readLivePid ??
+      // Feeds `stopPid` (taskkill /T): verify the pid still belongs to the broker.
+      ((): number | null =>
+        readLiveBrokerPid(pidfilePath, process.kill, process.pid, { verifyIdentity: true })),
     stopPid: (pid: number): void =>
       runCommand(buildStopCommand(opts.platform, pid), { timeoutMs: 15_000 }),
     isAlive: seams.isAlive ?? ((pid: number): boolean => isProcessAlive(pid)),

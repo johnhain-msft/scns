@@ -9,10 +9,14 @@ import { createEventLog } from '../../../../src/broker/services/event-log.js'
 import { createBrokerServer, type BrokerServer } from '../../../../src/broker/server.js'
 import {
   applyMetaSchema,
+  getProject,
+  getSupervisorHeartbeatAt,
   recordHealthFailure,
+  recordSupervisorHeartbeat,
   registerProject,
   updateChildState,
 } from '../../../../src/meta-broker/registry.js'
+import { createMetaSupervisor } from '../../../../src/meta-broker/meta-supervisor.js'
 
 function request(
   server: Server,
@@ -70,7 +74,11 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     rmSync(tempDir, { recursive: true, force: true })
   })
 
-  function seedProject(status: 'running' | 'failed', boundPort: number | null): void {
+  function seedProject(
+    status: 'running' | 'failed',
+    boundPort: number | null,
+    lastSeenAt: string = new Date().toISOString(),
+  ): void {
     const meta = new Database(metaDbPath)
     applyMetaSchema(meta)
     registerProject(meta, {
@@ -82,7 +90,7 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
       boundPort,
       childPid: 123,
       instanceId: 'iid-1',
-      lastSeenAt: new Date().toISOString(),
+      lastSeenAt,
     })
     meta.close()
   }
@@ -129,6 +137,102 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     expect(res.body.resolved).toBe(false)
     expect(res.body.reason).toBe('child-failed')
     expect(res.body.projectId).toBe('cosmere-rpg')
+  })
+
+  // 2026-12-09: the supervisor was killed with the Copilot session that started
+  // it, so nothing cleared these rows. They kept saying `running`, and a session
+  // in ai-sdlc-factory was handed http://127.0.0.1:3525 with nothing listening.
+  it('does not hand out a running row that no supervisor has tended for minutes', async () => {
+    seedProject('running', 3500, new Date(Date.now() - 5 * 60_000).toISOString())
+    const res = await request(
+      server,
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+    )
+    expect(res.status).toBe(200)
+    expect(res.body.resolved).toBe(false)
+    // In the extension's retryable set: the session waits for supervision to
+    // return instead of latching a dead URL.
+    expect(res.body.reason).toBe('child-failing')
+    expect(res.body.stale).toBe(true)
+    expect(res.body.projectId).toBe('cosmere-rpg')
+    expect(res.body.brokerUrl).toBeUndefined()
+
+    const meta = new Database(metaDbPath, { readonly: true })
+    expect(getProject(meta, 'cosmere-rpg')!.lastResolvedAt).toBeNull()
+    meta.close()
+  })
+
+  it('keeps a healthy running row routable while the supervisor heartbeat is fresh (slow serial tick)', async () => {
+    // Another project's 55s restartChild can keep a healthy sibling's per-row
+    // last_seen_at past 60s even though the supervisor is alive and ticking.
+    seedProject('running', 3500, new Date(Date.now() - 90_000).toISOString())
+    const meta = new Database(metaDbPath)
+    recordSupervisorHeartbeat(meta, Date.now() - 5_000)
+    meta.close()
+
+    const res = await request(
+      server,
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+    )
+    expect(res.status).toBe(200)
+    expect(res.body.resolved).toBe(true)
+    expect(res.body.brokerUrl).toBe('http://127.0.0.1:3500')
+  })
+
+  it('refuses a running row once both the supervisor heartbeat and row last_seen_at are stale (>60s)', async () => {
+    seedProject('running', 3500, new Date(Date.now() - 90_000).toISOString())
+    const meta = new Database(metaDbPath)
+    recordSupervisorHeartbeat(meta, Date.now() - 90_000)
+    meta.close()
+
+    const res = await request(
+      server,
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+    )
+    expect(res.status).toBe(200)
+    expect(res.body.resolved).toBe(false)
+    expect(res.body.reason).toBe('child-failing')
+    expect(res.body.stale).toBe(true)
+
+    const verifyMeta = new Database(metaDbPath, { readonly: true })
+    expect(getProject(verifyMeta, 'cosmere-rpg')!.lastResolvedAt).toBeNull()
+    verifyMeta.close()
+  })
+
+  it('stays routable on a mixed-version rollback where row last_seen_at is fresh even if heartbeat is stale', async () => {
+    seedProject('running', 3500, new Date(Date.now() - 10_000).toISOString())
+    const meta = new Database(metaDbPath)
+    recordSupervisorHeartbeat(meta, Date.now() - 90_000)
+    meta.close()
+
+    const res = await request(
+      server,
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+    )
+    expect(res.status).toBe(200)
+    expect(res.body.resolved).toBe(true)
+    expect(res.body.brokerUrl).toBe('http://127.0.0.1:3500')
+  })
+
+  it('createMetaSupervisor stamps supervisor_heartbeat_at during tickOnce', async () => {
+    const meta = new Database(metaDbPath)
+    applyMetaSchema(meta)
+    try {
+      expect(getSupervisorHeartbeatAt(meta)).toBeNull()
+      const sup = createMetaSupervisor({
+        db: meta,
+        brokerEntry: '/fake/dist/cli.js',
+        projectDbDir: join(tempDir, 'projects'),
+        intervalMs: 3_600_000,
+        isPortInUse: async () => false,
+      })
+      await sup.tickOnce()
+      const hb = getSupervisorHeartbeatAt(meta)
+      expect(hb).not.toBeNull()
+      expect(Date.now() - Date.parse(hb!)).toBeLessThan(5_000)
+    } finally {
+      meta.close()
+    }
   })
 
   it('reports no-project-for-path for an unregistered path', async () => {

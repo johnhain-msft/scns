@@ -23,6 +23,7 @@ import {
 } from '../../../../src/broker/services/self-heal.js'
 import { SUPERVISED_ENV } from '../../../../src/broker/services/supervision.js'
 import type { HealthCheck } from '../../../../src/broker/services/health-watchdog.js'
+import { getLastExitReason, resetExitReason } from '../../../../src/shared/exit-line.js'
 
 let harness: TestDb
 let db: import('better-sqlite3').Database
@@ -117,6 +118,7 @@ describe('createSelfHealTrigger — firing', () => {
   })
 
   it('records the dominant unhealthy check as the exit reason', async () => {
+    resetExitReason()
     const h = makeDeps()
     createSelfHealTrigger(h.deps).trigger(FAILURES, CHECKS)
     await vi.waitFor(() => expect(h.exit).toHaveBeenCalled(), WAIT)
@@ -124,6 +126,8 @@ describe('createSelfHealTrigger — firing', () => {
       .prepare('SELECT value FROM shared_state WHERE key = ?')
       .get(SELF_HEAL_EXIT_REASON_KEY) as { value: string } | undefined
     expect(row?.value).toBe('self_heal:memory')
+    expect(getLastExitReason()).toBe('self-heal:memory')
+    resetExitReason()
   })
 
   it('NEVER exits on an unsupervised platform, however unhealthy it gets', async () => {

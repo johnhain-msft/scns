@@ -53,6 +53,70 @@ export type StoppedReason = 'idle' | 'operator'
  */
 export const GLOBAL_BROKER_ID = 'global'
 
+/**
+ * How long a `running` row (or the supervisor heartbeat) may go untended before
+ * routing stops trusting it.
+ *
+ * A live supervisor pulses `meta_state.supervisor_heartbeat_at` every 15s (even
+ * while a slow serial tick is busy restarting another child) and stamps each
+ * row's `last_seen_at` when probed. Once no supervisor pulse has landed for 60s
+ * — or, on legacy DBs without a heartbeat row, once `last_seen_at` itself is
+ * over 60s old — the supervisor is presumed dead (2026-12-09: killed with the
+ * Copilot session that started it) and routing refuses to hand out the port.
+ */
+export const RUNNING_ROW_STALE_MS = 60_000
+
+export const SUPERVISOR_HEARTBEAT_KEY = 'supervisor_heartbeat_at'
+
+/**
+ * True when a `running` row can no longer be trusted because supervision went
+ * silent for more than {@link RUNNING_ROW_STALE_MS}.
+ *
+ * Freshness from EITHER the supervisor's `meta_state` heartbeat (protects
+ * healthy siblings during a slow serial tick) OR the row's own `lastSeenAt`
+ * (protects mixed-version rollbacks where an older meta-broker does not write
+ * `meta_state`) counts as live. Stale only when every available timestamp is
+ * older than {@link RUNNING_ROW_STALE_MS}.
+ */
+export function isRunningRowStale(
+  row: Pick<ProjectRow, 'status' | 'lastSeenAt'>,
+  nowMs: number = Date.now(),
+  supervisorHeartbeatAt?: string | null,
+): boolean {
+  if (row.status !== 'running') return false
+  const hb =
+    supervisorHeartbeatAt !== undefined && supervisorHeartbeatAt !== null
+      ? Date.parse(supervisorHeartbeatAt)
+      : Number.NaN
+  const seen = row.lastSeenAt !== null ? Date.parse(row.lastSeenAt) : Number.NaN
+  const hasHb = Number.isFinite(hb)
+  const hasSeen = Number.isFinite(seen)
+  if (!hasHb && !hasSeen) return false
+  if (hasHb && nowMs - hb <= RUNNING_ROW_STALE_MS) return false
+  if (hasSeen && nowMs - seen <= RUNNING_ROW_STALE_MS) return false
+  return true
+}
+
+/** Stamp the supervisor liveness heartbeat in `meta_state`. */
+export function recordSupervisorHeartbeat(db: Database.Database, nowMs: number = Date.now()): void {
+  db.prepare(
+    `INSERT INTO meta_state (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  ).run(SUPERVISOR_HEARTBEAT_KEY, new Date(nowMs).toISOString())
+}
+
+/** Read the supervisor liveness heartbeat, or null if absent / legacy DB. */
+export function getSupervisorHeartbeatAt(db: Database.Database): string | null {
+  try {
+    const row = db
+      .prepare('SELECT value FROM meta_state WHERE key = ?')
+      .get(SUPERVISOR_HEARTBEAT_KEY) as { value: string } | undefined
+    return row?.value ?? null
+  } catch {
+    return null
+  }
+}
+
 export interface ProjectRow {
   readonly projectId: string
   readonly projectRoot: string
@@ -183,6 +247,10 @@ CREATE TABLE IF NOT EXISTS projects (
   updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_projects_root ON projects(project_root);
+CREATE TABLE IF NOT EXISTS meta_state (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
 `
 
 export function applyMetaSchema(db: Database.Database): void {
@@ -345,7 +413,8 @@ export function getGlobalTargets(db: Database.Database): GlobalTargets | null {
 export function getProject(db: Database.Database, projectId: string): ProjectRow | null {
   if (projectId === GLOBAL_BROKER_ID) return null
   const row = db.prepare('SELECT * FROM projects WHERE project_id = ?').get(projectId) as
-    RawRow | undefined
+    | RawRow
+    | undefined
   return row ? rowToProject(row) : null
 }
 
