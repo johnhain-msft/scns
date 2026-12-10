@@ -70,7 +70,11 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     rmSync(tempDir, { recursive: true, force: true })
   })
 
-  function seedProject(status: 'running' | 'failed', boundPort: number | null): void {
+  function seedProject(
+    status: 'running' | 'failed',
+    boundPort: number | null,
+    lastSeenAt: string = new Date().toISOString(),
+  ): void {
     const meta = new Database(metaDbPath)
     applyMetaSchema(meta)
     registerProject(meta, {
@@ -82,7 +86,7 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
       boundPort,
       childPid: 123,
       instanceId: 'iid-1',
-      lastSeenAt: new Date().toISOString(),
+      lastSeenAt,
     })
     meta.close()
   }
@@ -129,6 +133,25 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     expect(res.body.resolved).toBe(false)
     expect(res.body.reason).toBe('child-failed')
     expect(res.body.projectId).toBe('cosmere-rpg')
+  })
+
+  // 2026-12-09: the supervisor was killed with the Copilot session that started
+  // it, so nothing cleared these rows. They kept saying `running`, and a session
+  // in ai-sdlc-factory was handed http://127.0.0.1:3525 with nothing listening.
+  it('does not hand out a running row that no supervisor has tended for minutes', async () => {
+    seedProject('running', 3500, new Date(Date.now() - 5 * 60_000).toISOString())
+    const res = await request(
+      server,
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+    )
+    expect(res.status).toBe(200)
+    expect(res.body.resolved).toBe(false)
+    // In the extension's retryable set: the session waits for supervision to
+    // return instead of latching a dead URL.
+    expect(res.body.reason).toBe('child-failing')
+    expect(res.body.stale).toBe(true)
+    expect(res.body.projectId).toBe('cosmere-rpg')
+    expect(res.body.brokerUrl).toBeUndefined()
   })
 
   it('reports no-project-for-path for an unregistered path', async () => {

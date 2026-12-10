@@ -53,6 +53,28 @@ export type StoppedReason = 'idle' | 'operator'
  */
 export const GLOBAL_BROKER_ID = 'global'
 
+/**
+ * How long a `running` row may go untended before routing stops trusting it.
+ *
+ * A live supervisor stamps `last_seen_at` on every tick for every running row
+ * (a failed probe included), so its age is the age of the last time ANY
+ * supervisor looked. Twelve ticks at the default 5s means none is looking: the
+ * supervisor died with its children (2026-12-09: killed with the Copilot
+ * session that started it) and the row still says `running` with nothing on
+ * the port.
+ */
+export const RUNNING_ROW_STALE_MS = 60_000
+
+/** A `running` row no supervisor has stamped for {@link RUNNING_ROW_STALE_MS}. */
+export function isRunningRowStale(
+  row: Pick<ProjectRow, 'status' | 'lastSeenAt'>,
+  nowMs: number = Date.now(),
+): boolean {
+  if (row.status !== 'running' || row.lastSeenAt === null) return false
+  const seen = Date.parse(row.lastSeenAt)
+  return Number.isFinite(seen) && nowMs - seen > RUNNING_ROW_STALE_MS
+}
+
 export interface ProjectRow {
   readonly projectId: string
   readonly projectRoot: string
@@ -345,7 +367,8 @@ export function getGlobalTargets(db: Database.Database): GlobalTargets | null {
 export function getProject(db: Database.Database, projectId: string): ProjectRow | null {
   if (projectId === GLOBAL_BROKER_ID) return null
   const row = db.prepare('SELECT * FROM projects WHERE project_id = ?').get(projectId) as
-    RawRow | undefined
+    | RawRow
+    | undefined
   return row ? rowToProject(row) : null
 }
 
