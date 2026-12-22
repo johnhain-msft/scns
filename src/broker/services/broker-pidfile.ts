@@ -15,9 +15,27 @@
  * an abrupt death. `startedAt` and `execPath` are recorded so a caller can add
  * corroboration, and `readLiveBrokerPid` refuses to hand back the caller's own
  * pid, but this is a developer-tool heuristic and not a guarantee.
+ *
+ * The corroboration is now real (2026-12-09: a dead watchdog's pid was handed
+ * to an unrelated tool shell within hours, and every successor exited "already
+ * supervising"). Asking the OS when a pid's process started is the identity
+ * test, but on Windows it costs a PowerShell launch (~1s), too much for a probe
+ * that runs every few seconds. So holders that can, keep a LEASE: they refresh
+ * the file's mtime every `heartbeatMs`, a fresh lease is trusted cheaply, and
+ * the start-time check runs only when a lease lapses or a caller asks for it.
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, type PathLike } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+  type PathLike,
+} from 'node:fs'
 import { dirname, join } from 'node:path'
 
 export interface BrokerPidRecord {
@@ -27,7 +45,27 @@ export interface BrokerPidRecord {
   readonly startedAt: number
   /** Interpreter that ran the broker, for corroboration and diagnostics. */
   readonly execPath: string
+  /**
+   * Lease interval. When present the holder refreshes the file's mtime at least
+   * this often (`heartbeatPidfile`); absent on records from holders that do not.
+   */
+  readonly heartbeatMs?: number
 }
+
+/** How often a supervisor refreshes its pidfile lease. */
+export const DEFAULT_PIDFILE_HEARTBEAT_MS = 10_000
+/** Beats a holder may miss before its lease lapses. */
+export const PIDFILE_LEASE_MISSED_BEATS = 4
+/** Floor on lease staleness, so a short heartbeat never makes a hair trigger. */
+export const PIDFILE_LEASE_FLOOR_MS = 30_000
+
+/** Age at which a lease has lapsed: four missed beats, never under 30s. */
+export function pidfileLeaseStaleAfterMs(heartbeatMs: number): number {
+  return Math.max(heartbeatMs * PIDFILE_LEASE_MISSED_BEATS, PIDFILE_LEASE_FLOOR_MS)
+}
+
+/** Clock slack between a process's start and the record its holder wrote. */
+const PID_REUSE_TOLERANCE_MS = 2_000
 
 /** `<scnsHome>/.scns/run/<name>.pid` — one place for every runtime pidfile. */
 export function runPidfilePath(scnsHome: string, name: string): string {
@@ -79,11 +117,16 @@ export function readBrokerPidfile(path: string): BrokerPidRecord | null {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
   const r = parsed as Partial<BrokerPidRecord>
   if (typeof r.pid !== 'number' || !Number.isInteger(r.pid) || r.pid <= 0) return null
+  const heartbeatMs =
+    typeof r.heartbeatMs === 'number' && Number.isFinite(r.heartbeatMs) && r.heartbeatMs > 0
+      ? r.heartbeatMs
+      : undefined
   return {
     pid: r.pid,
     port: typeof r.port === 'number' ? r.port : 0,
     startedAt: typeof r.startedAt === 'number' ? r.startedAt : 0,
     execPath: typeof r.execPath === 'string' ? r.execPath : '',
+    ...(heartbeatMs !== undefined ? { heartbeatMs } : {}),
   }
 }
 
@@ -114,16 +157,111 @@ export function isProcessAlive(pid: number, kill: KillProbe = process.kill): boo
 }
 
 /**
+ * When the process now holding `pid` started (epoch ms), or null when the OS
+ * cannot say. Null always degrades to the old liveness-only behaviour.
+ *
+ * win32 asks WMI/CIM (`Win32_Process`, one PowerShell launch, ~1s — readable
+ * even for SYSTEM/elevated processes without admin); linux reads /proc. Other
+ * platforms return null rather than parse `ps` output this suite cannot run.
+ */
+export function processStartTimeMs(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+): number | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null
+  try {
+    if (platform === 'win32') {
+      // Query WMI/CIM rather than .NET Process.StartTime: GetProcessById().StartTime
+      // fails with Access Denied for SYSTEM/service/elevated processes (svchost,
+      // lsass, WmiPrvSE) when called without admin rights, whereas CIM Win32_Process
+      // returns CreationDate for those processes under a standard user token.
+      const res = spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `$p = Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId=${pid}' -Property CreationDate; if ($p -and $p.CreationDate) { [Console]::Out.Write($p.CreationDate.ToUniversalTime().ToString('o')) }`,
+        ],
+        { encoding: 'utf-8', windowsHide: true, timeout: 15_000 },
+      )
+      if (res.status !== 0) return null
+      const started = Date.parse(res.stdout.trim())
+      return Number.isFinite(started) ? started : null
+    }
+    if (platform === 'linux') {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf-8')
+      // `comm` may contain spaces and parens; fields resume after the LAST ')'.
+      // That remainder starts at field 3, so starttime (field 22) is index 19.
+      const startTicks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19])
+      const btimeLine = readFileSync('/proc/stat', 'utf-8')
+        .split('\n')
+        .find((line) => line.startsWith('btime '))
+      const bootSeconds = btimeLine ? Number(btimeLine.split(/\s+/)[1]) : Number.NaN
+      if (!Number.isFinite(startTicks) || !Number.isFinite(bootSeconds)) return null
+      // USER_HZ is 100 on every mainstream Linux ABI.
+      return bootSeconds * 1000 + startTicks * 10
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+/**
+ * True when the live process holding `record.pid` started after the record was
+ * written — i.e. the recorded holder died and the OS reused its pid. A record
+ * without `startedAt`, or an unknown start time, is never called recycled.
+ */
+export function isRecycledPid(
+  record: BrokerPidRecord,
+  startTimeOf: (pid: number) => number | null = processStartTimeMs,
+): boolean {
+  if (record.startedAt <= 0) return false
+  const started = startTimeOf(record.pid)
+  return started !== null && started > record.startedAt + PID_REUSE_TOLERANCE_MS
+}
+
+/**
+ * Refresh the lease — only while the file still names `pid`, so a holder that
+ * lost its claim can never keep a successor's record alive. Never throws.
+ */
+export function heartbeatPidfile(path: string, pid: number, nowMs: number = Date.now()): boolean {
+  const record = readBrokerPidfile(path)
+  if (record === null || record.pid !== pid) return false
+  try {
+    const at = new Date(nowMs)
+    utimesSync(path, at, at)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export interface LiveHolderOptions {
+  /**
+   * Ask the OS when the pid's process started even though its lease looks fresh.
+   * For one-off decisions — claiming a singleton, picking a pid to kill — where
+   * a recycled pid would do real damage and a slow answer costs nothing.
+   */
+  readonly verifyIdentity?: boolean
+  readonly startTimeOf?: (pid: number) => number | null
+  readonly now?: () => number
+}
+
+/**
  * The pid of a broker that is actually running, or null.
  *
- * Self-cleaning: a pidfile whose process is gone is removed, so a crashed
- * broker leaves no trap for the next restart. Refuses to return `selfPid` —
- * the watchdog must never be handed its own pid to kill.
+ * Self-cleaning: a pidfile whose process is gone — or whose pid now belongs to
+ * some other process — is removed, so a crashed holder leaves no trap for the
+ * next restart. Refuses to return `selfPid`: the watchdog must never be handed
+ * its own pid to kill.
  */
 export function readLiveBrokerPid(
   path: string,
   kill: KillProbe = process.kill,
   selfPid: number = process.pid,
+  options: LiveHolderOptions = {},
 ): number | null {
   const record = readBrokerPidfile(path)
   if (record === null) return null
@@ -132,5 +270,28 @@ export function readLiveBrokerPid(
     removeBrokerPidfile(path)
     return null
   }
+  const now = options.now ?? Date.now
+  const leaseLapsed =
+    record.heartbeatMs !== undefined &&
+    leaseAgeMs(path, now) > pidfileLeaseStaleAfterMs(record.heartbeatMs)
+  if (
+    (options.verifyIdentity === true || leaseLapsed) &&
+    isRecycledPid(record, options.startTimeOf)
+  ) {
+    removeBrokerPidfile(path)
+    return null
+  }
+  // A lapsed lease on a GENUINE holder — or when the OS lookup transiently
+  // fails — keeps the pidfile rather than risking two concurrent supervisors.
+  // On Windows, CIM reads CreationDate even for SYSTEM/PPL processes, so real
+  // recycled pids are caught by `isRecycledPid` above.
   return record.pid
+}
+
+function leaseAgeMs(path: string, now: () => number): number {
+  try {
+    return now() - statSync(path).mtimeMs
+  } catch {
+    return Number.POSITIVE_INFINITY
+  }
 }

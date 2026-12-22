@@ -3,7 +3,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { watch as fsWatch } from 'node:fs'
+import { existsSync, watch as fsWatch } from 'node:fs'
 import { extname, join } from 'node:path'
 import type { Observer } from '../observer.js'
 import { ObservationType } from '../types.js'
@@ -12,6 +12,10 @@ import { buildTags, formatTag } from '../tags.js'
 import type { createDailyLogWriter } from '../daily-log-writer.js'
 import type { createPrivacyFilter } from '../privacy-filter.js'
 import { logger } from '../../shared/logger.js'
+
+/** Initial backoff before re-arming a watcher handle that errored on an existing dir. */
+export const DEFAULT_WATCH_REARM_BACKOFF_MS = 2_000
+const MAX_WATCH_REARM_BACKOFF_MS = 60_000
 
 const IGNORED_SEGMENTS = new Set([
   'node_modules',
@@ -45,14 +49,168 @@ export interface FileWatcher {
     dir: string,
     options: { recursive: boolean },
     callback: (event: string, filename: string | null) => void,
+    onError?: (err: NodeJS.ErrnoException) => void,
   ): { close(): void }
 }
 
 /** Default watcher using native fs.watch */
 export function createNativeFileWatcher(): FileWatcher {
   return {
-    watch(dir, options, callback) {
-      return fsWatch(dir, { recursive: options.recursive }, callback)
+    watch(dir, options, callback, onError) {
+      const handle = fsWatch(dir, { recursive: options.recursive }, callback)
+      // Always attach an 'error' listener: on Windows a deleted or locked
+      // watched folder emits EPERM on the FSWatcher, which becomes a fatal
+      // uncaughtException if unhandled.
+      handle.on('error', (err) => {
+        onError?.(err as NodeJS.ErrnoException)
+      })
+      return handle
+    },
+  }
+}
+
+export interface ResilientWatchPool {
+  arm(dir: string, onEvent: (event: string, filename: string | null) => void): boolean
+  activeCount(): number
+  stop(): void
+}
+
+export interface ResilientWatchPoolOptions {
+  readonly watcher: FileWatcher
+  readonly log: Pick<ReturnType<typeof logger.child>, 'warn' | 'error'>
+  readonly rearmBackoffMs?: number
+  readonly dirExists?: (dir: string) => boolean
+  readonly failureMessage?: string
+}
+
+/**
+ * Shared watcher lifecycle for observers using `FileWatcher`:
+ * - attaches an error callback to every watched dir
+ * - on error: logs one WARN (dir, code), closes the broken handle, then
+ *   re-arms after exponential backoff if the directory still exists, or drops
+ *   it if not — never throws.
+ */
+export function createResilientWatchPool(options: ResilientWatchPoolOptions): ResilientWatchPool {
+  const {
+    watcher,
+    log,
+    rearmBackoffMs = DEFAULT_WATCH_REARM_BACKOFF_MS,
+    dirExists = existsSync,
+    failureMessage = 'Failed to watch directory',
+  } = options
+
+  const handles = new Map<string, { close(): void }>()
+  const rearmTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const rearmAttempts = new Map<string, number>()
+  let stopped = false
+
+  function arm(dir: string, onEvent: (event: string, filename: string | null) => void): boolean {
+    if (stopped) return false
+    let handled = false
+    let handle: { close(): void } | null = null
+
+    const onError = (err: NodeJS.ErrnoException): void => {
+      if (handled || stopped) return
+      if (handle !== null && handles.get(dir) !== handle) return
+      handled = true
+      if (handle !== null) {
+        handles.delete(dir)
+      }
+      const code = err?.code ?? 'UNKNOWN'
+      log.warn({ dir, code, err }, 'File watcher error; closing handle')
+      if (handle !== null) {
+        try {
+          handle.close()
+        } catch {
+          /* broken handle may already be closed */
+        }
+      }
+
+      const existingTimer = rearmTimers.get(dir)
+      if (existingTimer !== undefined) {
+        clearTimeout(existingTimer)
+        rearmTimers.delete(dir)
+      }
+
+      let exists = false
+      try {
+        exists = dirExists(dir)
+      } catch {
+        exists = false
+      }
+      if (!exists) {
+        rearmAttempts.delete(dir)
+        return
+      }
+
+      const attempt = (rearmAttempts.get(dir) ?? 0) + 1
+      rearmAttempts.set(dir, attempt)
+      const delayMs = Math.min(rearmBackoffMs * 2 ** (attempt - 1), MAX_WATCH_REARM_BACKOFF_MS)
+      const timer = setTimeout(() => {
+        rearmTimers.delete(dir)
+        if (stopped) return
+        let stillExists = false
+        try {
+          stillExists = dirExists(dir)
+        } catch {
+          stillExists = false
+        }
+        if (!stillExists) {
+          rearmAttempts.delete(dir)
+          return
+        }
+        arm(dir, onEvent)
+      }, delayMs)
+      ;(timer as { unref?: () => void }).unref?.()
+      rearmTimers.set(dir, timer)
+    }
+
+    try {
+      handle = watcher.watch(
+        dir,
+        { recursive: true },
+        (event, filename) => {
+          rearmAttempts.delete(dir)
+          onEvent(event, filename)
+        },
+        onError,
+      )
+      if (!handled && !stopped) {
+        handles.set(dir, handle)
+      } else {
+        try {
+          handle.close()
+        } catch {
+          /* ignore */
+        }
+      }
+      return true
+    } catch (err) {
+      log.error({ err, dir }, failureMessage)
+      return false
+    }
+  }
+
+  return {
+    arm,
+    activeCount(): number {
+      return handles.size
+    },
+    stop(): void {
+      stopped = true
+      for (const timer of rearmTimers.values()) {
+        clearTimeout(timer)
+      }
+      rearmTimers.clear()
+      rearmAttempts.clear()
+      for (const handle of handles.values()) {
+        try {
+          handle.close()
+        } catch {
+          /* ignore */
+        }
+      }
+      handles.clear()
     },
   }
 }
@@ -63,6 +221,8 @@ export interface FileChangeObserverOptions {
   readonly privacyFilter: ReturnType<typeof createPrivacyFilter>
   readonly config: ObserverConfig
   readonly debounceMs?: number
+  readonly rearmBackoffMs?: number
+  readonly dirExists?: (dir: string) => boolean
 }
 
 function isIgnoredPath(filename: string): boolean {
@@ -80,11 +240,13 @@ export function createFileChangeObserver(
     privacyFilter,
     config,
     debounceMs = 500,
+    rearmBackoffMs = DEFAULT_WATCH_REARM_BACKOFF_MS,
+    dirExists = existsSync,
   } = options
 
   const log = logger.child({ observer: 'file-change' })
   const dirs = config.directories ?? []
-  const handles: Array<{ close(): void }> = []
+  let watchPool: ResilientWatchPool | null = null
   let running = false
   const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
@@ -135,27 +297,31 @@ export function createFileChangeObserver(
     start(): void {
       if (running || dirs.length === 0) return
 
+      const pool = createResilientWatchPool({
+        watcher,
+        log,
+        rearmBackoffMs,
+        dirExists,
+        failureMessage: 'Failed to watch directory',
+      })
+
       for (const dir of dirs) {
-        try {
-          const handle = watcher.watch(dir, { recursive: true }, (event, filename) => {
-            handleEvent(dir, event, filename)
-          })
-          handles.push(handle)
-        } catch (err) {
-          log.error({ err, dir }, 'Failed to watch directory')
-        }
+        pool.arm(dir, (event, filename) => {
+          handleEvent(dir, event, filename)
+        })
       }
 
-      if (handles.length > 0) {
+      if (pool.activeCount() > 0) {
+        watchPool = pool
         running = true
+      } else {
+        pool.stop()
       }
     },
 
     stop(): void {
-      for (const handle of handles) {
-        handle.close()
-      }
-      handles.length = 0
+      watchPool?.stop()
+      watchPool = null
 
       for (const timer of debounceTimers.values()) {
         clearTimeout(timer)

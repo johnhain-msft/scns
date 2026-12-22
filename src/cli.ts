@@ -81,10 +81,11 @@ program
     const port = parseInt(opts.port, 10)
     const autonomyLevel = parseInt(opts.autonomy, 10)
 
-    // Register global error handlers FIRST so any error during startBroker
-    // (e.g. startup-cleanup failure) is logged to broker_error.log and exits
-    // gracefully with exitCode=1 instead of triggering the Node runtime's
-    // C++ mutex-abort path (observed in prod 2026-04-22).
+    // Register synchronous exit line + global error handlers FIRST so any error
+    // during startBroker (e.g. startup-cleanup failure) is logged and leaves a
+    // durable exit line instead of triggering an unattributed code-1 exit.
+    const { installBrokerExitLine, recordExitReason } = await import('./shared/exit-line.js')
+    installBrokerExitLine()
     const { registerGlobalErrorHandlers: _registerFatalHandlersFirst } =
       await import('./shared/global-error-handlers.js')
     _registerFatalHandlersFirst()
@@ -283,7 +284,9 @@ program
       // a half-started zombie (observers running, no listener) that the
       // supervisor could never health-probe or reap.
       manager.stop()
-      console.error('  Broker failed to start:', err instanceof Error ? err.message : err)
+      const msg = err instanceof Error ? err.message : String(err)
+      recordExitReason(`startup-failure: ${msg}`)
+      console.error('  Broker failed to start:', msg)
       process.exit(1)
     }
     console.log(`  Broker listening on port ${port}`)
@@ -3398,7 +3401,8 @@ program
       experienceStore?.close()
       console.log('SCNS stopped.')
     }
-    const handleSignal = () => {
+    const handleSignal = (signal: string) => {
+      recordExitReason(`signal:${signal}`)
       shutdown()
         .catch((err) => {
           console.error('Shutdown error:', err)
@@ -3423,8 +3427,8 @@ program
           setTimeout(() => process.exit(), exitDelayMs).unref()
         })
     }
-    process.on('SIGINT', handleSignal)
-    process.on('SIGTERM', handleSignal)
+    process.on('SIGINT', () => handleSignal('SIGINT'))
+    process.on('SIGTERM', () => handleSignal('SIGTERM'))
 
     const { registerGlobalErrorHandlers } = await import('./shared/global-error-handlers.js')
     registerGlobalErrorHandlers({ onShutdown: shutdown })
@@ -6680,17 +6684,23 @@ meta
       const { createMetaSupervisor } = await import('./meta-broker/meta-supervisor.js')
       const { metaBrokerPidfilePath } = await import('./cli/meta-supervision.js')
       const { claimSingleton } = await import('./cli/watchdog-runtime.js')
+      const { DEFAULT_PIDFILE_HEARTBEAT_MS } = await import('./broker/services/broker-pidfile.js')
 
       // #61 — the meta-broker is now a supervised service, so it must be a
       // singleton and it must be findable. Two supervisors over one registry
       // would each spawn a child for the same project and fight over its port;
       // and with no HTTP listener of its own, a pidfile is the only thing the
-      // watchdog can probe for liveness.
-      const claim = claimSingleton(metaBrokerPidfilePath(resolveScnsHome()))
+      // watchdog can probe for liveness. The lease lets that probe tell this
+      // process from a stranger that inherited its pid after an abrupt death.
+      const claim = claimSingleton(metaBrokerPidfilePath(resolveScnsHome()), process.pid, {
+        heartbeatMs: DEFAULT_PIDFILE_HEARTBEAT_MS,
+      })
       if (!claim.acquired) {
         console.log(`meta-broker: already running (pid ${claim.heldBy}) — exiting.`)
         return
       }
+      const leaseTimer = setInterval(() => claim.heartbeat(), DEFAULT_PIDFILE_HEARTBEAT_MS)
+      leaseTimer.unref()
 
       mkdirSync(dirname(opts.metaDb), { recursive: true })
       mkdirSync(opts.projectDbDir, { recursive: true })
@@ -6707,6 +6717,7 @@ meta
       sup.start()
       const shutdown = async (signal: string): Promise<void> => {
         console.log(`\nmeta-broker: received ${signal}, draining…`)
+        clearInterval(leaseTimer)
         claim.release()
         await sup.stop()
         db.close()
@@ -7254,7 +7265,8 @@ watchdog
         await import('./broker/services/external-watchdog.js')
       const { createWatchdogRestart, resolveBrokerEntry, claimSingleton, ensureBrokerUp } =
         await import('./cli/watchdog-runtime.js')
-      const { watchdogPidfilePath } = await import('./broker/services/broker-pidfile.js')
+      const { watchdogPidfilePath, DEFAULT_PIDFILE_HEARTBEAT_MS } =
+        await import('./broker/services/broker-pidfile.js')
       const baseUrl = `http://localhost:${opts.port}`
       const scnsHome = resolveScnsHome()
       const stateFile = join(scnsHome, '.scns', 'watchdog-last-restart')
@@ -7263,14 +7275,19 @@ watchdog
       // #61 — the supervision root must be a singleton. Session-start
       // reconciliation spawns a watchdog whenever the stack looks dead, so
       // without this guard two watchdogs could end up restarting each other's
-      // freshly-started broker.
-      const claim = claimSingleton(watchdogPidfilePath(scnsHome, opts.port))
+      // freshly-started broker. The lease is what that reconciliation reads to
+      // tell a live supervision root from a dead one whose pid was reused.
+      const claim = claimSingleton(watchdogPidfilePath(scnsHome, opts.port), process.pid, {
+        heartbeatMs: DEFAULT_PIDFILE_HEARTBEAT_MS,
+      })
       if (!claim.acquired) {
         console.log(
           `scns watchdog: already supervising port ${opts.port} (pid ${claim.heldBy}) — exiting.`,
         )
         return
       }
+      const leaseTimer = setInterval(() => claim.heartbeat(), DEFAULT_PIDFILE_HEARTBEAT_MS)
+      leaseTimer.unref()
 
       const restartOptions = {
         platform: process.platform,
@@ -7464,6 +7481,7 @@ watchdog
 
       const shutdown = (signal: string): void => {
         console.log(`\nwatchdog: received ${signal}, stopping`)
+        clearInterval(leaseTimer)
         claim.release()
         wd.stop()
         metaWd?.stop()

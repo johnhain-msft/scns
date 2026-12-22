@@ -11,8 +11,12 @@ import type { Observer } from '../observer.js'
 import { ObservationType } from '../types.js'
 import type { Observation, ObserverConfig } from '../types.js'
 import type { createDailyLogWriter } from '../daily-log-writer.js'
-import type { FileWatcher } from '../observers/file-changes.js'
-import { createNativeFileWatcher } from '../observers/file-changes.js'
+import type { FileWatcher, ResilientWatchPool } from '../observers/file-changes.js'
+import {
+  createNativeFileWatcher,
+  createResilientWatchPool,
+  DEFAULT_WATCH_REARM_BACKOFF_MS,
+} from '../observers/file-changes.js'
 import {
   createConfigScanner,
   type DiscoveredConfig,
@@ -29,6 +33,8 @@ export interface ConfigChangeObserverOptions {
   readonly homeDir?: string
   readonly cwd?: string
   readonly debounceMs?: number
+  readonly rearmBackoffMs?: number
+  readonly dirExists?: (dir: string) => boolean
 }
 
 type ChangeType = 'added' | 'removed' | 'updated'
@@ -146,6 +152,8 @@ export function createConfigChangeObserver(options: ConfigChangeObserverOptions)
     homeDir: home = homedir(),
     cwd = process.cwd(),
     debounceMs = 500,
+    rearmBackoffMs = DEFAULT_WATCH_REARM_BACKOFF_MS,
+    dirExists = existsSync,
   } = options
 
   const log = logger.child({ observer: 'config-change' })
@@ -153,7 +161,7 @@ export function createConfigChangeObserver(options: ConfigChangeObserverOptions)
 
   let running = false
   let previousConfig: DiscoveredConfig | null = null
-  const handles: Array<{ close(): void }> = []
+  let watchPool: ResilientWatchPool | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
 
   // Directories to watch
@@ -216,17 +224,11 @@ export function createConfigChangeObserver(options: ConfigChangeObserverOptions)
     }, debounceMs)
   }
 
-  function watchDir(dir: string): void {
-    if (!existsSync(dir)) return
-
-    try {
-      const handle = watcher.watch(dir, { recursive: true }, () => {
-        handleEvent()
-      })
-      handles.push(handle)
-    } catch (err) {
-      log.error({ err, dir }, 'Failed to watch config directory')
-    }
+  function watchDir(pool: ResilientWatchPool, dir: string): void {
+    if (!dirExists(dir)) return
+    pool.arm(dir, () => {
+      handleEvent()
+    })
   }
 
   return {
@@ -251,11 +253,18 @@ export function createConfigChangeObserver(options: ConfigChangeObserverOptions)
       }
 
       running = true
+      watchPool = createResilientWatchPool({
+        watcher,
+        log,
+        rearmBackoffMs,
+        dirExists,
+        failureMessage: 'Failed to watch config directory',
+      })
 
       // Watch each config directory
-      watchDir(claudeDir)
-      watchDir(projectClaudeDir)
-      watchDir(extensionsDir)
+      watchDir(watchPool, claudeDir)
+      watchDir(watchPool, projectClaudeDir)
+      watchDir(watchPool, extensionsDir)
     },
 
     stop(): void {
@@ -267,10 +276,8 @@ export function createConfigChangeObserver(options: ConfigChangeObserverOptions)
         debounceTimer = null
       }
 
-      for (const handle of handles) {
-        handle.close()
-      }
-      handles.length = 0
+      watchPool?.stop()
+      watchPool = null
 
       previousConfig = null
     },

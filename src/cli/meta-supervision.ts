@@ -317,7 +317,11 @@ export function createMetaBrokerRestart(
 ): () => Promise<RestartOutcome> {
   const pidfile = metaBrokerPidfilePath(opts.scnsHome)
   const spec = buildMetaBrokerSpawn(opts)
-  const readLivePid = seams.readLivePid ?? ((): number | null => readLiveBrokerPid(pidfile))
+  const readLivePid =
+    seams.readLivePid ??
+    // The pid is about to be stopped: a recycled one would take down a stranger.
+    ((): number | null =>
+      readLiveBrokerPid(pidfile, process.kill, process.pid, { verifyIdentity: true }))
   const stopPid = seams.stopPid ?? defaultStopPid
   const isAlive = seams.isAlive ?? ((pid: number): boolean => isProcessAlive(pid))
   const spawnProcess = seams.spawnProcess ?? defaultSpawnMetaBroker(opts.scnsHome)

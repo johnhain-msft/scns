@@ -1,4 +1,5 @@
 import { logger } from './logger.js'
+import { recordExitReason } from './exit-line.js'
 
 export interface GlobalErrorHandlerOptions {
   readonly onShutdown?: () => Promise<void>
@@ -10,6 +11,8 @@ export function registerGlobalErrorHandlers(options?: GlobalErrorHandlerOptions)
   let shutdownInProgress = false
 
   const handleFatal = async (origin: string, err: unknown) => {
+    const detail = err instanceof Error ? err.message : String(err)
+    recordExitReason(`fatal:${origin}: ${detail}`)
     logger.fatal({ err }, origin)
 
     if (shutdownInProgress) return

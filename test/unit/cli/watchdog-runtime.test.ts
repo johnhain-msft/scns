@@ -8,7 +8,8 @@
  */
 
 import { describe, it, expect, vi } from 'vitest'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { existsSync, mkdtempSync, rmSync, statSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -19,6 +20,7 @@ import {
   ensureBrokerUp,
 } from '../../../src/cli/watchdog-runtime.js'
 import {
+  readBrokerPidfile,
   watchdogPidfilePath,
   writeBrokerPidfile,
 } from '../../../src/broker/services/broker-pidfile.js'
@@ -207,6 +209,51 @@ describe('claimSingleton', () => {
         execPath: 'node',
       })
       expect(claimSingleton(path).acquired).toBe(true)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  // 2026-12-09: a watchdog died with the Copilot session that launched it, and
+  // three hours later Windows gave its pid to a Copilot tool shell. Signal 0
+  // alone said "already supervising port 3456 (pid 8848)" to every successor.
+  it('takes over a pidfile whose pid now belongs to an UNRELATED process', () => {
+    const home = mkdtempSync(join(tmpdir(), 'scns-wd-'))
+    const stranger = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+      stdio: 'ignore',
+    })
+    try {
+      const path = watchdogPidfilePath(home, 3456)
+      writeBrokerPidfile(path, {
+        pid: stranger.pid!,
+        port: 0,
+        startedAt: Date.now() - 3_600_000,
+        execPath: process.execPath,
+      })
+      const claim = claimSingleton(path)
+      expect(claim.heldBy).toBeNull()
+      expect(claim.acquired).toBe(true)
+      expect(readBrokerPidfile(path)?.pid).toBe(process.pid)
+      claim.release()
+    } finally {
+      stranger.kill()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it('records a heartbeat lease that the holder keeps fresh', () => {
+    const home = mkdtempSync(join(tmpdir(), 'scns-wd-'))
+    try {
+      const path = watchdogPidfilePath(home, 3456)
+      const claim = claimSingleton(path, process.pid, { heartbeatMs: 10_000 })
+      expect(claim.acquired).toBe(true)
+      expect(readBrokerPidfile(path)?.heartbeatMs).toBe(10_000)
+
+      const old = new Date(Date.now() - 600_000)
+      utimesSync(path, old, old)
+      expect(claim.heartbeat()).toBe(true)
+      expect(Date.now() - statSync(path).mtimeMs).toBeLessThan(5_000)
+      claim.release()
     } finally {
       rmSync(home, { recursive: true, force: true })
     }
