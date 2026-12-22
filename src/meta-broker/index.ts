@@ -11,6 +11,9 @@ export {
   updateChildState,
   recordHealthFailure,
   resetHealthFailures,
+  resetProject,
+  wakeIdleProject,
+  recordProjectResolved,
   setGlobalTargets,
   getGlobalTargets,
   GLOBAL_BROKER_ID,
@@ -20,6 +23,7 @@ export type {
   RegisterProjectInput,
   ProjectChildState,
   ProjectStatus,
+  StoppedReason,
   GlobalTargets,
 } from './registry.js'
 
@@ -29,8 +33,8 @@ export type { AllocatePortInput } from './port-allocator.js'
 export { shouldRestart } from './restart-policy.js'
 export type { RestartDecisionInput, RestartDecision } from './restart-policy.js'
 
-export { planTick } from './supervisor-tick.js'
+export { planTick, DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_REAP_COOLDOWN_MS } from './supervisor-tick.js'
 export type { TickAction, TickPlan, TickPolicy, PlanTickInput } from './supervisor-tick.js'
 
 export { createMetaSupervisor } from './meta-supervisor.js'
-export type { MetaSupervisor, MetaSupervisorConfig } from './meta-supervisor.js'
+export type { MetaSupervisor, MetaSupervisorConfig, ChildProbeResult } from './meta-supervisor.js'
