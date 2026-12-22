@@ -82,7 +82,7 @@ describe('negative-memory-critic integration', () => {
     expect(apply.suppressedByCriticCount).toBeGreaterThanOrEqual(noise.length)
     expect(apply.appliedCount).toBe(1)
 
-    const target = join(projectDir, '.github', 'copilot-instructions.md')
+    const target = join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md')
     expect(existsSync(target)).toBe(true)
     const content = readFileSync(target, 'utf-8')
     expect(content).toContain('Never fabricate evidence')

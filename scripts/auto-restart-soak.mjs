@@ -30,22 +30,24 @@
  *   prevents per-batch tensor accumulation (heap stays flat at ~28MB across
  *   12 reindex ticks proves this is doing useful work).
  *
- * Artefacts emitted:
- *   - out/auto-restart-soak-<timestamp>.csv    (per-sample raw data)
- *   - docs/evidence/auto-restart-soak-<timestamp>.json  (summary for PR)
+ * Artefacts emitted (outside the work tree — issue #66; SCNS_HOME overrides
+ * the base dir):
+ *   - ~/.scns/evidence/soak/auto-restart-soak-<timestamp>.csv   (per-sample raw data)
+ *   - ~/.scns/evidence/soak/auto-restart-soak-<timestamp>.json  (summary)
  *
  * Usage:
  *   node scripts/auto-restart-soak.mjs [--duration-sec 900] [--restart-sec 120] [--port 34567]
  *
  * The user explicitly demanded "real measurable evidence" before re-enabling
  * the launchd auto-restart plists. This harness produces that evidence. Do
- * NOT fabricate results — run the script and commit the generated JSON.
+ * NOT fabricate results — run the script and cite the generated JSON.
  */
 
 import { spawn } from 'node:child_process'
 import { mkdirSync, writeFileSync, appendFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { scnsEvidenceDir } from './lib/scns-dirs.mjs'
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url))
 const repoRoot = resolve(__dirname, '..')
@@ -68,12 +70,12 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv)
 const TS = new Date().toISOString().replace(/[:.]/g, '-')
-const OUT_DIR = join(repoRoot, 'out')
-const EVIDENCE_DIR = join(repoRoot, 'docs', 'evidence')
-mkdirSync(OUT_DIR, { recursive: true })
+// Both artefacts land under ~/.scns/evidence/soak/ (issue #66): a weekly soak
+// run must leave the work tree byte-identical.
+const EVIDENCE_DIR = scnsEvidenceDir('soak')
 mkdirSync(EVIDENCE_DIR, { recursive: true })
 
-const CSV_PATH = join(OUT_DIR, `auto-restart-soak-${TS}.csv`)
+const CSV_PATH = join(EVIDENCE_DIR, `auto-restart-soak-${TS}.csv`)
 const JSON_PATH = join(EVIDENCE_DIR, `auto-restart-soak-${TS}.json`)
 
 const CSV_HEADER =
@@ -127,11 +129,18 @@ async function stopBroker(proc) {
   if (!proc || proc.exitCode !== null) return
   return new Promise((res) => {
     const timer = setTimeout(() => {
-      try { proc.kill('SIGKILL') } catch {}
+      try {
+        proc.kill('SIGKILL')
+      } catch {}
       res()
     }, 10_000)
-    proc.once('exit', () => { clearTimeout(timer); res() })
-    try { proc.kill('SIGTERM') } catch {}
+    proc.once('exit', () => {
+      clearTimeout(timer)
+      res()
+    })
+    try {
+      proc.kill('SIGTERM')
+    } catch {}
   })
 }
 
@@ -165,21 +174,24 @@ function csvEscape(v) {
 }
 
 function appendSample(sample) {
-  const row = [
-    sample.sample_t,
-    sample.broker_uptime_s,
-    sample.rss_mb,
-    sample.heap_mb,
-    sample.event_loop_mean_ms,
-    sample.event_loop_p50_ms,
-    sample.event_loop_p99_ms,
-    sample.event_loop_max_ms,
-    sample.active_agents,
-    sample.pending_agents,
-    sample.max_concurrent,
-    sample.spawns_last_60s,
-    sample.broker_gen,
-  ].map(csvEscape).join(',') + '\n'
+  const row =
+    [
+      sample.sample_t,
+      sample.broker_uptime_s,
+      sample.rss_mb,
+      sample.heap_mb,
+      sample.event_loop_mean_ms,
+      sample.event_loop_p50_ms,
+      sample.event_loop_p99_ms,
+      sample.event_loop_max_ms,
+      sample.active_agents,
+      sample.pending_agents,
+      sample.max_concurrent,
+      sample.spawns_last_60s,
+      sample.broker_gen,
+    ]
+      .map(csvEscape)
+      .join(',') + '\n'
   appendFileSync(CSV_PATH, row)
   samples.push(sample)
 }
@@ -190,15 +202,33 @@ function checkSustainedBreaches(samples, holdSec) {
   const breaches = []
   const rules = [
     { key: 'rss_mb', limit: TH.rssMb, cmp: (v, l) => v > l, name: `rss_mb > ${TH.rssMb}` },
-    { key: 'active_agents', limit: TH.activeCap, cmp: (v, l) => v > l, name: `active_agents > cap(${TH.activeCap})` },
-    { key: 'spawns_last_60s', limit: TH.spawnPerMin, cmp: (v, l) => v > l, name: `spawns/min > ${TH.spawnPerMin}` },
-    { key: 'event_loop_p99_ms', limit: TH.eventLoopP99Ms, cmp: (v, l) => v > l, name: `event_loop_p99_ms > ${TH.eventLoopP99Ms}` },
+    {
+      key: 'active_agents',
+      limit: TH.activeCap,
+      cmp: (v, l) => v > l,
+      name: `active_agents > cap(${TH.activeCap})`,
+    },
+    {
+      key: 'spawns_last_60s',
+      limit: TH.spawnPerMin,
+      cmp: (v, l) => v > l,
+      name: `spawns/min > ${TH.spawnPerMin}`,
+    },
+    {
+      key: 'event_loop_p99_ms',
+      limit: TH.eventLoopP99Ms,
+      cmp: (v, l) => v > l,
+      name: `event_loop_p99_ms > ${TH.eventLoopP99Ms}`,
+    },
   ]
   for (const rule of rules) {
     let runStart = null
     for (const s of samples) {
       const v = s[rule.key]
-      if (typeof v !== 'number') { runStart = null; continue }
+      if (typeof v !== 'number') {
+        runStart = null
+        continue
+      }
       if (rule.cmp(v, rule.limit)) {
         if (runStart === null) runStart = s.sample_t
         const duration = (s.sample_t - runStart) / 1000
@@ -229,7 +259,10 @@ function checkSustainedBreaches(samples, holdSec) {
         continue
       }
       const v = s.event_loop_p99_ms
-      if (typeof v !== 'number') { runStart = null; continue }
+      if (typeof v !== 'number') {
+        runStart = null
+        continue
+      }
       if (v > 1000) {
         if (runStart === null) runStart = s.sample_t
         const duration = (s.sample_t - runStart) / 1000
@@ -269,8 +302,12 @@ function summarize() {
   }
 }
 
-process.on('SIGINT', () => { shuttingDown = true })
-process.on('SIGTERM', () => { shuttingDown = true })
+process.on('SIGINT', () => {
+  shuttingDown = true
+})
+process.on('SIGTERM', () => {
+  shuttingDown = true
+})
 
 async function main() {
   log(`soak starting: duration=${args.durationSec}s, restart=${args.restartSec}s, cap=${args.cap}`)
@@ -282,12 +319,19 @@ async function main() {
   if (!ready) {
     log('ERROR: broker did not expose /api/metrics/runtime within 30s')
     await stopBroker(brokerProc)
-    writeFileSync(JSON_PATH, JSON.stringify({
-      startedAt: new Date().toISOString(),
-      failed: true,
-      reason: 'broker-did-not-come-up',
-      args,
-    }, null, 2))
+    writeFileSync(
+      JSON_PATH,
+      JSON.stringify(
+        {
+          startedAt: new Date().toISOString(),
+          failed: true,
+          reason: 'broker-did-not-come-up',
+          args,
+        },
+        null,
+        2,
+      ),
+    )
     process.exit(2)
   }
   log('broker is healthy — polling metrics')
@@ -317,7 +361,9 @@ async function main() {
       }
       appendSample(s)
       if (samples.length % 12 === 0) {
-        log(`[${samples.length}] rss=${s.rss_mb}MB active=${s.active_agents}/${s.max_concurrent} p99=${s.event_loop_p99_ms}ms spawns/60s=${s.spawns_last_60s}`)
+        log(
+          `[${samples.length}] rss=${s.rss_mb}MB active=${s.active_agents}/${s.max_concurrent} p99=${s.event_loop_p99_ms}ms spawns/60s=${s.spawns_last_60s}`,
+        )
       }
     } else if (metrics?.error) {
       log(`poll error: ${metrics.error}`)

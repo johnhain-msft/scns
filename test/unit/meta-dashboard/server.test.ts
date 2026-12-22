@@ -28,6 +28,7 @@ import {
   type BrokerSample,
 } from '../../../src/meta-dashboard/aggregator.js'
 import type { BrokerClient } from '../../../src/meta-dashboard/broker-client.js'
+import { deriveProjectId } from '../../../src/broker/project-identity.js'
 import {
   startMetaDashboardServer,
   type MetaDashboardServer,
@@ -322,7 +323,9 @@ describe('operator actions', () => {
     expect(res.status).toBe(200)
     const body = (await res.json()) as { ok: boolean; project: { projectId: string } }
     expect(body.ok).toBe(true)
-    expect(body.project.projectId).toMatch(/^scns-[0-9a-f]{8}$/)
+    // The id is <checkout-dir-slug>-<path hash>, so compute it rather than
+    // assuming the checkout directory is named 'scns' (worktrees are not).
+    expect(body.project.projectId).toBe(deriveProjectId(process.cwd()))
   })
 })
 

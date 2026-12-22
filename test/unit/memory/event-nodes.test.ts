@@ -24,13 +24,21 @@ import {
   countEventNodes,
   listEventNodes,
   buildEventCausalCandidates,
+  annotateEventNodeAffect,
+  ensureEventNodesSchema,
+  markEventNodeResolved,
+  readEventNodeAffect,
   type EventNodeRecord,
   type EmbedBatchFn,
 } from '../../../src/memory/event-nodes.js'
+import DatabaseCtor from 'better-sqlite3'
 
 /** Deterministic stub embedder — one zero-vector per text; never touches the fastembed worker. */
 const stubEmbed: EmbedBatchFn = async (texts) =>
-  texts.map(() => ({ embedding: new Float32Array(EMBEDDING_DIMENSIONS), dimensions: EMBEDDING_DIMENSIONS }))
+  texts.map(() => ({
+    embedding: new Float32Array(EMBEDDING_DIMENSIONS),
+    dimensions: EMBEDDING_DIMENSIONS,
+  }))
 
 /** Two auto-merger broker decisions (τ-consecutive) + one dream-daemon outcome — all narratable. */
 const RECORDS: EventNodeRecord[] = [
@@ -178,5 +186,110 @@ describe('event-nodes :: writeEventNodes', () => {
     const stats = await writeEventNodes(db, [], { embed: stubEmbed, rebuildEdges: false })
     expect(stats).toEqual({ considered: 0, written: 0, skippedExisting: 0, embeddingsWritten: 0 })
     expect(countEventNodes(db).total).toBe(0)
+  })
+})
+
+// ── #114 — affect tagging + re-appraisal marks ──────────────────────
+
+describe('event-nodes :: #114 affect tagging and resolution', () => {
+  let db: Database.Database
+  beforeEach(() => {
+    db = openMemoryDb(':memory:')
+  })
+  afterEach(() => closeMemoryDb(db))
+
+  const SAMPLE = { valence: -0.6, arousal: 0.7, capturedAtMs: 1_700_000_000_000, foldVersion: 2 }
+
+  async function writeOne(affect?: EventNodeRecord['affect']): Promise<void> {
+    const record: EventNodeRecord = { ...RECORDS[0]!, ...(affect ? { affect } : {}) }
+    await writeEventNodes(db, [record], { embed: stubEmbed, rebuildEdges: false })
+  }
+
+  it('the writer stamps state-at-capture when the producer has one', async () => {
+    await writeOne(SAMPLE)
+    const read = readEventNodeAffect(db, 'ek-qg-1')
+    expect(read).toEqual({
+      valence: -0.6,
+      arousal: 0.7,
+      capturedAtMs: 1_700_000_000_000,
+      foldVersion: 2,
+      resolvedAt: null,
+    })
+  })
+
+  it('a record without a sample stays untagged (never recorded ≠ neutral)', async () => {
+    await writeOne()
+    expect(readEventNodeAffect(db, 'ek-qg-1')).toBeNull()
+  })
+
+  it('annotateEventNodeAffect is first-write-wins', async () => {
+    await writeOne()
+    expect(annotateEventNodeAffect(db, 'ek-qg-1', SAMPLE)).toBe(true)
+    expect(annotateEventNodeAffect(db, 'ek-qg-1', { ...SAMPLE, valence: 0.9, arousal: 0.1 })).toBe(
+      false,
+    )
+    expect(readEventNodeAffect(db, 'ek-qg-1')!.valence).toBe(-0.6)
+    // junk samples and unknown nodes are refused, never thrown
+    expect(annotateEventNodeAffect(db, 'ek-qg-1', { ...SAMPLE, valence: NaN })).toBe(false)
+    expect(annotateEventNodeAffect(db, 'no-such-node', SAMPLE)).toBe(false)
+  })
+
+  it('resolution keeps valence, releases arousal on read, and is idempotent', async () => {
+    await writeOne(SAMPLE)
+    expect(markEventNodeResolved(db, 'ek-qg-1', '2026-03-01T00:00:00Z')).toBe(true)
+    const resolved = readEventNodeAffect(db, 'ek-qg-1')!
+    expect(resolved.valence).toBe(-0.6) // the memory stays unpleasant
+    expect(resolved.arousal).toBe(0) // ...but calm: a lesson learned
+    expect(resolved.resolvedAt).toBe('2026-03-01T00:00:00Z')
+    // a second re-appraisal pass changes nothing
+    expect(markEventNodeResolved(db, 'ek-qg-1', '2026-04-01T00:00:00Z')).toBe(false)
+    expect(readEventNodeAffect(db, 'ek-qg-1')!.resolvedAt).toBe('2026-03-01T00:00:00Z')
+    // the stored capture sample itself was never rewritten
+    const raw = db
+      .prepare('SELECT affect_arousal FROM event_nodes WHERE event_key = ?')
+      .get('ek-qg-1') as { affect_arousal: number }
+    expect(raw.affect_arousal).toBe(0.7)
+  })
+
+  it('ensureEventNodesSchema upgrades a pre-#114 table additively and idempotently', () => {
+    const bare = new DatabaseCtor(':memory:')
+    bare.exec(`
+      CREATE TABLE event_nodes (
+        chunk_id    INTEGER PRIMARY KEY,
+        event_key   TEXT NOT NULL UNIQUE,
+        tau         TEXT NOT NULL,
+        entity      TEXT,
+        kind        TEXT NOT NULL,
+        decision    TEXT,
+        action      TEXT,
+        outcome     TEXT,
+        source_ref  TEXT NOT NULL,
+        created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+      )
+    `)
+    bare
+      .prepare(
+        `INSERT INTO event_nodes (chunk_id, event_key, tau, kind, source_ref)
+         VALUES (1, 'old-node', '2026-01-01T00:00:00Z', 'broker-decision', 'events#1')`,
+      )
+      .run()
+    ensureEventNodesSchema(bare)
+    ensureEventNodesSchema(bare)
+    const cols = (bare.prepare("PRAGMA table_info('event_nodes')").all() as { name: string }[]).map(
+      (c) => c.name,
+    )
+    for (const col of [
+      'entities',
+      'affect_valence',
+      'affect_arousal',
+      'affect_captured_at',
+      'affect_fold_version',
+      'resolved_at',
+    ]) {
+      expect(cols).toContain(col)
+    }
+    // the pre-upgrade row survived, untagged
+    expect(readEventNodeAffect(bare, 'old-node')).toBeNull()
+    bare.close()
   })
 })

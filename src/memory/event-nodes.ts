@@ -13,11 +13,7 @@
  */
 
 import type Database from 'better-sqlite3'
-import {
-  generateEmbeddingsBatch,
-  serializeEmbedding,
-  type EmbeddingResult,
-} from './embeddings.js'
+import { generateEmbeddingsBatch, serializeEmbedding, type EmbeddingResult } from './embeddings.js'
 import { rebuildMemoryEdges } from './entities/edges.js'
 import { buildSemanticEdges } from './semantic-edges.js'
 import { SCNS_GAZETTEER, type GazetteerEntry } from './entities/gazetteer.js'
@@ -49,6 +45,14 @@ export interface EventNodeRecord {
   readonly content: string
   /** Provenance: 'events#<id>' | 'proposal_outcomes#<id>'. */
   readonly sourceRef: string
+  /** #114 — state at capture, when the producer has one. Stored on the
+   *  sidecar row; absent = never recorded, distinct from neutral. */
+  readonly affect?: {
+    readonly valence: number
+    readonly arousal: number
+    readonly capturedAtMs: number
+    readonly foldVersion: number
+  }
 }
 
 /** Synthetic vault file each event-node kind is stored under (all share EVENT_NODE_PATH_PREFIX). */
@@ -101,7 +105,12 @@ export function ensureEventNodesSchema(db: Database.Database): void {
       action      TEXT,
       outcome     TEXT,
       source_ref  TEXT NOT NULL,
-      created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+      affect_valence      REAL,
+      affect_arousal      REAL,
+      affect_captured_at  INTEGER,
+      affect_fold_version INTEGER,
+      resolved_at TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_event_nodes_tau ON event_nodes(tau);
     CREATE INDEX IF NOT EXISTS idx_event_nodes_entity ON event_nodes(entity);
@@ -109,15 +118,26 @@ export function ensureEventNodesSchema(db: Database.Database): void {
   // Upgrade guard: a DB created before the App-C.1 learned-entity column exists (e.g. an on-disk
   // vault) is missing `entities`. Add it in-place (additive, nullable) so the writer + edge builder
   // work without a full rebuild. No-op when the column is already present.
-  const hasEntitiesCol = (
-    db.prepare("PRAGMA table_info('event_nodes')").all() as Array<{ name: string }>
-  ).some((c) => c.name === 'entities')
-  if (!hasEntitiesCol) db.exec('ALTER TABLE event_nodes ADD COLUMN entities TEXT')
+  const cols = new Set(
+    (db.prepare("PRAGMA table_info('event_nodes')").all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    ),
+  )
+  if (!cols.has('entities')) db.exec('ALTER TABLE event_nodes ADD COLUMN entities TEXT')
+  // #114 — state-at-capture + re-appraisal columns (additive, nullable).
+  if (!cols.has('affect_valence')) db.exec('ALTER TABLE event_nodes ADD COLUMN affect_valence REAL')
+  if (!cols.has('affect_arousal')) db.exec('ALTER TABLE event_nodes ADD COLUMN affect_arousal REAL')
+  if (!cols.has('affect_captured_at'))
+    db.exec('ALTER TABLE event_nodes ADD COLUMN affect_captured_at INTEGER')
+  if (!cols.has('affect_fold_version'))
+    db.exec('ALTER TABLE event_nodes ADD COLUMN affect_fold_version INTEGER')
+  if (!cols.has('resolved_at')) db.exec('ALTER TABLE event_nodes ADD COLUMN resolved_at TEXT')
 }
 
 function tableExists(db: Database.Database, name: string): boolean {
   return (
-    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name) !== undefined
+    db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name) !==
+    undefined
   )
 }
 
@@ -191,8 +211,9 @@ export async function writeEventNodes(
     'INSERT INTO chunk_embeddings (chunk_id, embedding) VALUES (?, ?)',
   )
   const insertNode = db.prepare(
-    `INSERT INTO event_nodes (chunk_id, event_key, tau, entity, entities, kind, decision, action, outcome, source_ref)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO event_nodes (chunk_id, event_key, tau, entity, entities, kind, decision, action, outcome, source_ref,
+                              affect_valence, affect_arousal, affect_captured_at, affect_fold_version)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
 
   let written = 0
@@ -227,6 +248,10 @@ export async function writeEventNodes(
         r.action,
         r.outcome,
         r.sourceRef,
+        r.affect?.valence ?? null,
+        r.affect?.arousal ?? null,
+        r.affect?.capturedAtMs ?? null,
+        r.affect?.foldVersion ?? null,
       )
       written++
     }
@@ -242,6 +267,140 @@ export async function writeEventNodes(
   }
 
   return { considered, written, skippedExisting, embeddingsWritten }
+}
+
+// ── #114 affect tagging + re-appraisal marks ────────────────────────
+
+/** The capture-moment sample (#114); mirrors the #105 retrieval annotation. */
+export interface EventNodeAffectSample {
+  readonly valence: number
+  readonly arousal: number
+  readonly capturedAtMs: number
+  readonly foldVersion: number
+}
+
+/**
+ * Annotate the capture-moment state onto an existing event node. FIRST
+ * WRITE WINS (`affect_valence IS NULL` guard), same discipline as the
+ * #105 retrieval-row annotation: the earliest sample is the capture
+ * moment; later passes must not overwrite it. FAIL-SAFE: false on a
+ * missing table/node or any store error.
+ */
+export function annotateEventNodeAffect(
+  db: Database.Database,
+  eventKey: string,
+  sample: EventNodeAffectSample,
+): boolean {
+  if (
+    !Number.isFinite(sample.valence) ||
+    !Number.isFinite(sample.arousal) ||
+    !Number.isFinite(sample.capturedAtMs) ||
+    !Number.isFinite(sample.foldVersion)
+  ) {
+    return false
+  }
+  try {
+    if (!tableExists(db, 'event_nodes')) return false
+    const info = db
+      .prepare(
+        `UPDATE event_nodes
+            SET affect_valence      = @valence,
+                affect_arousal      = @arousal,
+                affect_captured_at  = @capturedAtMs,
+                affect_fold_version = @foldVersion
+          WHERE event_key = @eventKey AND affect_valence IS NULL`,
+      )
+      .run({ ...sample, eventKey })
+    return info.changes === 1
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Mark an event node RESOLVED (#114 re-appraisal): a lesson was extracted
+ * from the episode and linked to it. The row keeps its captured valence —
+ * resolution means the memory is read as unpleasant-but-calm (arousal
+ * released ON READ; the capture sample itself is never rewritten).
+ * IDEMPOTENT: a node already resolved is left exactly as it was (false),
+ * so a second re-appraisal pass changes nothing.
+ */
+export function markEventNodeResolved(
+  db: Database.Database,
+  eventKey: string,
+  resolvedAtIso: string,
+): boolean {
+  if (!resolvedAtIso.trim()) return false
+  try {
+    if (!tableExists(db, 'event_nodes')) return false
+    const info = db
+      .prepare(
+        `UPDATE event_nodes SET resolved_at = ?
+          WHERE event_key = ? AND resolved_at IS NULL`,
+      )
+      .run(resolvedAtIso, eventKey)
+    return info.changes === 1
+  } catch {
+    return false
+  }
+}
+
+/** The decay-of-record read view of a node's affect tag (#114). */
+export interface EventNodeAffectRead {
+  /** Valence as captured — resolution never rewrites it. */
+  readonly valence: number
+  /** Arousal as READ: the captured value, or 0 once resolved (the lesson
+   *  is learned — unpleasant-but-calm). */
+  readonly arousal: number
+  readonly capturedAtMs: number
+  readonly foldVersion: number
+  readonly resolvedAt: string | null
+}
+
+/**
+ * Read a node's affect tag with resolution semantics applied: a resolved
+ * episode keeps its valence and reads with zero arousal; an unresolved
+ * one reads exactly as captured. Null when the node or its tag is absent.
+ */
+export function readEventNodeAffect(
+  db: Database.Database,
+  eventKey: string,
+): EventNodeAffectRead | null {
+  try {
+    if (!tableExists(db, 'event_nodes')) return null
+    const row = db
+      .prepare(
+        `SELECT affect_valence, affect_arousal, affect_captured_at, affect_fold_version, resolved_at
+           FROM event_nodes WHERE event_key = ?`,
+      )
+      .get(eventKey) as
+      | {
+          affect_valence: number | null
+          affect_arousal: number | null
+          affect_captured_at: number | null
+          affect_fold_version: number | null
+          resolved_at: string | null
+        }
+      | undefined
+    if (
+      !row ||
+      row.affect_valence === null ||
+      row.affect_arousal === null ||
+      row.affect_captured_at === null ||
+      row.affect_fold_version === null
+    ) {
+      return null
+    }
+    return {
+      valence: row.affect_valence,
+      arousal: row.resolved_at !== null ? 0 : row.affect_arousal,
+      capturedAtMs: row.affect_captured_at,
+      foldVersion: row.affect_fold_version,
+      resolvedAt: row.resolved_at,
+    }
+  } catch {
+    return null
+  }
 }
 
 // ── Readers (side-effect-free; tolerate a missing table) ────────────

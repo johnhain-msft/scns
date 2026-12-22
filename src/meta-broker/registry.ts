@@ -251,6 +251,37 @@ CREATE TABLE IF NOT EXISTS meta_state (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- Meta coordination graph (docs/plans/meta-coordination-graph.md).
+-- Owned by the singleton broker's refresh pass; no child reads these tables
+-- and the supervisor ignores them, so the graph cannot steer supervision.
+CREATE TABLE IF NOT EXISTS meta_nodes (
+  node_id     TEXT PRIMARY KEY,
+  kind        TEXT NOT NULL,
+  project_id  TEXT,
+  label       TEXT NOT NULL,
+  content     TEXT,
+  content_key TEXT,
+  source      TEXT NOT NULL,
+  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_meta_nodes_project ON meta_nodes(project_id);
+CREATE INDEX IF NOT EXISTS idx_meta_nodes_source ON meta_nodes(source);
+
+CREATE TABLE IF NOT EXISTS meta_edges (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  src_node    TEXT NOT NULL,
+  dst_node    TEXT NOT NULL,
+  edge_type   TEXT NOT NULL,
+  weight      REAL NOT NULL DEFAULT 1.0,
+  source      TEXT NOT NULL,
+  confidence  REAL,
+  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(src_node, dst_node, edge_type)
+);
+CREATE INDEX IF NOT EXISTS idx_meta_edges_src ON meta_edges(src_node);
+CREATE INDEX IF NOT EXISTS idx_meta_edges_dst ON meta_edges(dst_node);
 `
 
 export function applyMetaSchema(db: Database.Database): void {
@@ -413,8 +444,7 @@ export function getGlobalTargets(db: Database.Database): GlobalTargets | null {
 export function getProject(db: Database.Database, projectId: string): ProjectRow | null {
   if (projectId === GLOBAL_BROKER_ID) return null
   const row = db.prepare('SELECT * FROM projects WHERE project_id = ?').get(projectId) as
-    | RawRow
-    | undefined
+    RawRow | undefined
   return row ? rowToProject(row) : null
 }
 

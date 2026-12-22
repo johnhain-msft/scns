@@ -12,18 +12,10 @@
 // ── Types ────────────────────────────────────────────────────────────────────
 
 export type SentimentSignalType =
-  | 'frustration'
-  | 'correction'
-  | 'prohibition'
-  | 'quality-complaint'
-  | 'behavior-complaint'
+  'frustration' | 'correction' | 'prohibition' | 'quality-complaint' | 'behavior-complaint'
 
 export type RecommendedTarget =
-  | 'custom-instruction'
-  | 'agent-profile'
-  | 'skill'
-  | 'workflow'
-  | 'general'
+  'custom-instruction' | 'agent-profile' | 'skill' | 'workflow' | 'general'
 
 export interface SentimentSignal {
   readonly type: SentimentSignalType
@@ -168,7 +160,7 @@ function isThirdPartyReference(text: string): boolean {
  * toward suppressing anything that is clearly an instruction document rather than a user
  * utterance: a single strong orchestration marker, or two weaker dev/handoff tokens.
  */
-function isAgentInstructionPrompt(text: string): boolean {
+export function isAgentInstructionPrompt(text: string): boolean {
   // Strong markers: orchestration/handoff vocabulary that essentially never appears in a
   // genuine interactive correction. A single hit classifies the text as instructions.
   const strongMarkers: readonly RegExp[] = [

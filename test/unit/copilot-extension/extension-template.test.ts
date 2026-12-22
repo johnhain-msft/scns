@@ -19,6 +19,63 @@ describe('extension-template', () => {
       expect(source).toContain('import { joinSession } from "@github/copilot-sdk/extension"')
     })
 
+    // ── #113 recall on failure — generated wiring contract ──
+    it('recall on failure is env-gated, consults only on the failure hook, delivers in place', () => {
+      const source = generateExtensionSource(defaultConfig)
+      // dark unless the operator sets the flag
+      expect(source).toContain('process.env.SCNS_AFFECT_RECALL === "1"')
+      // the failure path consults the bounded, fail-soft postBroker helper
+      expect(source).toContain('postBroker("/api/affect/recall"')
+      // the PRE-TOOL path stays broker-free: between the pre-tool hook's
+      // opening and its closing there must be NO broker call.
+      const preToolBlock = source.slice(
+        source.indexOf('onPreToolUse: async'),
+        source.indexOf('onPostToolUse: async'),
+      )
+      expect(preToolBlock).not.toContain('postBroker(')
+      expect(preToolBlock).not.toContain('fetchBroker(')
+      // the SUCCESS post-tool hook stays pure fire-and-forget — on this
+      // SDK it never sees failures, so it must never consult the broker.
+      const postToolBlock = source.slice(
+        source.indexOf('onPostToolUse: async'),
+        source.indexOf('onPostToolUseFailure: async'),
+      )
+      expect(postToolBlock).not.toContain('postBroker(')
+      // the consult lives in the SDK's dedicated failure hook, and the
+      // recall text is returned as that hook's additionalContext so it
+      // lands alongside the failed result itself.
+      const failureBlock = source.slice(
+        source.indexOf('onPostToolUseFailure: async'),
+        source.indexOf('onErrorOccurred: async'),
+      )
+      expect(failureBlock).toContain('postBroker("/api/affect/recall"')
+      expect(failureBlock).toContain('return { additionalContext: r.recall }')
+    })
+
+    // ── #107 pre-tool check-in — generated wiring contract ──
+    it('pre-tool check-in is opt-in, interactive-only, consequential-only, neutral', () => {
+      const source = generateExtensionSource(defaultConfig)
+      // its own flag, independent of the recall flag
+      expect(source).toContain('process.env.SCNS_AFFECT_ASK === "1"')
+      const preToolBlock = source.slice(
+        source.indexOf('onPreToolUse: async'),
+        source.indexOf('onPostToolUse: async'),
+      )
+      // interactive only: team mode never asks
+      expect(preToolBlock).toContain('!IS_TEAM_MODE')
+      // consequential tools only
+      expect(preToolBlock).toContain('SCNS_CONSEQUENTIAL_TOOL.test')
+      // the reason is a plain confirmation request with no agent-state
+      // language (same banned list as the recall wrapper contract)
+      const reasonMatch = /result\.reason = "([^"]+)"/.exec(preToolBlock)
+      expect(reasonMatch).not.toBeNull()
+      expect(reasonMatch![1]).not.toMatch(
+        /\b(you are|you're|you seem|failing|struggl|desperat|frustrat|alarm|stuck|panic|stress|pressure|going badly|emergency|consecutive)\b/i,
+      )
+      // still no broker call on the pre-tool path
+      expect(preToolBlock).not.toContain('postBroker(')
+    })
+
     it('includes broker URL in source', () => {
       const source = generateExtensionSource({ brokerUrl: 'http://custom:9999' })
       expect(source).toContain('const BROKER_URL = "http://custom:9999"')
@@ -34,13 +91,14 @@ describe('extension-template', () => {
       expect(source).toContain('const TIMEOUT_MS = 1000')
     })
 
-    it('includes all 6 hooks', () => {
+    it('includes all 7 hooks', () => {
       const source = generateExtensionSource(defaultConfig)
       expect(source).toContain('onSessionStart:')
       expect(source).toContain('onSessionEnd:')
       expect(source).toContain('onUserPromptSubmitted:')
       expect(source).toContain('onPreToolUse:')
       expect(source).toContain('onPostToolUse:')
+      expect(source).toContain('onPostToolUseFailure:')
       expect(source).toContain('onErrorOccurred:')
     })
 
@@ -249,8 +307,52 @@ describe('extension-template', () => {
       expect(source).toContain('onSessionEnd: "session-end"')
       expect(source).toContain('onPreToolUse: "pre-tool-use"')
       expect(source).toContain('onPostToolUse: "post-tool-use"')
+      // the failure hook forwards as a post-tool-use event too, with
+      // resultType implied by the hook itself
+      expect(source).toContain('onPostToolUseFailure: "post-tool-use"')
       expect(source).toContain('onUserPromptSubmitted: "user-prompt"')
       expect(source).toContain('onErrorOccurred: "error"')
+    })
+
+    it('awaits the session-end forward so interactive exits deliver it', () => {
+      const source = generateExtensionSource(defaultConfig)
+      // On interactive exit the host kills the extension fork as soon as
+      // the session-end handler resolves; only an awaited forward survives
+      // long enough to reach the broker (the mood fold depends on it).
+      expect(source).toContain('await forwardHook("onSessionEnd"')
+    })
+
+    it('failure-hook forward implies resultType failure at runtime', () => {
+      const source = generateExtensionSource(defaultConfig)
+      const start = source.indexOf('function forwardHook')
+      const end = source.indexOf('let extensionSessionId')
+      const forwardSrc = source.slice(start, end)
+
+      const sent: Array<{ path: string; body: any }> = []
+      const factory = new Function(
+        'fireAndForget',
+        `let extensionSessionId = null;
+         let extensionCwd = null;
+         ${forwardSrc}
+         return { forwardHook };`,
+      )
+      const rt = factory((path: string, body: any) => sent.push({ path, body }))
+
+      // The failure hook's input has no ToolResultObject — only the error
+      // string — yet the forwarded event must still carry the outcome.
+      rt.forwardHook('onPostToolUseFailure', { toolName: 'view', error: 'boom' }, 'sid-1')
+      expect(sent[0].path).toBe('/api/hooks/post-tool-use')
+      expect(sent[0].body.metadata.resultType).toBe('failure')
+      expect(sent[0].body.errorMessage).toBe('boom')
+
+      // A success post-tool forward keeps reading the real resultType and
+      // never inherits the implied one.
+      rt.forwardHook(
+        'onPostToolUse',
+        { toolName: 'bash', toolResult: { resultType: 'success', textResultForLlm: 'ok' } },
+        'sid-1',
+      )
+      expect(sent[1].body.metadata.resultType).toBe('success')
     })
 
     it('does not import from src/ (standalone)', () => {
@@ -499,8 +601,8 @@ describe('WI-2b — generated auth headers', () => {
 describe('WI-4 — strict-routing guard', () => {
   const source = generateExtensionSource({ brokerUrl: 'http://localhost:3456' })
 
-  it('is env-gated and default OFF (flag read at session runtime)', () => {
-    expect(source).toContain('process.env.SCNS_REQUIRE_PROJECT_BROKER === "1"')
+  it('is env-gated and DEFAULT ON, with =0 as the opt-out (flag read at session runtime)', () => {
+    expect(source).toContain('process.env.SCNS_REQUIRE_PROJECT_BROKER !== "0"')
   })
 
   it('refuses scns_memory_store on any global:* route with an actionable reason', () => {
@@ -542,7 +644,7 @@ describe('WI-4 — strict guard runtime behavior (evaluated handler)', () => {
       'console',
       'brokerRouteLabel',
       `
-      const STRICT_PROJECT_BROKER = process.env.SCNS_REQUIRE_PROJECT_BROKER === "1";
+      const STRICT_PROJECT_BROKER = process.env.SCNS_REQUIRE_PROJECT_BROKER !== "0";
       let strictRoutingWarned = false;
       function strictStoreRefusal() {
         if (!STRICT_PROJECT_BROKER) return null;
@@ -564,22 +666,28 @@ describe('WI-4 — strict guard runtime behavior (evaluated handler)', () => {
     return { refusal: first, warnings }
   }
 
-  it('OFF by default: global route still stores', () => {
-    expect(runGuard({ flag: undefined, label: 'global:default' }).refusal).toBeNull()
+  it('ON by default: unset flag refuses on global routes', () => {
+    expect(runGuard({ flag: undefined, label: 'global:default' }).refusal?.refused).toBe(true)
+    expect(runGuard({ flag: undefined, label: 'global:fallback' }).refusal?.refused).toBe(true)
   })
 
-  it('ON + global:default → refuses; ON + global:fallback → refuses', () => {
+  it('opt-out (=0): global route stores like the legacy client', () => {
+    expect(runGuard({ flag: '0', label: 'global:default' }).refusal).toBeNull()
+  })
+
+  it('explicit =1 still refuses on global routes', () => {
     expect(runGuard({ flag: '1', label: 'global:default' }).refusal?.refused).toBe(true)
     expect(runGuard({ flag: '1', label: 'global:fallback' }).refusal?.refused).toBe(true)
   })
 
-  it('ON + project or env-pinned route → allowed', () => {
+  it('project or env-pinned route → allowed, flag or no flag', () => {
+    expect(runGuard({ flag: undefined, label: 'project:my-repo' }).refusal).toBeNull()
     expect(runGuard({ flag: '1', label: 'project:my-repo' }).refusal).toBeNull()
-    expect(runGuard({ flag: '1', label: 'env:SCNS_BROKER_URL' }).refusal).toBeNull()
+    expect(runGuard({ flag: undefined, label: 'env:SCNS_BROKER_URL' }).refusal).toBeNull()
   })
 
   it('warns exactly once across repeated refusals', () => {
-    const { warnings } = runGuard({ flag: '1', label: 'global:default' })
+    const { warnings } = runGuard({ flag: undefined, label: 'global:default' })
     expect(warnings).toHaveLength(1)
   })
 })
@@ -923,6 +1031,7 @@ describe('child blue/green port swap, from the session side (#61)', () => {
       const BROKER_TOKEN = "";
       const TIMEOUT_MS = 5000;
       const IS_TEAM_MODE = false;
+      let extensionCwd = null;
       ${resolution}
       ${helpers}
       return {
@@ -1807,5 +1916,106 @@ describe('issue #70 — forwardHook captures identity from any invocation', () =
     rt.forwardHook('onPostToolUse', { toolName: 'bash' }, null)
     expect(rt.getId()).toBe('late-bound-id')
     expect(rt.getCwd()).toBe('/real/project')
+  })
+
+  it('latches cwd from workingDirectory (newer runtimes) and claims it on every forward', () => {
+    const sent: any[] = []
+    const source = generateExtensionSource({ brokerUrl: 'http://localhost:3456' })
+    const start = source.indexOf('function forwardHook')
+    const end = source.indexOf('let extensionSessionId')
+    const forwardSrc = source.slice(start, end)
+    const factory = new Function(
+      'fireAndForget',
+      `let extensionSessionId = null;
+       let extensionCwd = null;
+       ${forwardSrc}
+       return { forwardHook, getCwd: () => extensionCwd, sent: () => null };`,
+    )
+    const rt = factory((_path: string, body: any) => sent.push(body))
+
+    // Prompt hooks on 1.0.119 carry workingDirectory but no legacy cwd.
+    rt.forwardHook(
+      'onUserPromptSubmitted',
+      { prompt: 'hello', workingDirectory: '/real/project' },
+      'sid-1',
+    )
+    expect(rt.getCwd()).toBe('/real/project')
+    expect(sent[0].metadata.cwd).toBe('/real/project')
+
+    // A hook input with NEITHER field still claims the latched identity,
+    // so session-end (whose input is just a reason) carries the cwd too.
+    rt.forwardHook('onSessionEnd', { reason: 'exit' }, 'sid-1')
+    expect(sent[1].metadata.cwd).toBe('/real/project')
+  })
+
+  it('authHeaders claims the latched cwd via X-SCNS-Cwd for the server-side write guard', () => {
+    const source = generateExtensionSource({ brokerUrl: 'http://localhost:3456' })
+    const start = source.indexOf('function authHeaders()')
+    const end = source.indexOf('async function postBrokerVerboseOnce', start)
+    const helperSrc = source.slice(start, end)
+    const factory = new Function(
+      `const BROKER_TOKEN = "tok";
+       let extensionCwd = null;
+       ${helperSrc.slice(0, helperSrc.indexOf('async function'))}
+       return {
+         headers: () => authHeaders(),
+         setCwd: (c) => { extensionCwd = c; },
+       };`,
+    )
+    const rt = factory()
+    expect(rt.headers()['X-SCNS-Cwd']).toBeUndefined()
+    rt.setCwd('/real/project')
+    expect(rt.headers()['X-SCNS-Cwd']).toBe('/real/project')
+    expect(rt.headers()['Authorization']).toBe('Bearer tok')
+  })
+})
+
+describe('P2 — forwardHook extracts the command exit code (structural only)', () => {
+  function runForward(input: unknown): any[] {
+    const sent: any[] = []
+    const source = generateExtensionSource({ brokerUrl: 'http://localhost:3456' })
+    const start = source.indexOf('function forwardHook')
+    const end = source.indexOf('let extensionSessionId')
+    const factory = new Function(
+      'fireAndForget',
+      `let extensionSessionId = null;
+       let extensionCwd = null;
+       ${source.slice(start, end)}
+       return forwardHook;`,
+    )
+    const forwardHook = factory((_path: string, body: any) => sent.push(body))
+    forwardHook('onPostToolUse', input, 'sid-1')
+    return sent
+  }
+
+  it('prefers the structured toolTelemetry metric', () => {
+    const sent = runForward({
+      toolName: 'bash',
+      toolResult: {
+        resultType: 'success',
+        textResultForLlm: 'fail.sh: simulated failure\n<shellId: 1 completed with exit code 2>',
+        toolTelemetry: { metrics: { exit_code: 2 } },
+      },
+    })
+    expect(sent[0].exitCode).toBe(2)
+  })
+
+  it('parses the trailing shellId line as fallback', () => {
+    const sent = runForward({
+      toolName: 'bash',
+      toolResult: {
+        resultType: 'success',
+        textResultForLlm: 'grep: no matches\n<shellId: 3 completed with exit code 1>',
+      },
+    })
+    expect(sent[0].exitCode).toBe(1)
+  })
+
+  it('omits exitCode when nothing structural is available', () => {
+    const sent = runForward({
+      toolName: 'view',
+      toolResult: { resultType: 'success', textResultForLlm: 'file contents' },
+    })
+    expect(sent[0].exitCode).toBeUndefined()
   })
 })

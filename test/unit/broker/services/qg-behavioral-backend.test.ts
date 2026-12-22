@@ -21,6 +21,7 @@ import {
   type BackendWithPid,
   type IsolatedDir,
 } from '../../../../src/broker/services/qg-behavioral-backend.js'
+import { MANAGED_INSTRUCTIONS_RELATIVE_PATH } from '../../../../src/memory/managed-instructions.js'
 import type {
   AcpClient,
   AcpClientOptions,
@@ -60,6 +61,42 @@ describe('readGuidanceFile', () => {
   it('returns empty string when the file is absent', () => {
     const root = mkdtempSync(join(tmpdir(), 'qgb-read-none-'))
     expect(readGuidanceFile(root)).toBe('')
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  it('concatenates managed + legacy when both exist, managed FIRST so learned rules survive the cap (#85 review: first-non-empty let legacy operator notes permanently shadow the learned rules)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qgb-read-both-'))
+    mkdirSync(join(root, '.github', 'instructions'), { recursive: true })
+    writeFileSync(
+      join(root, MANAGED_INSTRUCTIONS_RELATIVE_PATH),
+      'RULE: from the managed file.',
+      'utf-8',
+    )
+    writeFileSync(join(root, QG_GUIDANCE_FILE), 'NOTE: operator notes.', 'utf-8')
+    const got = readGuidanceFile(root)
+    expect(got).toContain('RULE: from the managed file.')
+    expect(got).toContain('NOTE: operator notes.')
+    expect(got.indexOf('RULE: from the managed file.')).toBeLessThan(
+      got.indexOf('NOTE: operator notes.'),
+    )
+  })
+
+  it('ignores a whitespace-only legacy file instead of returning it as guidance', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qgb-read-ws-'))
+    mkdirSync(join(root, '.github'), { recursive: true })
+    writeFileSync(join(root, QG_GUIDANCE_FILE), '   \n\n  ', 'utf-8')
+    expect(readGuidanceFile(root)).toBe('')
+  })
+
+  it('falls back to the managed instructions file when the legacy file is absent (issue #66)', () => {
+    const root = mkdtempSync(join(tmpdir(), 'qgb-read-managed-'))
+    mkdirSync(join(root, '.github', 'instructions'), { recursive: true })
+    writeFileSync(
+      join(root, '.github', 'instructions', 'scns-learned.instructions.md'),
+      'RULE: from the managed file.',
+      'utf-8',
+    )
+    expect(readGuidanceFile(root)).toBe('RULE: from the managed file.')
     rmSync(root, { recursive: true, force: true })
   })
 
@@ -349,7 +386,10 @@ describe('makeQgRetrievalGateConfig — retrieved-memory asymmetry (THE BRIDGE)'
           const cwd = `/iso/${n++}`
           return { cwd, cleanup: () => cleaned.push(cwd) }
         },
-        makeBackend: (cwd) => ({ backend: fakeBackend(cwd), getPid: () => (cwd === '/iso/0' ? 1001 : 2002) }),
+        makeBackend: (cwd) => ({
+          backend: fakeBackend(cwd),
+          getPid: () => (cwd === '/iso/0' ? 1001 : 2002),
+        }),
         isAlive: () => true,
         killByPid: (pid, sig) => killed.push({ pid, sig }),
       })

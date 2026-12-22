@@ -144,8 +144,54 @@ export interface RetrievalExperienceRow {
   readonly tokens: number | null
 }
 
+/** What {@link settleHumanOutcome} tells the optional settle listener. */
+export interface SettledOutcomeNotice {
+  readonly experienceId: number
+  /** The 6-pt gradient value that was written. */
+  readonly value: number
+  readonly conversationId: string | null
+  readonly answerSource: string | null
+}
+
+/**
+ * #112 — the ONE mapping from a settle notice to the `affect_input` emission
+ * the broker logs (cli.ts wires `onSettle` through this). Pure so the bridge
+ * is pinnable: every settle path funnels through {@link settleHumanOutcome},
+ * and this function decides what the affect fold will see — including the
+ * feedback verb's `human-feedback:<context>` provenance riding as `source`.
+ * A conversation key that is path-shaped (a cwd fallback) is not a hook
+ * session id, so it maps session-less — the fold then moves only the
+ * repository mood.
+ */
+export function settleNoticeToAffectInput(notice: SettledOutcomeNotice): {
+  sessionId: string | null
+  payload: Record<string, unknown>
+} {
+  const conv = notice.conversationId
+  const isSessionKey = conv !== null && !conv.includes('/') && !conv.includes('\\')
+  return {
+    sessionId: isSessionKey ? conv : null,
+    payload: {
+      kind: 'settled-outcome',
+      value: notice.value,
+      experienceId: notice.experienceId,
+      ...(notice.answerSource ? { source: notice.answerSource } : {}),
+    },
+  }
+}
+
 export interface ExperienceStore {
   readonly db: Database.Database
+  /**
+   * #112 — optional settle listener, fired AFTER a settle actually lands
+   * (first-signal-wins refusals never fire it). The broker wires this to
+   * emit an `affect_input {kind: 'settled-outcome'}` event, which is the
+   * ONE seam that keeps settlements replayable for the affect fold: every
+   * settle path funnels through {@link settleHumanOutcome}. FAIL-SAFE both
+   * ways — a throwing listener never breaks the settle, and a missing one
+   * is the normal CLI/one-shot case.
+   */
+  onSettle?: (notice: SettledOutcomeNotice) => void
   close(): void
 }
 
@@ -203,6 +249,26 @@ CREATE TABLE IF NOT EXISTS followup_refusal (
   turns_at_refusal INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_followup_refusal_conv ON followup_refusal(conversation_id);
+`
+
+/**
+ * Issue #147: the durable record that the HUMAN accept-vs-waste harvest can never label this row —
+ * the transcript walk proved it (undelivered briefing, empty or machine-authored prompt, or a
+ * conversation whose transcript can no longer yield a next human turn). Scope is deliberately
+ * narrow (John, 2026-12-06): this marks a row out of the SETTLE-SWEEP FRONTIER only. It is not a
+ * judgment of the memory — usefulness is contextual, machine turns carry signal too, and the
+ * affect/valence annotations on the row stay live for every other consumer. \`reason\` is kept
+ * granular so a future producer (a machine-outcome signal, a second transcript oracle) can revisit
+ * exactly the classes it knows how to label instead of unsealing everything.
+ */
+const SETTLE_TERMINAL_SCHEMA = `
+CREATE TABLE IF NOT EXISTS settle_terminal (
+  experience_id   INTEGER PRIMARY KEY,
+  conversation_id TEXT,
+  reason          TEXT NOT NULL,
+  marked_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_settle_terminal_conv ON settle_terminal(conversation_id);
 `
 
 /**
@@ -275,7 +341,66 @@ function migrateAdditiveColumns(db: Database.Database): void {
     db.exec('ALTER TABLE retrieval_experience ADD COLUMN prompt_origin TEXT')
   if (!cols.has('prompt_origin_rule'))
     db.exec('ALTER TABLE retrieval_experience ADD COLUMN prompt_origin_rule TEXT')
+
+  // #105 — the session's affect state AT THE RETRIEVAL MOMENT (#104 computes it), annotated onto the
+  // row right after creation. Deliberately captured at retrieval, NOT at settle: the validation
+  // question is "does degraded state BEFORE the outcome predict waste?", and a state sampled at settle
+  // time is contaminated by the very outcome it is supposed to predict. NULL on pre-feature rows and
+  // whenever the affect service is off (SCNS_AFFECT unset) — "never recorded", distinct from "neutral".
+  // affect_fold_version stamps which fold produced the numbers so later fold revisions never silently
+  // mix incomparable states in one analysis.
+  if (!cols.has('affect_valence'))
+    db.exec('ALTER TABLE retrieval_experience ADD COLUMN affect_valence REAL')
+  if (!cols.has('affect_arousal'))
+    db.exec('ALTER TABLE retrieval_experience ADD COLUMN affect_arousal REAL')
+  if (!cols.has('affect_captured_at'))
+    db.exec('ALTER TABLE retrieval_experience ADD COLUMN affect_captured_at INTEGER')
+  if (!cols.has('affect_fold_version'))
+    db.exec('ALTER TABLE retrieval_experience ADD COLUMN affect_fold_version INTEGER')
   backfillPromptOrigin(db)
+}
+
+/** The affect-state sample annotated onto a retrieval row (#105). */
+export interface AffectAnnotation {
+  readonly valence: number
+  readonly arousal: number
+  /** When the state was sampled (ms epoch) — the retrieval moment. */
+  readonly capturedAtMs: number
+  readonly foldVersion: number
+}
+
+/**
+ * Annotate the retrieval-moment affect state onto a row created by {@link logRetrievalExperience}.
+ * FIRST WRITE WINS (`affect_valence IS NULL` guard): the earliest sample is the one taken at the
+ * retrieval moment, and a later overwrite would quietly move the capture point toward the outcome.
+ * Annotate-only — never touches outcome or settle fields. FAIL-SAFE; no-op on `id < 0`.
+ */
+export function annotateAffectState(
+  store: ExperienceStore,
+  id: number,
+  annotation: AffectAnnotation,
+): void {
+  if (id < 0) return
+  try {
+    store.db
+      .prepare(
+        `UPDATE retrieval_experience
+            SET affect_valence      = @valence,
+                affect_arousal      = @arousal,
+                affect_captured_at  = @capturedAtMs,
+                affect_fold_version = @foldVersion
+          WHERE id = @id AND affect_valence IS NULL`,
+      )
+      .run({
+        id,
+        valence: annotation.valence,
+        arousal: annotation.arousal,
+        capturedAtMs: annotation.capturedAtMs,
+        foldVersion: annotation.foldVersion,
+      })
+  } catch {
+    /* fail-safe: an annotation must never affect retrieval or settle */
+  }
 }
 
 /**
@@ -338,6 +463,7 @@ export function openExperienceStore(dbPath: string): ExperienceStore {
   migrateAdditiveColumns(db)
   db.exec(INTENT_TARGET_INDEX)
   db.exec(FOLLOWUP_REFUSAL_SCHEMA)
+  db.exec(SETTLE_TERMINAL_SCHEMA)
   return {
     db,
     close(): void {
@@ -492,6 +618,27 @@ export function settleHumanOutcome(
     // refusal record is cleared here — at the ONE seam every settle path flows through — which is
     // what keeps `followup_refusal` bounded by the unsettled frontier rather than by total history.
     clearFollowupRefusal(store, id)
+    // #147: same reasoning for a terminal mark — a real label just landed, so any derived "never
+    // labellable" verdict on this row is wrong and must not outlive it.
+    clearSettleTerminal(store, id)
+    // #112 — notify the optional settle listener (the affect_input emitter).
+    // After the label landed, outside its statement, and swallowing any
+    // listener error: a broken listener must never un-succeed a settle.
+    if (store.onSettle) {
+      try {
+        const row = store.db
+          .prepare('SELECT conversation_id FROM retrieval_experience WHERE id = ?')
+          .get(id) as { conversation_id: string | null } | undefined
+        store.onSettle({
+          experienceId: id,
+          value,
+          conversationId: row?.conversation_id ?? null,
+          answerSource: source,
+        })
+      } catch {
+        /* listener errors are the listener's problem */
+      }
+    }
     return true
   } catch {
     return false
@@ -575,8 +722,7 @@ export function isFollowupDeferred(
            FROM followup_refusal WHERE experience_id = ?`,
       )
       .get(input.experienceId) as
-      | { attempts: number; last_refused_at: string; turns_at_refusal: number | null }
-      | undefined
+      { attempts: number; last_refused_at: string; turns_at_refusal: number | null } | undefined
     if (!row || row.attempts <= 0) return false
     if (row.turns_at_refusal != null && input.currentTurnCount > row.turns_at_refusal) return false
     const lastMs = Date.parse(row.last_refused_at)
@@ -594,6 +740,98 @@ export function clearFollowupRefusal(store: ExperienceStore, experienceId: numbe
   } catch {
     /* best-effort — a stale row is waste-accounting noise, not a correctness problem */
   }
+}
+
+// ── Terminal-for-the-human-harvest marks (#147) ──────────────────────────────────────────────────
+// A row the transcript walk PROVES unlabelable (see SETTLE_TERMINAL_SCHEMA) used to be re-derived
+// and re-abstained every hour, forever — 2,681 sweep runs settled zero while re-walking ~5,200 dead
+// conversations. These marks exist outside `human_outcome`, so first-signal-wins is untouched: the
+// live briefing path never consults them, and a real label landing later both wins AND clears the
+// mark at the one settle seam. FAIL-SAFE in the fail-OPEN direction: a bookkeeping error degrades
+// to the old waste (re-walking), never to hiding labellable work behind a wrongly-kept seal.
+
+/** Why the human harvest can never label a row. Granular on purpose — a future producer unseals by
+ *  reason, never wholesale: `no-transcript` rows become labellable the day a second CLI's transcript
+ *  oracle lands; `machine-authored-prior` rows the day a machine-outcome signal exists. */
+export const SETTLE_TERMINAL_REASONS = [
+  'undelivered',
+  'empty-prompt',
+  'machine-authored-prior',
+  'no-transcript',
+  'not-in-transcript',
+  'no-next-turn',
+] as const
+
+export type SettleTerminalReason = (typeof SETTLE_TERMINAL_REASONS)[number]
+
+/** Record that the human harvest can never label this row. First mark wins; idempotent. Returns
+ *  true only when THIS call created the mark, so the sweep's `terminalMarked` counts new seals
+ *  rather than re-attempts. Never throws (false on error — the fail-open direction is re-walking). */
+export function markSettleTerminal(
+  store: ExperienceStore,
+  input: {
+    readonly experienceId: number
+    readonly conversationId: string | null
+    readonly reason: SettleTerminalReason
+    /** The marking run's logical clock; defaults to now. Injectable so tests are exact. */
+    readonly markedAt?: Date
+  },
+): boolean {
+  try {
+    const info = store.db
+      .prepare(
+        `INSERT OR IGNORE INTO settle_terminal (experience_id, conversation_id, reason, marked_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(
+        input.experienceId,
+        input.conversationId,
+        input.reason,
+        (input.markedAt ?? new Date()).toISOString(),
+      )
+    return info.changes === 1
+  } catch {
+    /* best-effort bookkeeping — never block the harvest */
+    return false
+  }
+}
+
+/** The row's terminal reason, or null when it is still (potentially) labellable. Fail-open: null. */
+export function settleTerminalReason(
+  store: ExperienceStore,
+  experienceId: number,
+): SettleTerminalReason | null {
+  try {
+    const row = store.db
+      .prepare(`SELECT reason FROM settle_terminal WHERE experience_id = ?`)
+      .get(experienceId) as { reason: SettleTerminalReason } | undefined
+    return row?.reason ?? null
+  } catch {
+    return null
+  }
+}
+
+/** Drop the row's terminal mark — called when its experience row settles (a real label outranks a
+ *  derived "never"). Never throws. */
+export function clearSettleTerminal(store: ExperienceStore, experienceId: number): void {
+  try {
+    store.db.prepare(`DELETE FROM settle_terminal WHERE experience_id = ?`).run(experienceId)
+  } catch {
+    /* best-effort — a stale mark on a settled row is accounting noise, not a correctness problem */
+  }
+}
+
+/** Operator unseal: drop EVERY terminal mark carrying the given reason, so the sweep re-derives
+ *  those rows honestly on its next walk. This is the by-reason granularity the marks were designed
+ *  for — e.g. `no-transcript` rows become labellable the day a second CLI's transcript oracle
+ *  lands, while every other reason stays sealed. Returns the number of marks dropped. Unlike the
+ *  harvest-path helpers this THROWS on storage errors: it runs from an operator command where a
+ *  silent zero would read as "nothing to unseal". */
+export function unsealSettleTerminalByReason(
+  store: ExperienceStore,
+  reason: SettleTerminalReason,
+): number {
+  return store.db.prepare(`DELETE FROM settle_terminal WHERE reason = ?`).run(reason).changes
 }
 
 /** Was this pair EVER refused? Distinguishes a retried read from a first read for the sweep's

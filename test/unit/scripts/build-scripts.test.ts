@@ -23,6 +23,7 @@ const ASSETS: ReadonlyArray<readonly string[]> = [
   ['src', 'meta-dashboard', 'ui', 'index.html'],
   ['src', 'meta-dashboard', 'ui', 'app.css'],
   ['src', 'meta-dashboard', 'ui', 'app.js'],
+  ['src', 'claude-adapter', 'scns-claude-hook.mjs'],
 ]
 
 let root: string

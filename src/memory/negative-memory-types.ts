@@ -1,6 +1,15 @@
 /**
- * Negative Memory types — stored when the user expresses frustration,
- * corrections, or prohibitions about agent behavior.
+ * Negative Memory types — lessons captured when the user expresses
+ * frustration, corrections, or prohibitions about agent behavior.
+ *
+ * Vocabulary note (operator direction 2026-12-06, docs/affect-invariants.md):
+ * "negative" here names the capture channel (correction feedback), not a
+ * verdict on the memory. A stored entry is a LESSON — what not to repeat in a
+ * situation like this — and its force comes from situational fit and the
+ * critic's judgment, never from how harsh the feedback sounded. The
+ * `NegativeMemory` / `dontRule` identifiers persist in vault frontmatter and
+ * API payloads, so renaming them is a breaking migration deferred to its own
+ * decision.
  */
 
 import type { RecommendedTarget, SentimentSignalType } from './sentiment-analyzer.js'
@@ -26,7 +35,20 @@ export interface CriticVerdict {
   readonly consecutiveSuppressCount?: number
 }
 
-/** A stored negative memory — represents a "don't do this" learning. */
+/**
+ * #114 — the session's affect state AT THE CAPTURE MOMENT, recorded in the
+ * memory's frontmatter so the during–after gap can be computed on read
+ * (src/affect/gap.ts). Optional everywhere: absent whenever the affect
+ * service was off, which is "never recorded", distinct from "neutral".
+ */
+export interface AffectAtCapture {
+  readonly valence: number
+  readonly arousal: number
+  readonly capturedAtMs: number
+  readonly foldVersion: number
+}
+
+/** A stored correction lesson: what not to repeat in a situation like this. */
 export interface NegativeMemory {
   readonly id: string
   readonly originalText: string
@@ -54,6 +76,8 @@ export interface NegativeMemory {
   readonly criticVerdict?: CriticVerdict | null
   /** Manual override: user-vouched memories bypass the critic. */
   readonly pinned?: boolean
+  /** #114 — state at capture; absent when the affect service was off. */
+  readonly affect?: AffectAtCapture | null
 }
 
 /** Input for creating a negative memory via the Copilot tool (primary path). */
@@ -71,6 +95,8 @@ export interface NegativeMemoryInput {
    * defaults to `human` and must not let agent feedback mint High tasks.
    */
   readonly transportOrigin?: 'team-agent' | 'interactive'
+  /** #114 — state at capture, when the affect service is on. */
+  readonly affect?: AffectAtCapture
 }
 
 /** Input for creating a negative memory from heuristic detection (secondary path). */
@@ -81,4 +107,6 @@ export interface HeuristicNegativeMemoryInput {
   readonly recommendedTarget: RecommendedTarget
   readonly confidence: number
   readonly sessionId?: string
+  /** #114 — state at capture, when the affect service is on. */
+  readonly affect?: AffectAtCapture
 }

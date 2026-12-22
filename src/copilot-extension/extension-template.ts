@@ -365,7 +365,15 @@ function generateTeamMode(): string {
 const SCNS_TEAM_ID = process.env.SCNS_TEAM_ID;
 const SCNS_ROLE = process.env.SCNS_ROLE || 'dev';
 const SCNS_BROKER_URL = process.env.SCNS_BROKER_URL;
-const IS_TEAM_MODE = !!(SCNS_SESSION_ID && SCNS_TEAM_ID && SCNS_BROKER_URL);`
+const IS_TEAM_MODE = !!(SCNS_SESSION_ID && SCNS_TEAM_ID && SCNS_BROKER_URL);
+// #113 — recall on failure, dark unless the operator sets the flag. With it
+// unset every hook below behaves byte-identically to the pre-#113 extension.
+const SCNS_AFFECT_RECALL = process.env.SCNS_AFFECT_RECALL === "1";
+// #107 — pre-tool check-in, STRICTLY opt-in via its own flag. Interactive
+// only: team mode never asks, whatever the flag says.
+const SCNS_AFFECT_ASK = process.env.SCNS_AFFECT_ASK === "1";
+// Tools whose next use is worth one confirmation while a check-in is armed.
+const SCNS_CONSEQUENTIAL_TOOL = /write|edit|create|replace|delete|remove|push|commit|merge|exec|shell|bash|run|apply/i;`
 }
 
 function generateBrokerResolution(): string {
@@ -417,11 +425,14 @@ function announceRouteStatus() {
   return announceOnce("SCNS extension loaded (broker: " + effectiveBrokerUrl + " [" + brokerRouteLabel + "])", "info");
 }
 
-// WI-4 strict routing — SCNS_REQUIRE_PROJECT_BROKER=1 (default OFF) refuses
-// memory WRITES while the session is on the global broker (unregistered repo
-// or failed resolve): storing there is exactly the cross-repo pollution the
-// per-project child brokers exist to prevent. Reads stay allowed.
-const STRICT_PROJECT_BROKER = process.env.SCNS_REQUIRE_PROJECT_BROKER === "1";
+// WI-4 strict routing — DEFAULT ON since the global-write-fallback fix:
+// memory WRITES are refused while the session is on the global broker
+// (unregistered repo or failed resolve), because storing there is exactly
+// the cross-repo pollution the per-project child brokers exist to prevent.
+// Reads stay allowed. The broker now also refuses foreign-cwd writes
+// server-side; this client guard just fails faster with better guidance.
+// Opt OUT (legacy behavior) with SCNS_REQUIRE_PROJECT_BROKER=0.
+const STRICT_PROJECT_BROKER = process.env.SCNS_REQUIRE_PROJECT_BROKER !== "0";
 let strictRoutingWarned = false;
 function strictStoreRefusal() {
   if (!STRICT_PROJECT_BROKER) return null;
@@ -817,7 +828,11 @@ heartbeatInterval = setInterval(() => { heartbeatTick().catch(() => {}); }, 1500
 
 function generateHttpHelpers(): string {
   return `function authHeaders() {
-  return BROKER_TOKEN ? { Authorization: "Bearer " + BROKER_TOKEN } : {};
+  const headers = BROKER_TOKEN ? { Authorization: "Bearer " + BROKER_TOKEN } : {};
+  // Claim this session's working directory on EVERY request so the broker's
+  // server-side write guard can tell a served cwd from a foreign one.
+  if (extensionCwd) headers["X-SCNS-Cwd"] = extensionCwd;
+  return headers;
 }
 
 ${routeIdentityRuntimeJs()}
@@ -998,7 +1013,10 @@ async function postBrokerVerbose(path, body) {
 }
 
 async function fireAndForget(path, body) {
-  postBroker(path, body).catch(() => {});
+  // Returns the (error-swallowed) promise so the one caller that must
+  // outlive process teardown — session-end — can await delivery; every
+  // other caller keeps ignoring it, which preserves fire-and-forget.
+  return postBroker(path, body).catch(() => {});
 }`
 }
 
@@ -1034,12 +1052,17 @@ function generateForwardFunction(): string {
   // a heartbeat-path re-register carries the session's REAL working_dir
   // instead of letting the broker guess one.
   if (!extensionSessionId && sessionId) extensionSessionId = sessionId;
-  if (!extensionCwd && input && input.cwd) extensionCwd = input.cwd;
+  // Newer runtimes carry \`workingDirectory\` on EVERY hook input (it is
+  // required on BaseHookInput) while the legacy \`cwd\` rides only on tool
+  // hooks — read both, so prompt/session hooks latch identity too.
+  if (!extensionCwd && input && (input.cwd || input.workingDirectory))
+    extensionCwd = input.cwd || input.workingDirectory;
   const eventMap = {
     onSessionStart: "session-start",
     onSessionEnd: "session-end",
     onPreToolUse: "pre-tool-use",
     onPostToolUse: "post-tool-use",
+    onPostToolUseFailure: "post-tool-use",
     onUserPromptSubmitted: "user-prompt",
     onErrorOccurred: "error",
   };
@@ -1048,7 +1071,25 @@ function generateForwardFunction(): string {
     ? new Date(input.timestamp).toISOString()
     : new Date().toISOString();
 
-  fireAndForget("/api/hooks/" + event, {
+  // P2 — the command-level exit code. The host reports a bash tool whose
+  // command exits non-zero as resultType "success"; the exit code lives in
+  // the untyped toolTelemetry bag (metrics.exit_code on this CLI), with the
+  // trailing "<shellId: N completed with exit code E>" line of the text
+  // result as the fallback. Extracted HERE so only a NUMBER crosses the
+  // wire — the broker never reads tool output text (structural-inputs rule).
+  let exitCode = undefined;
+  const toolRes = input.toolResult;
+  if (toolRes) {
+    const metrics = toolRes.toolTelemetry && toolRes.toolTelemetry.metrics;
+    if (metrics && typeof metrics.exit_code === "number" && Number.isFinite(metrics.exit_code)) {
+      exitCode = Math.trunc(metrics.exit_code);
+    } else if (typeof toolRes.textResultForLlm === "string") {
+      const tail = toolRes.textResultForLlm.match(/<shellId: \\d+ completed with exit code (-?\\d+)>\\s*$/);
+      if (tail) exitCode = parseInt(tail[1], 10);
+    }
+  }
+
+  return fireAndForget("/api/hooks/" + event, {
     event,
     sessionId,
     timestamp,
@@ -1056,18 +1097,43 @@ function generateForwardFunction(): string {
     toolArgs: input.toolArgs ? JSON.stringify(input.toolArgs) : undefined,
     toolResult: input.toolResult?.textResultForLlm,
     errorMessage: input.error,
+    exitCode,
     metadata: {
       hookName,
-      cwd: input.cwd,
+      // Every hook forward claims its working directory (legacy cwd, the
+      // newer workingDirectory, or the latched session identity) so the
+      // broker's write guard can refuse foreign-cwd writes server-side.
+      cwd: input.cwd || input.workingDirectory || extensionCwd || undefined,
       prompt: input.prompt ? input.prompt.slice(0, 500) : undefined,
       source: input.source,
       reason: input.reason,
+      // Outcome signals, mirrored from event-forwarder.ts: the broker
+      // spreads metadata into the hook_received payload, and WHETHER a tool
+      // succeeded, failed, or was cancelled (plus error texture and denied
+      // permission asks) used to be dropped right here in the installed
+      // extension.
+      errorContext: input.errorContext,
+      recoverable: input.recoverable,
+      // The failure hook's input carries no ToolResultObject — only the
+      // extracted error string — so the result type is implied by the
+      // hook itself.
+      resultType:
+        input.toolResult?.resultType ??
+        (hookName === "onPostToolUseFailure" ? "failure" : undefined),
+      permissionDecision: input.permissionDecision,
     },
   });
 }
 
 let extensionSessionId = null;
 let extensionCwd = null;
+
+// #107 — one armed check-in from the failure consult: the next
+// CONSEQUENTIAL tool returns permissionDecision "ask". Cache-only on the
+// pre-tool path: the common path never waits on the broker for this.
+// (#113's recall text needs no cache — the failure hook delivers it
+// directly alongside the failed result.)
+let pendingAffectCheckIn = false;
 
 // The id the broker knows this session by: env-pinned in team mode,
 // hook-captured otherwise (null until any hook has fired).
@@ -1083,7 +1149,7 @@ function generateHooks(contextInjection: boolean): string {
       {
         const ctx = await postBroker("/api/extension/context", {
           prompt: input.prompt,
-          cwd: input.cwd,
+          cwd: input.cwd || input.workingDirectory || extensionCwd || undefined,
           sessionId: invocation.sessionId,
           clientTimeoutMs: TIMEOUT_MS,
         });
@@ -1097,7 +1163,7 @@ function generateHooks(contextInjection: boolean): string {
       if (config.contextInjectionEnabled) {
         const ctx = await postBroker("/api/extension/context", {
           prompt: input.prompt,
-          cwd: input.cwd,
+          cwd: input.cwd || input.workingDirectory || extensionCwd || undefined,
           sessionId: invocation.sessionId,
           clientTimeoutMs: TIMEOUT_MS,
         });
@@ -1119,7 +1185,12 @@ function generateHooks(contextInjection: boolean): string {
       }
     },
     onSessionEnd: async (input, invocation) => {
-      forwardHook("onSessionEnd", input, invocation.sessionId);
+      // AWAITED, unlike every other forward: on interactive exit the host
+      // tears the extension fork down as soon as this handler resolves, so
+      // a fire-and-forget session-end dies with the process and the broker
+      // never hears the session close. postBroker is timeout-bounded, so
+      // this holds teardown for at most one bounded request.
+      await forwardHook("onSessionEnd", input, invocation.sessionId);
       if (heartbeatInterval) clearInterval(heartbeatInterval);
       if (IS_TEAM_MODE) {
         await postBroker('/api/deregister/' + SCNS_SESSION_ID, {});
@@ -1160,9 +1231,57 @@ ${contextHook}
     },
     onPreToolUse: async (input, invocation) => {
       forwardHook("onPreToolUse", input, invocation.sessionId);
+      // #107 — hand over the cached check-in, synchronously from memory:
+      // no broker call on this path, so pre-tool latency is unchanged.
+      const result = {};
+      // #107 — one confirmation on the next CONSEQUENTIAL tool while a
+      // check-in is armed. Interactive only: team mode never asks. The
+      // reason is a plain confirmation request — never a status report
+      // about the agent or the session.
+      if (
+        SCNS_AFFECT_ASK &&
+        !IS_TEAM_MODE &&
+        pendingAffectCheckIn &&
+        SCNS_CONSEQUENTIAL_TOOL.test(String(input.toolName || ""))
+      ) {
+        pendingAffectCheckIn = false;
+        result.permissionDecision = "ask";
+        result.reason = "SCNS check-in: please confirm this tool use before it runs.";
+      }
+      if (Object.keys(result).length) return result;
     },
     onPostToolUse: async (input, invocation) => {
+      // Fires for SUCCESSFUL results only on this SDK — failed tool calls
+      // arrive via onPostToolUseFailure below, never here. Successes stay
+      // pure fire-and-forget.
       forwardHook("onPostToolUse", input, invocation.sessionId);
+    },
+    onPostToolUseFailure: async (input, invocation) => {
+      forwardHook("onPostToolUseFailure", input, invocation.sessionId);
+      // #113/#107 — a FAILED tool call (the rare path) briefly consults
+      // the broker; postBroker is timeout-bounded and degrades to null,
+      // so a slow or absent broker costs one bounded wait and changes
+      // nothing (fail-open). Rejected, denied, and timed-out results fire
+      // no post hook at all on this SDK, so only genuine tool failures
+      // reach the consult.
+      if (SCNS_AFFECT_RECALL || SCNS_AFFECT_ASK) {
+        const sid = effectiveSessionId() || invocation.sessionId;
+        if (sid) {
+          const r = await postBroker("/api/affect/recall", {
+            sessionId: sid,
+            tool: input.toolName,
+          });
+          if (r && SCNS_AFFECT_ASK && r.checkIn === true) {
+            pendingAffectCheckIn = true;
+          }
+          // This hook's additionalContext is appended alongside the failed
+          // tool result itself — the lesson lands at the moment of failure,
+          // so no next-pre-tool cache is needed on this path.
+          if (r && SCNS_AFFECT_RECALL && typeof r.recall === "string" && r.recall) {
+            return { additionalContext: r.recall };
+          }
+        }
+      }
     },
     onErrorOccurred: async (input, invocation) => {
       forwardHook("onErrorOccurred", input, invocation.sessionId);

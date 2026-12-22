@@ -16,10 +16,11 @@
     launchctl list com.scns.soak-weekly
     tail ~/.scns/logs/soak-weekly-stderr.log
 
-  Evidence CSV + JSON summary are written by the script itself to:
+  Evidence CSV + JSON summary are written by the script itself to
+  ~/.scns/evidence/soak/ (never into the work tree — issue #66):
 
-    out/auto-restart-soak-<ISO_TS>.csv
-    docs/evidence/auto-restart-soak-<ISO_TS>.json
+    ~/.scns/evidence/soak/auto-restart-soak-<ISO_TS>.csv
+    ~/.scns/evidence/soak/auto-restart-soak-<ISO_TS>.json
 
   Installation:
 

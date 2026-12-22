@@ -342,21 +342,33 @@ describe('heartbeatPidfile', () => {
 })
 
 describe('processStartTimeMs', () => {
-  it('reports when a real process started', () => {
-    const before = Date.now()
-    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
-      stdio: 'ignore',
-    })
-    const after = Date.now()
-    try {
-      const started = processStartTimeMs(child.pid!)
-      expect(started).not.toBeNull()
-      expect(started!).toBeGreaterThanOrEqual(before - 2_000)
-      expect(started!).toBeLessThanOrEqual(after + 2_000)
-    } finally {
-      child.kill()
-    }
-  }, 30_000)
+  // Implemented for win32 (CIM) and linux (/proc); everywhere else the
+  // documented behaviour is null, degrading to liveness-only checks.
+  const hasImplementation = process.platform === 'win32' || process.platform === 'linux'
+
+  it.runIf(!hasImplementation)('returns null on platforms without an implementation', () => {
+    expect(processStartTimeMs(process.pid)).toBeNull()
+  })
+
+  it.runIf(hasImplementation)(
+    'reports when a real process started',
+    () => {
+      const before = Date.now()
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], {
+        stdio: 'ignore',
+      })
+      const after = Date.now()
+      try {
+        const started = processStartTimeMs(child.pid!)
+        expect(started).not.toBeNull()
+        expect(started!).toBeGreaterThanOrEqual(before - 2_000)
+        expect(started!).toBeLessThanOrEqual(after + 2_000)
+      } finally {
+        child.kill()
+      }
+    },
+    30_000,
+  )
 
   it.runIf(process.platform === 'win32')(
     'reads start time for a SYSTEM-owned process (svchost) and reclaims a stale pidfile holding it',
