@@ -45,8 +45,9 @@
  * Read-only + fail-safe: this module never writes. The caller settles through the existing seam.
  */
 
-import type { ExperienceStore } from './experience-store.js'
-import type { SessionTranscript } from './session-transcript.js'
+import type { ExperienceStore, SettleTerminalReason } from './experience-store.js'
+import type { SessionTranscript, HumanTurn } from './session-transcript.js'
+import { parseTurnTimestamp } from './session-transcript.js'
 import { settleHumanOutcomeForAttempt, type ImplicitCue } from './human-outcome.js'
 import { normalizePrompt } from './reask-detector.js'
 import { CUE_CONFIDENCE_FLOOR, type ReadableCue } from './followup-satisfaction.js'
@@ -85,11 +86,64 @@ const DEFAULT_SWEEP_CONVERSATIONS = 5000
  * cosine is over content, and two turns sharing only "the/a/of" are not the same query.
  */
 const STOPWORDS = new Set([
-  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'but', 'by', 'can', 'did', 'do', 'does', 'for',
-  'from', 'had', 'has', 'have', 'how', 'i', 'if', 'in', 'is', 'it', 'its', 'me', 'my', 'of', 'on',
-  'or', 'our', 's', 'so', 't', 'that', 'the', 'their', 'them', 'then', 'there', 'these', 'they',
-  'this', 'to', 'was', 'we', 'were', 'what', 'when', 'where', 'which', 'who', 'why', 'will', 'with',
-  'you', 'your',
+  'a',
+  'an',
+  'and',
+  'are',
+  'as',
+  'at',
+  'be',
+  'been',
+  'but',
+  'by',
+  'can',
+  'did',
+  'do',
+  'does',
+  'for',
+  'from',
+  'had',
+  'has',
+  'have',
+  'how',
+  'i',
+  'if',
+  'in',
+  'is',
+  'it',
+  'its',
+  'me',
+  'my',
+  'of',
+  'on',
+  'or',
+  'our',
+  's',
+  'so',
+  't',
+  'that',
+  'the',
+  'their',
+  'them',
+  'then',
+  'there',
+  'these',
+  'they',
+  'this',
+  'to',
+  'was',
+  'we',
+  'were',
+  'what',
+  'when',
+  'where',
+  'which',
+  'who',
+  'why',
+  'will',
+  'with',
+  'you',
+  'your',
 ])
 
 /** The human explicitly steering a delivered answer: engaged with it, but corrected it. */
@@ -290,7 +344,7 @@ export function findChainCandidates(store: ExperienceStore, input: ChainLookup):
       // DEFAULT_SWEEP_CONVERSATIONS conversations running ONLY derived producers, with no
       // `settleGateAnswered` anywhere on that path.
       if (hasPendingGateQuestion(store, row.id)) continue
-      const pos = turns.findIndex((t) => normalizePrompt(t.text) === norm)
+      const pos = findQueryTurnPosition(turns, norm)
       if (pos === -1) continue
       const next = turns[pos + 1]
       if (!next) continue
@@ -326,10 +380,19 @@ export function findUnsettledConversations(
   opts: { readonly limit?: number } = {},
 ): string[] {
   try {
+    // #147 — two exclusions keep this the LABELLABLE frontier rather than "everything ever":
+    //  - `prompt_origin IS NOT 'machine'`: `settleHumanOutcome` refuses machine-origin rows
+    //    unconditionally (John 2026-07-31: machine traffic is kept and marked, never settled as a
+    //    human signal), so walking them is re-deriving a refusal the settle seam already encodes.
+    //    Measured live 2026-12-06: 3,304 of 5,702 unsettled rows — 60% of the frontier.
+    //  - `settle_terminal`: rows the transcript walk PROVED dead (see `findTerminalRows`). A late
+    //    real label still lands (the live path never consults marks) and clears the mark.
     const rows = store.db
       .prepare(
         `SELECT conversation_id AS conv, MAX(id) AS newest FROM retrieval_experience
           WHERE conversation_id IS NOT NULL AND human_outcome IS NULL AND retriever != 'full'
+            AND prompt_origin IS NOT 'machine'
+            AND id NOT IN (SELECT experience_id FROM settle_terminal)
           GROUP BY conversation_id ORDER BY newest DESC LIMIT ?`,
       )
       .all(opts.limit ?? DEFAULT_SWEEP_CONVERSATIONS) as Array<{ conv: string }>
@@ -337,6 +400,113 @@ export function findUnsettledConversations(
   } catch {
     return []
   }
+}
+
+/** Minimum row age before a TURN-DEPENDENT terminal verdict may be recorded. Delivery, prompt
+ *  emptiness and authorship are facts fixed at write time; "no next turn ever arrived" is not —
+ *  a live conversation can still grow one. A week of silence is the point where "not yet" has
+ *  become "never": the live corpus's conversations resolve within hours, and the refusal
+ *  back-off cap (7d) already treats a week as the outer horizon of pending work. */
+export const SETTLE_TERMINAL_MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+export interface TerminalRow {
+  readonly experienceId: number
+  readonly reason: SettleTerminalReason
+}
+
+/**
+ * The rows in this conversation the HUMAN harvest can prove it will never label (#147) — the
+ * complement of {@link findChainCandidates}, sharing its predicates so the two can never disagree
+ * about eligibility. Three classes are permanent at write time (undelivered / empty prompt /
+ * machine-authored prior — the settle seam refuses the last unconditionally); the turn-dependent
+ * classes (transcript absent, query not in it, query is the final turn) additionally require the
+ * row to be older than {@link SETTLE_TERMINAL_MIN_AGE_MS}, because a live conversation can still
+ * grow the missing turn. A row with an outstanding gate question is NEVER terminal — an
+ * oracle-grade answer is in flight. `fallback` oracle ⇒ no verdicts at all: a "never" derived
+ * without ground truth is the same contamination the candidates pass refuses to label from.
+ *
+ * SCOPE (John, 2026-12-06): this is bookkeeping for the accept-vs-waste harvest ONLY. It says
+ * nothing about the memory's value — usefulness is contextual, machine turns carry signal too —
+ * and it touches nothing any other consumer reads. Read-only + fail-safe (empty on error).
+ */
+export function findTerminalRows(
+  store: ExperienceStore,
+  input: ChainLookup & { readonly now?: Date },
+): TerminalRow[] {
+  const conv = input.conversationId?.trim()
+  if (!conv) return []
+  const oracle = input.transcript?.mode === 'oracle' ? input.transcript : null
+  if (!oracle) return []
+  const budget = input.deliveryTimeoutMs ?? DEFAULT_DELIVERY_TIMEOUT_MS
+  const nowMs = (input.now ?? new Date()).getTime()
+
+  try {
+    const rows = store.db
+      .prepare(
+        `SELECT id, query_text, latency_ms, client_timeout_ms, created_at FROM retrieval_experience
+          WHERE conversation_id = ? AND human_outcome IS NULL AND retriever != 'full'
+          ORDER BY id DESC LIMIT ?`,
+      )
+      .all(conv, input.lookback ?? DEFAULT_LOOKBACK) as Array<{
+      id: number
+      query_text: string
+      latency_ms: number | null
+      client_timeout_ms: number | null
+      created_at: string | null
+    }>
+    if (rows.length === 0) return []
+
+    const turns = oracle.humanTurns(conv)
+    const out: TerminalRow[] = []
+    for (const row of rows) {
+      // Permanent at write time — the recorded latency/budget and the prompt text never change.
+      const rowBudget = row.client_timeout_ms ?? budget
+      if (row.latency_ms == null || row.latency_ms > rowBudget) {
+        out.push({ experienceId: row.id, reason: 'undelivered' })
+        continue
+      }
+      const norm = normalizePrompt(row.query_text ?? '')
+      if (norm === '') {
+        out.push({ experienceId: row.id, reason: 'empty-prompt' })
+        continue
+      }
+      if (classifyPromptAuthorship(row.query_text ?? '').author === 'machine') {
+        out.push({ experienceId: row.id, reason: 'machine-authored-prior' })
+        continue
+      }
+      // An unanswered clarifying question means an oracle-grade label is in flight — transient.
+      if (hasPendingGateQuestion(store, row.id)) continue
+      // Turn-dependent verdicts only once the row has aged past the grace window.
+      const createdMs = parseTurnTimestamp(row.created_at)
+      if (createdMs == null || nowMs - createdMs < SETTLE_TERMINAL_MIN_AGE_MS) continue
+      if (turns.length === 0) {
+        // The CLI transcript oracle has no record of this conversation at all — e.g. a different
+        // client's sessions. Revisitable by reason the day a second oracle lands.
+        out.push({ experienceId: row.id, reason: 'no-transcript' })
+        continue
+      }
+      const pos = findQueryTurnPosition(turns, norm)
+      if (pos === -1) {
+        out.push({ experienceId: row.id, reason: 'not-in-transcript' })
+        continue
+      }
+      if (!turns[pos + 1]) {
+        out.push({ experienceId: row.id, reason: 'no-next-turn' })
+        continue
+      }
+      // Query found with a following human turn: labellable in principle — never terminal.
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+/** The transcript position of a briefing's query — the ONE match predicate shared by the
+ *  candidates pass and the terminal classifier, so "labellable" and "provably dead" can never
+ *  drift apart on what "appears in the transcript" means. */
+function findQueryTurnPosition(turns: readonly HumanTurn[], norm: string): number {
+  return turns.findIndex((t) => normalizePrompt(t.text) === norm)
 }
 
 /**

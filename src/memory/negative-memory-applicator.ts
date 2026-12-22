@@ -1,29 +1,39 @@
 /**
- * Negative Memory Applicator — applies learned "don't do this" rules
- * to .github/copilot-instructions.md as a managed fenced block.
+ * Negative Memory Applicator — projects learned correction lessons
+ * to the instance-owned managed instructions file as a managed fenced block
+ * (`.github/instructions/scns-learned.instructions.md`; untracked — see
+ * managed-instructions.ts for the location rationale and legacy migration).
  *
  * Design: full-block regeneration. Each run rebuilds the entire managed
- * block from all eligible memories (confidence ≥ threshold). This is
- * idempotent and deterministic — safe to call on every dream cycle.
- *
- * v1: single target file (.github/copilot-instructions.md) for all target types.
+ * block from all critic-eligible memories. This is idempotent and
+ * deterministic — safe to call on every dream cycle.
  */
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { dirname } from 'node:path'
 import type { Vault } from './vault.js'
 import type { NegativeMemory } from './negative-memory-types.js'
 import { createNegativeMemoryStore } from './negative-memory-store.js'
 import { logger } from '../shared/logger.js'
+import {
+  BLOCK_START,
+  BLOCK_END,
+  MANAGED_INSTRUCTIONS_HEADER,
+  MANAGED_INSTRUCTIONS_RELATIVE_PATH,
+  fileHasNonEmptyBlock,
+  legacyInstructionsPath,
+  managedInstructionsPath,
+  migrateLegacyManagedBlock,
+} from './managed-instructions.js'
 
 const log = logger.child({ module: 'negative-memory-applicator' })
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-export const BLOCK_START = '<!-- SCNS:negative-memories:start -->'
-export const BLOCK_END = '<!-- SCNS:negative-memories:end -->'
+// Markers live in managed-instructions.ts now; re-exported for existing importers.
+export { BLOCK_START, BLOCK_END }
 
-const TARGET_FILE = '.github/copilot-instructions.md'
+const TARGET_FILE = MANAGED_INSTRUCTIONS_RELATIVE_PATH
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -31,7 +41,6 @@ const TARGET_FILE = '.github/copilot-instructions.md'
 export interface ApplyConfig {
   readonly vault: Vault
   readonly projectRoot: string
-  readonly minConfidence?: number
   /**
    * If true, memories without a critic verdict (legacy entries) are still
    * applied. Default: false — critic must approve before a rule lands in
@@ -44,7 +53,6 @@ export interface ApplyConfig {
 /** Result of a negative memory application run. */
 export interface ApplyResult {
   readonly appliedCount: number
-  readonly skippedCount: number
   readonly suppressedByCriticCount: number
   readonly pendingReviewCount: number
   readonly targetFile: string
@@ -96,13 +104,19 @@ export function extractManagedBlock(content: string): {
 
 /** Eligible negative-memory rules plus the categorization counts. */
 export interface EligibleRulesResult {
-  /** Memories that passed the critic / confidence filter, in store order. */
+  /** Memories that passed the critic filter, in store order. */
   readonly eligible: readonly NegativeMemory[]
   /** The "don't" rule text for each eligible memory (revised text when revised). */
   readonly rules: readonly string[]
-  readonly skippedCount: number
   readonly suppressedByCriticCount: number
   readonly pendingReviewCount: number
+  /**
+   * Rule texts of critic-SUPPRESSED memories (original and revised spellings,
+   * either may be the one projected into an instructions block): the rules
+   * explicitly retired from force, fed to the legacy-block migration as
+   * droppable (issue #90).
+   */
+  readonly suppressedRules: readonly string[]
 }
 
 /**
@@ -120,28 +134,28 @@ export const NEGATIVE_MEMORY_SCAN_LIMIT = 1000
 /**
  * A memory's standing against the critic — the ONE definition of "eligible", shared by every
  * consumer so the managed AGENTS.md block and the live per-prompt injection can never disagree.
+ *
+ * Deliberately NOT part of eligibility: the memory's `confidence`. That number is set at
+ * capture from sentiment severity — how harsh the feedback sounded — and "how angry the human
+ * sounded" must never grade a lesson's reach (resolved tension 3, docs/affect-invariants.md).
+ * Severity stays capture metadata; a lesson's force comes from the critic's judgment of the
+ * rule itself (outcome evidence) plus situational fit at the moment of use.
  */
-export type NegativeMemoryEligibility =
-  | 'eligible'
-  | 'suppressed-by-critic'
-  | 'pending-review'
-  | 'low-confidence'
+export type NegativeMemoryEligibility = 'eligible' | 'suppressed-by-critic' | 'pending-review'
 
 /** Just enough of a negative memory to judge its eligibility (structural, so route deps fit). */
 export interface ClassifiableNegativeMemory {
-  readonly confidence?: number
   readonly pinned?: boolean
   readonly criticVerdict?: { readonly status?: string; readonly revisedRule?: string } | null
 }
 
 export function classifyNegativeMemory(
   mem: ClassifiableNegativeMemory,
-  opts: { readonly minConfidence?: number; readonly allowUnjudged?: boolean } = {},
+  opts: { readonly allowUnjudged?: boolean } = {},
 ): NegativeMemoryEligibility {
-  const { minConfidence = 0.7, allowUnjudged = false } = opts
+  const { allowUnjudged = false } = opts
 
   if (mem.pinned) return 'eligible'
-  if ((mem.confidence ?? 0) < minConfidence) return 'low-confidence'
 
   const status = mem.criticVerdict?.status
   if (!status) return allowUnjudged ? 'eligible' : 'pending-review'
@@ -206,7 +220,6 @@ export function selectInjectableNegativeRules(
   memories: readonly (ClassifiableNegativeMemory & { readonly dontRule?: string })[],
   opts: {
     readonly limit: number
-    readonly minConfidence?: number
     readonly allowUnjudged?: boolean
     readonly relevance?: NegativeRuleRelevance
   },
@@ -249,13 +262,13 @@ export function selectInjectableNegativeRules(
  */
 export function deriveEligibleRules(
   vault: Vault,
-  opts: { readonly minConfidence?: number; readonly allowUnjudged?: boolean } = {},
+  opts: { readonly allowUnjudged?: boolean } = {},
 ): EligibleRulesResult {
   const store = createNegativeMemoryStore(vault)
   const allMemories = store.list({ limit: NEGATIVE_MEMORY_SCAN_LIMIT })
 
   const eligible: NegativeMemory[] = []
-  let skippedCount = 0
+  const suppressedRules: string[] = []
   let suppressedByCriticCount = 0
   let pendingReviewCount = 0
 
@@ -264,11 +277,10 @@ export function deriveEligibleRules(
       case 'eligible':
         eligible.push(mem)
         break
-      case 'low-confidence':
-        skippedCount++
-        break
       case 'suppressed-by-critic':
         suppressedByCriticCount++
+        suppressedRules.push(mem.dontRule)
+        if (mem.criticVerdict?.revisedRule) suppressedRules.push(mem.criticVerdict.revisedRule)
         break
       case 'pending-review':
         pendingReviewCount++
@@ -283,7 +295,13 @@ export function deriveEligibleRules(
     return m.dontRule
   })
 
-  return { eligible, rules, skippedCount, suppressedByCriticCount, pendingReviewCount }
+  return {
+    eligible,
+    rules,
+    suppressedByCriticCount,
+    pendingReviewCount,
+    suppressedRules,
+  }
 }
 
 // ── Main applicator ──────────────────────────────────────────────────────────
@@ -291,17 +309,17 @@ export function deriveEligibleRules(
 /**
  * Apply negative memories to .github/copilot-instructions.md.
  *
- * Reads ALL memories from the vault with confidence ≥ minConfidence,
+ * Reads ALL memories from the vault, filters by critic eligibility,
  * rebuilds the managed block, and writes/updates the target file.
  * Marks applied memories in the vault with targetApplied: true.
  */
 export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
-  const { vault, projectRoot, minConfidence = 0.7, allowUnjudged = false } = config
+  const { vault, projectRoot, allowUnjudged = false } = config
   const errors: string[] = []
-  const targetPath = join(projectRoot, TARGET_FILE)
+  const targetPath = managedInstructionsPath(projectRoot)
 
-  const { eligible, rules, skippedCount, suppressedByCriticCount, pendingReviewCount } =
-    deriveEligibleRules(vault, { minConfidence, allowUnjudged })
+  const { eligible, rules, suppressedByCriticCount, pendingReviewCount, suppressedRules } =
+    deriveEligibleRules(vault, { allowUnjudged })
 
   if (eligible.length === 0) {
     // Phase 13.12.34 — refuse to erase a non-empty existing block.
@@ -328,7 +346,6 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
         if (inner.length > 0) {
           log.warn(
             {
-              skippedCount,
               suppressedByCriticCount,
               pendingReviewCount,
               existingBlockBytes: inner.length,
@@ -337,7 +354,6 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
           )
           return {
             appliedCount: 0,
-            skippedCount,
             suppressedByCriticCount,
             pendingReviewCount,
             targetFile: TARGET_FILE,
@@ -347,18 +363,36 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
       }
     }
 
+    // Same refusal for a legacy block that has not migrated yet: those rules
+    // exist ONLY in .github/copilot-instructions.md until the first successful
+    // apply writes the standalone file, and a transiently-empty vault must not
+    // be the thing that erases them (same Phase 13.12.34 invariant as above).
+    if (fileHasNonEmptyBlock(legacyInstructionsPath(projectRoot))) {
+      log.warn(
+        { suppressedByCriticCount, pendingReviewCount },
+        'No eligible negative memories but legacy instructions block has content — refusing to erase (preserving guardrails)',
+      )
+      return {
+        appliedCount: 0,
+        suppressedByCriticCount,
+        pendingReviewCount,
+        targetFile: TARGET_FILE,
+        errors,
+      }
+    }
+
     log.info(
-      { skippedCount, suppressedByCriticCount, pendingReviewCount },
+      { suppressedByCriticCount, pendingReviewCount },
       'No eligible negative memories to apply',
     )
     // Even with zero eligible memories we still need to ensure the managed
-    // block in copilot-instructions.md is empty (so previously-applied but
+    // block in the instructions file is empty (so previously-applied but
     // now-suppressed rules disappear). Only reached when the file has no
     // existing block or the existing block was already empty.
     rewriteEmptyBlock(targetPath)
+    migrateLegacyManagedBlock(projectRoot, { droppableRules: suppressedRules })
     return {
       appliedCount: 0,
-      skippedCount,
       suppressedByCriticCount,
       pendingReviewCount,
       targetFile: TARGET_FILE,
@@ -378,10 +412,11 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
   // Split existing content around the managed block
   const { before, after } = extractManagedBlock(existingContent)
 
-  // Reassemble: before + newBlock + after
+  // Reassemble: before + newBlock + after. A fresh file gets the standalone
+  // header (frontmatter + provenance comment) so Copilot applies it repo-wide.
   let finalContent: string
   if (existingContent === '') {
-    finalContent = newBlock + '\n'
+    finalContent = MANAGED_INSTRUCTIONS_HEADER + newBlock + '\n'
   } else {
     const sep = before.endsWith('\n') || before === '' ? '' : '\n'
     finalContent = before + sep + newBlock + after
@@ -394,6 +429,12 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
   }
   writeFileSync(targetPath, finalContent, 'utf-8')
 
+  // The standalone file now holds the eligible rules — excise their legacy
+  // copies (plus any critic-suppressed stragglers) from
+  // .github/copilot-instructions.md; anything else in the legacy block keeps
+  // force there (issues #66/#90).
+  migrateLegacyManagedBlock(projectRoot, { droppableRules: suppressedRules })
+
   log.info(
     {
       appliedCount: eligible.length,
@@ -401,7 +442,7 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
       pendingReviewCount,
       targetFile: TARGET_FILE,
     },
-    'Applied negative memories to copilot-instructions.md',
+    'Applied negative memories to the managed instructions file',
   )
 
   // Mark all eligible memories as applied in the vault
@@ -418,7 +459,6 @@ export function applyNegativeMemories(config: ApplyConfig): ApplyResult {
 
   return {
     appliedCount: eligible.length,
-    skippedCount,
     suppressedByCriticCount,
     pendingReviewCount,
     targetFile: TARGET_FILE,

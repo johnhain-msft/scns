@@ -56,8 +56,15 @@ describe('classifyNegativeMemory — one definition of "eligible"', () => {
     ).toBe('eligible')
   })
 
-  it('drops low-confidence memories', () => {
-    expect(classifyNegativeMemory(mem({ confidence: 0.1 }))).toBe('low-confidence')
+  it('capture severity never grades reach: classification ignores confidence', () => {
+    // Resolved tension 3 (docs/affect-invariants.md): confidence comes from
+    // sentiment severity at capture — two memories identical but for it must
+    // classify identically, whatever the critic said.
+    for (const criticVerdict of [null, { status: 'keep' }, { status: 'suppress' }] as const) {
+      expect(classifyNegativeMemory(mem({ confidence: 0.1, criticVerdict }))).toBe(
+        classifyNegativeMemory(mem({ confidence: 0.95, criticVerdict })),
+      )
+    }
   })
 })
 

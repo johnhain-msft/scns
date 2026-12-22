@@ -267,8 +267,8 @@ describe('wedge C — runGatedNegativeMemoryApplyLive: Mock gate adopt/reject (i
     expect(res.backups).toHaveLength(1)
     expect(res.backups[0]!.startsWith(resolve(backupDir))).toBe(true)
     expect(readFileSync(res.backups[0]!, 'utf-8')).toBe(SOURCE_CONTENT) // pristine pre-write
-    const githubDir = readdirSync(join(projectDir, '.github'))
-    expect(githubDir).toEqual(['copilot-instructions.md']) // no .bak.N pollution
+    const instructionsDir = readdirSync(join(projectDir, '.github', 'instructions'))
+    expect(instructionsDir).toEqual(['scns-learned.instructions.md']) // no .bak.N pollution
 
     // ONLY the adopted memory is marked applied
     expect(res.appliedMemoryIds).toEqual([id])

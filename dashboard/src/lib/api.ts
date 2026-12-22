@@ -11,12 +11,12 @@ export class ApiError extends Error {
   }
 }
 
-async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
+async function apiFetchAt<T>(base: string, path: string, options?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(AUTH_TOKEN ? { Authorization: `Bearer ${AUTH_TOKEN}` } : {}),
   }
-  const res = await fetch(`${BROKER_URL}${path}`, {
+  const res = await fetch(`${base}${path}`, {
     ...options,
     headers: { ...headers, ...(options?.headers as Record<string, string>) },
     cache: 'no-store',
@@ -25,6 +25,23 @@ async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
     throw new ApiError(res.status, await res.text())
   }
   return res.json() as Promise<T>
+}
+
+function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
+  return apiFetchAt<T>(BROKER_URL, path, options)
+}
+
+/**
+ * The broker that OWNS a brain's memory: the shared brain is the main broker itself; a child
+ * brain answers on its own port of the same host. Writes (the "remember this" verb) go straight
+ * to the owner — the meta layer coordinates reads and never forwards a write.
+ */
+export function brainBrokerUrl(boundPort: number | null): string {
+  if (boundPort === null) return BROKER_URL
+  const url = new URL(BROKER_URL)
+  url.port = String(boundPort)
+  // origin drops any path suffix — broker URLs are origin-only by construction.
+  return url.origin
 }
 
 // ── Types matching actual backend contracts ──────────────────
@@ -620,6 +637,173 @@ export interface ScalingDecision {
 export async function getOrchestratorOverview(since?: string): Promise<OrchestratorOverview> {
   const qs = since ? `?since=${encodeURIComponent(since)}` : ''
   return apiFetch<OrchestratorOverview>(`/api/orchestrator/overview${qs}`)
+}
+
+// ── Meta graph: ask, overview, resolve, registration ─────────
+// Served by the SINGLETON broker behind SCNS_META_GRAPH=1 — when dark these
+// answer 404 (apiFetch throws ApiError), and the pages translate that into a
+// person sentence. `available: false` bodies are 200s with an explicit reason.
+
+export interface AskHit {
+  readonly filePath: string | null
+  readonly snippet: string
+  readonly score: number | null
+}
+
+export interface AskState {
+  readonly mood: { readonly valence: number; readonly arousal: number }
+  readonly region: string
+  readonly dominantShare: string
+  readonly activeConcepts: ReadonlyArray<string>
+  readonly sessionsFolded: number
+  readonly updatedAtMs: number
+  /** Present on brokers that report their fold version with the digest. */
+  readonly foldVersion?: number
+}
+
+export interface AskResponse {
+  readonly available?: boolean
+  readonly reason?: string
+  readonly error?: string
+  readonly question?: string
+  readonly answers?: ReadonlyArray<{ projectId: string; hits: AskHit[] }>
+  readonly global?: { readonly queried: boolean; readonly hits?: AskHit[] }
+  readonly skipped?: ReadonlyArray<{ projectId: string; status: string; reason: string }>
+  readonly state?: AskState | null
+}
+
+export function askBrains(question: string, topK?: number): Promise<AskResponse> {
+  const params = new URLSearchParams({ q: question })
+  if (topK) params.set('top_k', String(topK))
+  return apiFetch<AskResponse>(`/api/meta/graph/ask?${params}`)
+}
+
+export interface MetaGraphNode {
+  readonly nodeId: string
+  readonly kind: string
+  readonly projectId: string | null
+  readonly label: string
+  readonly content: string | null
+  readonly source?: string
+}
+
+export interface MetaGraphOverview {
+  readonly available: boolean
+  readonly reason?: string
+  readonly nodes?: MetaGraphNode[]
+  readonly projects?: ReadonlyArray<{ projectId: string; nodeCount: number }>
+}
+
+export function getMetaGraphOverview(): Promise<MetaGraphOverview> {
+  return apiFetch<MetaGraphOverview>('/api/meta/graph/overview')
+}
+
+export interface MetaResolveResponse {
+  readonly resolved: boolean
+  readonly reason?: string
+  readonly projectId?: string
+  readonly projectRoot?: string
+  readonly boundPort?: number
+  readonly status?: string
+  readonly brokerUrl?: string
+}
+
+export function resolveBrainPath(path: string): Promise<MetaResolveResponse> {
+  const params = new URLSearchParams({ path })
+  return apiFetch<MetaResolveResponse>(`/api/meta/resolve?${params}`)
+}
+
+export interface RegisterBrainResponse {
+  readonly registered: boolean
+  readonly created: boolean
+  readonly project: {
+    readonly projectId: string
+    readonly projectRoot: string
+    readonly status: string
+    readonly [key: string]: unknown
+  }
+}
+
+/** The body field is `root` on purpose — never `cwd`/`working_dir`, which the
+ *  broker's write guard reads as a working-directory claim. */
+export function registerBrainFolder(root: string): Promise<RegisterBrainResponse> {
+  return apiFetch<RegisterBrainResponse>('/api/meta/projects', {
+    method: 'POST',
+    body: JSON.stringify({ root }),
+  })
+}
+
+export interface MetaProjectEntry {
+  readonly projectId: string
+  readonly projectRoot: string
+  readonly status: string
+  readonly boundPort: number | null
+  readonly lastSeenAt: string | null
+}
+
+export interface MetaProjectsResponse {
+  readonly available: boolean
+  readonly reason?: string
+  readonly projects?: ReadonlyArray<MetaProjectEntry>
+}
+
+/** The LIVE registry list — unlike the graph overview (a cron-built snapshot
+ *  up to 30 minutes stale), a freshly registered brain is on the next read. */
+export function listBrainProjects(): Promise<MetaProjectsResponse> {
+  return apiFetch<MetaProjectsResponse>('/api/meta/projects')
+}
+
+export interface RememberResponse {
+  readonly stored: boolean
+  readonly key?: string
+  /** The vault path the note was kept under (remember/<date>-<slug>-….md). */
+  readonly rememberedAs?: string
+  readonly error?: string
+}
+
+/** The "remember this" verb — an explicit, visible memory write, posted straight to the broker
+ *  that owns the brain (see brainBrokerUrl). */
+export function rememberOnBrain(brokerUrl: string, text: string): Promise<RememberResponse> {
+  return apiFetchAt<RememberResponse>(brokerUrl, '/api/memory/remember', {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  })
+}
+
+export interface AskFeedbackPayload {
+  readonly question: string
+  readonly answer: string
+  readonly answeredBy: string
+  /** [0,1] on the engine's 6-pt gradient. */
+  readonly outcome: number
+  /** The person's words on how it landed in THIS situation — required, never a bare verdict. */
+  readonly context: string
+  readonly askedAt?: string
+  readonly affect?: {
+    readonly valence: number
+    readonly arousal: number
+    readonly capturedAtMs: number
+    readonly foldVersion: number
+  }
+}
+
+export interface AskFeedbackResponse {
+  readonly recorded: boolean
+  readonly experienceId?: number
+  readonly settled?: boolean
+  readonly error?: string
+}
+
+/** The ask feedback verb — an explicit outcome-in-context, posted straight to the broker that
+ *  owns the answering brain (per-answer: fan-out answers get per-brain feedback). */
+export function sendAskFeedback(
+  brokerUrl: string,
+  payload: AskFeedbackPayload,
+): Promise<AskFeedbackResponse> {
+  return apiFetchAt<AskFeedbackResponse>(brokerUrl, '/api/experience/feedback', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
 }
 
 // ── Events ───────────────────────────────────────────────────

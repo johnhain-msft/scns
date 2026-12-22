@@ -1,27 +1,90 @@
 #!/usr/bin/env bash
-# SCNS anti-drift guard (M1): main only moves via PR — no direct commits.
+# SCNS commit guards. Two independent checks, in order:
 #
-# GitHub-side branch protection is plan-gated on this private repo
-# (403 "Upgrade to GitHub Pro", 2026-08-15), so enforcement is repo-local.
+#   M1 anti-drift — main only moves via PR: no direct commits on main.
+#   Leak guard    — instance-generated artifacts and machine-local content
+#                   stay out of the public engine repo.
+#
+# Repo-local enforcement predates the GitHub-side ruleset and is kept: it
+# fires at commit time (earlier than any server-side check), works offline,
+# and covers every worktree via core.hooksPath.
 # Installed via `bash scripts/install-git-hooks.sh` (core.hooksPath).
 #
-# Escape hatch — John only, logged loudly:
-#   SCNS_ALLOW_MAIN_PUSH=1 git commit ...
+# Escape hatches (John only, logged loudly):
+#   SCNS_ALLOW_MAIN_PUSH=1 git commit ...   — allow a direct commit on main
+#   SCNS_ALLOW_LEAK=1      git commit ...   — skip the leak guard
 #
 # Note: `git merge`/`git pull` on main do not run pre-commit, so keeping a
 # local main in sync with origin is unaffected.
+
+# --- M1 anti-drift -----------------------------------------------------------
 
 branch=$(git symbolic-ref --quiet --short HEAD || echo "")
 
 if [ "$branch" = "main" ]; then
   if [ "${SCNS_ALLOW_MAIN_PUSH:-0}" = "1" ]; then
     echo "[scns-git-hooks] OVERRIDE: SCNS_ALLOW_MAIN_PUSH=1 — allowing direct commit on main at $(date -u +%Y-%m-%dT%H:%M:%SZ)" >&2
-    exit 0
+  else
+    echo "[scns-git-hooks] REJECTED: direct commit on main." >&2
+    echo "[scns-git-hooks] Branch first, then PR:  git checkout -b <topic-branch>" >&2
+    echo "[scns-git-hooks] Escape hatch (John only, logged): SCNS_ALLOW_MAIN_PUSH=1 git commit ..." >&2
+    exit 1
   fi
-  echo "[scns-git-hooks] REJECTED: direct commit on main." >&2
-  echo "[scns-git-hooks] Branch first, then PR:  git checkout -b <topic-branch>" >&2
-  echo "[scns-git-hooks] Escape hatch (John only, logged): SCNS_ALLOW_MAIN_PUSH=1 git commit ..." >&2
+fi
+
+# --- Leak guard ----------------------------------------------------------------
+# An agentic session staging files in bulk is one `git add -A` away from
+# committing broker databases, runtime soak evidence, or absolute paths from
+# this machine. Three checks on the STAGED change only (tracked history is
+# the leak-sweep CI job's concern):
+#
+#   1. Forbidden files: SQLite artifacts, runtime soak evidence, Microsoft/.
+#   2. Machine-local content: any staged line containing this machine's $HOME.
+#      Fixture paths for other (fake) users pass untouched.
+#   3. Private patterns: extended regexes (one per line, `#` comments) from an
+#      UNCOMMITTED list at $SCNS_LEAK_PATTERNS_FILE (default
+#      ~/.scns/leak-patterns.txt), matched case-insensitively. Names that must
+#      never appear publicly belong in that file — never in this one, which is
+#      itself public.
+
+if [ "${SCNS_ALLOW_LEAK:-0}" = "1" ]; then
+  echo "[scns-git-hooks] OVERRIDE: SCNS_ALLOW_LEAK=1 — leak guard skipped at $(date -u +%Y-%m-%dT%H:%M:%SZ)" >&2
+  exit 0
+fi
+
+reject_leak() {
+  echo "[scns-git-hooks] REJECTED: $1" >&2
+  printf '%s\n' "$2" | head -5 | sed 's/^/[scns-git-hooks]   /' >&2
+  echo "[scns-git-hooks] Instance artifacts and machine-local content stay out of the public repo." >&2
+  echo "[scns-git-hooks] Escape hatch (John only, logged): SCNS_ALLOW_LEAK=1 git commit ..." >&2
   exit 1
+}
+
+# 1. Forbidden files among the staged additions/copies/renames.
+staged=$(git diff --cached --name-only --diff-filter=ACR)
+bad=$(printf '%s\n' "$staged" | grep -E '\.(db|db-wal|db-shm|sqlite3?)$|^docs/evidence/auto-restart-soak-|^Microsoft/' || true)
+[ -n "$bad" ] && reject_leak "staged instance artifact(s):" "$bad"
+
+# Added lines only; drop the `+++ b/<path>` headers so file paths in diff
+# metadata cannot trip the content checks.
+added=$(git diff --cached --unified=0 --no-color | grep '^+' | grep -v '^+++' || true)
+
+# 2. This machine's home directory in staged text (fixed-string match).
+if [ -n "${HOME:-}" ]; then
+  hits=$(printf '%s\n' "$added" | grep -F "$HOME" || true)
+  [ -n "$hits" ] && reject_leak "staged content contains this machine's home path:" "$hits"
+fi
+
+# 3. Private pattern list (uncommitted, per-machine).
+patterns_file="${SCNS_LEAK_PATTERNS_FILE:-$HOME/.scns/leak-patterns.txt}"
+if [ -f "$patterns_file" ]; then
+  active=$(grep -vE '^[[:space:]]*(#|$)' "$patterns_file" || true)
+  if [ -n "$active" ]; then
+    # One alternation, so this works without process substitution (git-bash).
+    pattern=$(printf '%s' "$active" | tr '\n' '|')
+    hits=$(printf '%s\n' "$added" | grep -iE "$pattern" || true)
+    [ -n "$hits" ] && reject_leak "staged content matches the private leak-pattern list:" "$hits"
+  fi
 fi
 
 exit 0

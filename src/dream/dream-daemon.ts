@@ -21,8 +21,13 @@ import { parseMemoryMd, serializeMemoryMd, resynthesizeMemoryEntries } from './m
 import { runHousekeeping, DEFAULT_HOUSEKEEPING_CONFIG } from './housekeeping.js'
 import { applyNegativeMemories } from '../memory/negative-memory-applicator.js'
 import { runShadowNegativeMemoryEval } from './shadow-negative-memory-eval.js'
-import { runGatedNegativeMemoryApplyLive } from '../memory/gated-negative-memory-runner.js'
+import {
+  runGatedNegativeMemoryApplyLive,
+  SKIP_REASON_MOCK_REFUSED_LIVE_WRITE,
+} from '../memory/gated-negative-memory-runner.js'
 import { runCausalEdgeInference } from '../memory/causal-runner.js'
+import { runAffectReappraisal } from './affect-reappraisal.js'
+import { runAffectConcepts } from './affect-concepts.js'
 import type { CausalProvider } from '../memory/causal-provider.js'
 import { segmentStructuredEvents } from './event-segmenter.js'
 import { writeEventNodes } from '../memory/event-nodes.js'
@@ -31,10 +36,7 @@ import { createVault } from '../memory/vault.js'
 import { createArchiveStore } from '../memory/archive-store.js'
 import { generateCoreFiles } from '../memory/core-file-generator.js'
 import { initConsolidationState, createConsolidationScheduler } from './consolidation-scheduler.js'
-import {
-  runWeeklyConsolidation,
-  runMonthlyConsolidation,
-} from './tiered-consolidation.js'
+import { runWeeklyConsolidation, runMonthlyConsolidation } from './tiered-consolidation.js'
 import { openDreamDatabase } from './dream-schema.js'
 import { logger } from '../shared/logger.js'
 import { InvalidStateError } from '../shared/errors.js'
@@ -95,6 +97,25 @@ export interface DreamDaemonConfig {
    * decisions. Unset ⇒ byte-identical to today. Env opt-in: `SCNS_EVENT_SEGMENTATION=1`.
    */
   readonly eventSegmentation?: boolean
+  /**
+   * #114 — DARK behind SCNS_AFFECT=1 (one flag for the whole affect
+   * layer). When true AND {@link memoryDb} is present, runs the affect
+   * re-appraisal phase: unpleasant affect-tagged event nodes whose chunk
+   * is edge-linked to a lesson tier get `resolved_at` set (valence kept,
+   * arousal released on read). Idempotent; unset ⇒ byte-identical.
+   */
+  readonly affectReappraisal?: boolean
+  /**
+   * #108 — DARK behind SCNS_AFFECT=1 with the rest of the series. When
+   * true AND {@link memoryDb} is present, runs the affect-concepts pass:
+   * seeds the signal-defined vocabulary and clusters recurring settled
+   * episode signatures into bounded, auditable UNNAMED proposals in the
+   * affect_concepts table. Additive storage only; nothing consumes the
+   * concepts yet. Unset ⇒ byte-identical.
+   */
+  readonly affectConcepts?: boolean
+  /** Experience DB path for the #108 clustering join (read-only; missing ⇒ clean zero). */
+  readonly experienceDbPath?: string
   /**
    * Default-OFF (SIBLING milestone). When true AND {@link memoryDb} is present, runs the
    * gated, REVERSIBLE memory-maintenance / "forgetting" phase: low-value-tier files
@@ -226,7 +247,7 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
         })
       }
 
-      // Apply negative memories to copilot-instructions.md
+      // Apply negative memories to the managed instructions file
       if (!config.dryRun) {
         try {
           const projectRoot = config.projectRoot ?? process.cwd()
@@ -250,8 +271,25 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
               'Dream: negative-memory critic pass complete',
             )
           }
+          const runBlindApply = () => {
+            const negResult = applyNegativeMemories({ vault, projectRoot })
+            if (
+              negResult.appliedCount > 0 ||
+              negResult.suppressedByCriticCount > 0 ||
+              negResult.pendingReviewCount > 0
+            ) {
+              logger.info(
+                {
+                  applied: negResult.appliedCount,
+                  suppressedByCritic: negResult.suppressedByCriticCount,
+                  pendingReview: negResult.pendingReviewCount,
+                },
+                'Dream: applied negative memories',
+              )
+            }
+          }
           if (config.gatedNegativeMemoriesLive) {
-            // Wedge C (default-OFF): route the live self-edit through the per-rule
+            // Wedge C: route the live self-edit through the per-rule
             // non-regression gate instead of the blind writer. The critic already
             // ran above (shared with the blind path) ⇒ pass a no-op criticRunner to
             // avoid a duplicate pass.
@@ -272,23 +310,18 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
               },
               'Dream: gated negative-memory apply (live)',
             )
-          } else {
-            const negResult = applyNegativeMemories({ vault, projectRoot })
-            if (
-              negResult.appliedCount > 0 ||
-              negResult.suppressedByCriticCount > 0 ||
-              negResult.pendingReviewCount > 0
-            ) {
-              logger.info(
-                {
-                  applied: negResult.appliedCount,
-                  skipped: negResult.skippedCount,
-                  suppressedByCritic: negResult.suppressedByCriticCount,
-                  pendingReview: negResult.pendingReviewCount,
-                },
-                'Dream: applied negative memories',
-              )
+            // Without the ACP spawn opt-in the gated runner refuses every live
+            // write, so on a default config (gated flag unset ⇒ ON, ACP unset)
+            // NO writer would ever create the managed instructions file or run
+            // the legacy-block migration — learned rules would silently drop
+            // out of the auto-loaded instructions channel (#85 review). Fall
+            // back to the blind writer in exactly that case: gated when opted
+            // in, blind otherwise, never neither.
+            if (!gated.ran && gated.skipReason === SKIP_REASON_MOCK_REFUSED_LIVE_WRITE) {
+              runBlindApply()
             }
+          } else {
+            runBlindApply()
           }
 
           // Opt-in shadow eval: run the gated applicator on a COPY of the live
@@ -431,6 +464,47 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
           )
         } catch (err) {
           logger.warn({ err }, 'Dream: causal edge inference failed')
+        }
+      }
+
+      // ── #114 affect re-appraisal (DARK behind SCNS_AFFECT=1) ──
+      // Guarded: requires BOTH the flag AND a memory DB handle; inert +
+      // byte-identical otherwise. Sits AFTER the causal phase so fresh
+      // lesson edges count as links. Idempotent: resolution only ever
+      // fills a NULL resolved_at, so re-running over resolved episodes
+      // changes nothing.
+      if (!config.dryRun && config.affectReappraisal && config.memoryDb) {
+        try {
+          const stats = runAffectReappraisal(config.memoryDb, new Date().toISOString())
+          logger.info(
+            { considered: stats.considered, resolved: stats.resolved },
+            'Dream: affect re-appraisal',
+          )
+        } catch (err) {
+          logger.warn({ err }, 'Dream: affect re-appraisal failed')
+        }
+      }
+
+      // ── #108 affect concepts (DARK behind SCNS_AFFECT=1) ──
+      // Guarded like the re-appraisal phase; additive writes to
+      // affect_concepts only; idempotent, bounded, merge-or-retire.
+      if (!config.dryRun && config.affectConcepts && config.memoryDb) {
+        try {
+          const stats = runAffectConcepts(config.memoryDb, {
+            ...(config.experienceDbPath ? { experienceDbPath: config.experienceDbPath } : {}),
+          })
+          logger.info(
+            {
+              seedsEnsured: stats.seedsEnsured,
+              cells: stats.cellsExamined,
+              proposed: stats.proposed,
+              merged: stats.merged,
+              retired: stats.retired,
+            },
+            'Dream: affect concepts',
+          )
+        } catch (err) {
+          logger.warn({ err }, 'Dream: affect concepts failed')
         }
       }
 

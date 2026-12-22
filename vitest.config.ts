@@ -29,8 +29,14 @@ export default defineConfig({
         statements: 80,
       },
     },
-    testTimeout: 10_000,
-    hookTimeout: 10_000,
+    // Windows CI runners are intermittently I/O-starved: three different
+    // real-SQLite/filesystem tests have blown the 10s budget there while
+    // passing in milliseconds everywhere else (#70, #103 — gate-answer
+    // resolution, WAL truncation, shadow-eval T12). The budget stays honest
+    // at 10s wherever disks behave; win32 gets 30s instead of a per-test
+    // patch each time a new victim surfaces.
+    testTimeout: process.platform === 'win32' ? 30_000 : 10_000,
+    hookTimeout: process.platform === 'win32' ? 30_000 : 10_000,
     restoreMocks: true,
   },
 })

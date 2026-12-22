@@ -43,11 +43,18 @@
  *    cannot consume the read budget again on following runs. Before that record existed the refusal
  *    memory was a per-run Set, and 283 of 319 live runs settled zero with `followupAbstained` pinned
  *    at exactly `maxReads` — the whole hourly budget re-bought the same permanent refusals.
+ *  - **Cooperative.** The walk yields the event loop once per conversation. The sweep runs inside
+ *    the broker process, whose /api/health answers from the same loop; a walk that doesn't yield is
+ *    indistinguishable from a hang to the external watchdog, which then kills the broker mid-sweep
+ *    (live incident 2026-12-03→06: hourly kickstart at :17:56, sweep never completed again).
  */
+
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises'
 
 import {
   hasFollowupRefusal,
   isFollowupDeferred,
+  markSettleTerminal,
   recordFollowupRefusal,
   type ExperienceStore,
 } from './experience-store.js'
@@ -56,6 +63,7 @@ import type { FollowupReading } from './followup-satisfaction.js'
 import {
   findChainOutcome,
   findChainResidue,
+  findTerminalRows,
   findUnsettledConversations,
   settleChainOutcome,
   settleFollowupOutcome,
@@ -99,6 +107,8 @@ export interface SettleSweepSummary {
   readonly readsOnRetriedPairs: number
   /** Eligible pairs skipped WITHOUT spending a read — their refusal back-off still holds (#17). */
   readonly deferredByBackoff: number
+  /** Rows proven unlabelable by the human harvest and marked out of the frontier (#147). */
+  readonly terminalMarked: number
   /** Every experience id this run settled — the audit trail. */
   readonly settledIds: readonly number[]
 }
@@ -113,6 +123,7 @@ const EMPTY: SettleSweepSummary = {
   readsOnNewPairs: 0,
   readsOnRetriedPairs: 0,
   deferredByBackoff: 0,
+  terminalMarked: 0,
   settledIds: [],
 }
 
@@ -139,9 +150,19 @@ export async function runSettleSweep(
   let readsOnNewPairs = 0
   let readsOnRetriedPairs = 0
   let deferredByBackoff = 0
+  let terminalMarked = 0
   let reads = 0
 
   for (const conv of convs) {
+    // COOPERATIVE YIELD — one macrotask hop per conversation. Everything below except the ACP read
+    // is synchronous (better-sqlite3 + transcript lookups), and the reads are usually zero (budget
+    // deferred by refusal back-off), so without this hop a full-frontier walk is ONE solid block of
+    // the broker's event loop. Measured live 2026-12-01→03: ~188s dark per hourly run (log-silent
+    // :17:07→:20:15, 5000 conversations) — under the external watchdog (3×15s probes) that reads as
+    // a hang, so from 12-03 the broker was kickstarted mid-sweep at :17:56 EVERY hour and the sweep
+    // never completed again. The hop caps the unresponsive stretch at the single costliest
+    // conversation (~10ms) for ~5000 × sub-ms of overhead.
+    await yieldToEventLoop()
     conversationsScanned++
     const lookup = { conversationId: conv, transcript: deps.transcript }
 
@@ -156,6 +177,26 @@ export async function runSettleSweep(
         chainSettled++
         settledIds.push(outcome.experienceId)
       }
+    }
+
+    // (1b) TERMINAL MARKS (#147) — after the drain, record what the walk just PROVED it can never
+    // label (undelivered / empty / machine-authored, or an aged conversation whose transcript can
+    // no longer yield a next turn), so the next frontier query stops re-deriving the same "no"
+    // forever. Bookkeeping for the human harvest only: no settle, no judgment of the memory, and a
+    // late real label both wins and clears the mark at the settle seam.
+    for (const t of findTerminalRows(deps.store, {
+      ...lookup,
+      ...(opts.now !== undefined ? { now: opts.now } : {}),
+    })) {
+      const created = markSettleTerminal(deps.store, {
+        experienceId: t.experienceId,
+        conversationId: conv,
+        reason: t.reason,
+        ...(opts.now !== undefined ? { markedAt: opts.now } : {}),
+      })
+      // Count NEW seals only: a conversation stays in the frontier while it still holds pending
+      // work, so its already-marked siblings are re-derived — a re-attempt is not progress.
+      if (created) terminalMarked++
     }
 
     // (2) The ABSTAIN RESIDUE — offered to the reader only, and only while budget remains.
@@ -238,6 +279,7 @@ export async function runSettleSweep(
     readsOnNewPairs,
     readsOnRetriedPairs,
     deferredByBackoff,
+    terminalMarked,
     settledIds,
   }
 }

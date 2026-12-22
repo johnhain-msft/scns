@@ -64,7 +64,8 @@ export function isNullProvider(p: LlmCriticProvider | undefined | null): boolean
 
 export const CRITIC_SYSTEM_PROMPT = `You are reviewing candidate "do not do this" rules
 that an autonomous coding agent has captured from past experiences. The rules
-will be appended to .github/copilot-instructions.md and read by every future
+will be appended to the project's learned-guardrails instructions file
+(.github/instructions/scns-learned.instructions.md) and read by every future
 agent. Your job is to filter noise.
 
 For each candidate rule, decide:

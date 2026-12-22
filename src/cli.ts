@@ -252,6 +252,17 @@ program
     const internalToken = ensureInternalToken({
       path: join(scnsDir, '.internal-token'),
     })
+    // #114 — holder for the late-created affect service (SCNS_AFFECT=1 block
+    // below), so the hooks route can stamp negative memories with the state
+    // at capture. Same late-bind pattern as ideateMemoryHolder.
+    const affectStoreHolder: {
+      store: import('./broker/services/affect-state.js').AffectStateService | null
+    } = { store: null }
+    // #106 — the affect gain, resolved ONCE at startup. 0 (the default,
+    // and anything unparseable) keeps every dial at its base value.
+    const { applyDial, resolveGain, BRIEFING_BUDGET_DIAL, GATE_OOS_THRESHOLD_DIAL } =
+      await import('./affect/dials.js')
+    const affectGain = resolveGain(process.env['SCNS_AFFECT_GAIN'])
     try {
       broker = await startBroker({
         port,
@@ -261,6 +272,7 @@ program
         costTracker,
         sentimentAnalyzer: analyzeSentiment,
         negativeMemoryStore: negMemStore,
+        getAffectStore: () => affectStoreHolder.store,
         onSessionCompleted: () => onSessionCompletedFn?.(),
         otelEnv,
         secretStore,
@@ -619,8 +631,17 @@ program
     const { retrieveContext } = await import('./memory/retrieval-context.js')
     const { classifyIntent } = await import('./memory/intent.js')
     const { isLearnedEntityQueryEnabled } = await import('./memory/entities/learned-vocab.js')
-    const { openExperienceStore, logRetrievalExperience, countExplorations24h, countSettledByArm } =
-      await import('./memory/experience-store.js')
+    const {
+      openExperienceStore,
+      logRetrievalExperience,
+      countExplorations24h,
+      countSettledByArm,
+      annotateAffectState,
+      settleNoticeToAffectInput,
+    } = await import('./memory/experience-store.js')
+    // W4 verb (a) — the ask feedback verb: creates AND settles the experience row in one explicit
+    // human action (no feedback ⇒ the ask surface stays zero-write).
+    const { recordAskFeedback } = await import('./memory/ask-feedback.js')
     // N1 — the REAL human accept/waste emitting surface: a verbatim same-session re-ask settles the
     // prior briefing's EXACT experienceId as `re-asked` (0.2 waste). Additive + fail-safe + no prod flip.
     const { findReaskPriorId } = await import('./memory/reask-detector.js')
@@ -640,10 +661,14 @@ program
       countSessionGateAsks,
       recordGateDecision,
     } = await import('./memory/gate-elicitation.js')
-    // GATE 3(b) label validity: the Copilot CLI's own transcript is the ground truth for "did the human
-    // actually type this?". Without it the settle guessed authorship and manufactured ACCEPTs from
-    // sub-agent briefs (live rows 382/678). Read-only, fail-safe, override with SCNS_COPILOT_SESSION_STORE.
+    // GATE 3(b) label validity: the CLIs' own transcripts are the ground truth for "did the human
+    // actually type this?". Without one the settle guessed authorship and manufactured ACCEPTs from
+    // sub-agent briefs (live rows 382/678). Two sources behind one router — the Copilot session
+    // store (override: SCNS_COPILOT_SESSION_STORE) and the Claude Code projects tree (override:
+    // SCNS_CLAUDE_PROJECTS_DIR). All read-only, all fail-safe.
     const { createSessionTranscript } = await import('./memory/session-transcript.js')
+    const { createClaudeSessionTranscript } = await import('./memory/claude-transcript.js')
+    const { createRoutingTranscript } = await import('./memory/routing-transcript.js')
     const { describeAuthorshipFallback, classifyPromptAuthorship } =
       await import('./memory/prompt-authorship.js')
     // QUERY CHAINS (Radlinski & Joachims, KDD 2005) — the PRODUCER for the `used`/`edited` cues, which
@@ -757,10 +782,34 @@ program
         } catch {
           experienceStore = null
         }
-        // Open the transcript oracle once, read-only, for the life of the broker. Degradation is
-        // ANNOUNCED rather than silent: a quiet fallback is how weak labels get mistaken for strong ones.
+        // #112 — settled outcomes become affect_input events at the ONE seam
+        // every settle path funnels through (settleHumanOutcome fires this
+        // only when a label actually lands). Unconditional like the #102
+        // signal forwarding: the event is observability in the log; only the
+        // SCNS_AFFECT-gated service ever folds it. The notice→emission
+        // mapping lives in settleNoticeToAffectInput (pure, pinned by test)
+        // so the feedback verb's provenance and the session-less path-shaped
+        // conversation keys cannot silently regress here.
+        if (experienceStore) {
+          experienceStore.onSettle = (notice) => {
+            try {
+              const emission = settleNoticeToAffectInput(notice)
+              broker.eventLog.affectInput(emission.sessionId, emission.payload)
+            } catch {
+              /* an affect emission must never break a settle */
+            }
+          }
+        }
+        // Open the transcript oracles once, read-only, for the life of the broker. Copilot first
+        // (exact store lookup), then Claude Code (per-session JSONL) — disjoint id spaces, so the
+        // router's first-source-with-turns rule is a claim check, not a preference. Degradation is
+        // ANNOUNCED rather than silent: a quiet fallback is how weak labels get mistaken for strong
+        // ones — and only when EVERY source is down, since one live oracle still carries its CLI.
         try {
-          gateTranscript = createSessionTranscript({ env: process.env })
+          gateTranscript = createRoutingTranscript([
+            createSessionTranscript({ env: process.env }),
+            createClaudeSessionTranscript({ env: process.env }),
+          ])
           if (gateTranscript.mode === 'fallback') {
             console.warn(describeAuthorshipFallback(gateTranscript.reason))
           }
@@ -845,6 +894,9 @@ program
             maintenanceGuard: DEFAULT_MAINTENANCE_GUARD,
             // WS-1 (DEFAULT-OFF): event/outcome substrate. Inert unless SCNS_EVENT_SEGMENTATION=1.
             eventSegmentation: process.env.SCNS_EVENT_SEGMENTATION === '1',
+            affectReappraisal: process.env.SCNS_AFFECT === '1',
+            affectConcepts: process.env.SCNS_AFFECT === '1',
+            experienceDbPath: join(scnsDir, 'memory', 'experience.db'),
           }
         : {}),
     })
@@ -1022,7 +1074,11 @@ program
       },
       memorySearch: memoryDb
         ? {
-            search: async (query: string, topK: number) => {
+            search: async (
+              query: string,
+              topK: number,
+              searchOpts?: { skipExperience?: boolean },
+            ) => {
               // T023 [US2] — capture the ORIGINAL query's embedding the hybrid path already computes
               // (first write wins: multi-hop follow-up rounds re-enter baseSearch with derived
               // queries). Zero extra cost; NULL when the vector path never ran (keyword fallback).
@@ -1170,7 +1226,9 @@ program
               }
 
               let experienceId: number | undefined
-              if (experienceStore) {
+              // Write-guard rider: a foreign-cwd caller gets search results
+              // (reads are allowed) but no retrieval_experience row (a write).
+              if (experienceStore && !searchOpts?.skipExperience) {
                 try {
                   const liveArm = multiHopOn ? 'multihop-iter' : traverseOn ? 'magma' : 'hybrid'
                   // Off-policy bookkeeping: with exploration OFF the deterministic policy chose this
@@ -1210,7 +1268,12 @@ program
               }
 
               // The shadow leg: run the sampled variant arm and LOG it (never returned to the user).
-              if (experienceStore && exploreDecision?.explore && exploreDecision.arm) {
+              if (
+                experienceStore &&
+                !searchOpts?.skipExperience &&
+                exploreDecision?.explore &&
+                exploreDecision.arm
+              ) {
                 try {
                   exploreProcessCount++
                   const arm = exploreDecision.arm
@@ -1252,10 +1315,30 @@ program
             // back to the plain hybrid join with SCNS_LIVE_MEMORY_BRIEFING=hybrid (one env var). A
             // self-contained budgeted base search (keyword fallback on error/timeout) keeps this ISOLATED
             // from the working search() path above — a cold embedding-worker spawn never blocks the call.
+            // #105 — the context route annotates the retrieval-moment affect
+            // sample onto the experience row the briefing created. Only
+            // invoked when the affect service (#104, SCNS_AFFECT=1) produced
+            // a snapshot; store side is first-write-wins and fail-safe.
+            annotateAffect: (
+              experienceId: number,
+              annotation: {
+                valence: number
+                arousal: number
+                capturedAtMs: number
+                foldVersion: number
+              },
+            ) => {
+              if (experienceStore) annotateAffectState(experienceStore, experienceId, annotation)
+            },
             briefing: async (
               query: string,
               topK: number,
-              opts?: { sessionId?: string; cwd?: string; clientTimeoutMs?: number },
+              opts?: {
+                sessionId?: string
+                cwd?: string
+                clientTimeoutMs?: number
+                skipExperience?: boolean
+              },
             ) => {
               const briefingBase = async (q: string, k: number) => {
                 if (embeddingsReady) {
@@ -1320,19 +1403,56 @@ program
                 processCount: exploreProcessCount,
               })
               if (armDecision.explore) exploreProcessCount++
-              const cfg =
-                armDecision.servedArm === 'multihop-iter'
-                  ? { intentRouting: false, multiHop: true, synthesize: true, maxTokens, topK }
-                  : magmaOn
-                    ? { intentRouting: false, traverse: true, synthesize: true, maxTokens, topK }
-                    : { intentRouting: false, synthesize: false, topK }
               // ROBUST session key: prefer the Copilot sessionId; fall back to cwd (reliably present at
               // the hook). Observed live: `invocation.sessionId` is undefined at onUserPromptSubmitted, so
               // sessionId-only scoping left conversation_id NULL on every row and the accept/waste loop
               // never fired. The cwd fallback makes the loop live for both N1 (re-ask) and GATE.
+              // (Derived BEFORE cfg since #106: the budget dial needs the session key.)
               const sessionId = opts?.sessionId?.trim() || undefined
               const cwd = opts?.cwd?.trim() || undefined
               const convKey = sessionId ?? cwd
+              // #106 — state-driven dials, DARK by default: with the gain at
+              // 0 (or no state) every dialed value IS the base value and the
+              // decisions below are byte-identical. The dial moves the LIVE
+              // default (env overrides included), bounded by the five-point
+              // span declared in src/affect/dials.ts.
+              const affectShares =
+                affectGain > 0 && sessionId
+                  ? (affectStoreHolder.store?.get(sessionId)?.shares ?? null)
+                  : null
+              const dialedMaxTokens = affectShares
+                ? Math.round(applyDial(maxTokens, BRIEFING_BUDGET_DIAL, affectShares, affectGain))
+                : maxTokens
+              if (affectShares && dialedMaxTokens !== maxTokens) {
+                logger.info(
+                  {
+                    sessionId,
+                    dial: 'briefing-token-budget',
+                    base: maxTokens,
+                    dialed: dialedMaxTokens,
+                    shares: affectShares,
+                  },
+                  'affect dial applied',
+                )
+              }
+              const cfg =
+                armDecision.servedArm === 'multihop-iter'
+                  ? {
+                      intentRouting: false,
+                      multiHop: true,
+                      synthesize: true,
+                      maxTokens: dialedMaxTokens,
+                      topK,
+                    }
+                  : magmaOn
+                    ? {
+                        intentRouting: false,
+                        traverse: true,
+                        synthesize: true,
+                        maxTokens: dialedMaxTokens,
+                        topK,
+                      }
+                    : { intentRouting: false, synthesize: false, topK }
               // Detect-BEFORE-log (a match is necessarily an EARLIER turn): N1 re-ask (→WASTE) and the GATE
               // answer (→ACCEPT) are mutually exclusive; a delivered pending question is surfaced below.
               const reaskPriorId =
@@ -1361,7 +1481,7 @@ program
                 baseSearch: briefingBase,
                 makeSemanticRelevanceScorer: (q: string) =>
                   makeSemanticRelevanceScorer(memoryDb!, q),
-                ...(experienceStore
+                ...(experienceStore && !opts?.skipExperience
                   ? {
                       experienceLog: {
                         store: experienceStore,
@@ -1512,10 +1632,34 @@ program
                         /* embedding unavailable ⇒ underspecification-only trigger */
                       }
                     }
+                    // #106 — the OOS-threshold dial: a degraded state lowers
+                    // the bar for asking (threshold rises toward the measured
+                    // p10). Null shares (gain 0 / no state) omit the option,
+                    // so the default-threshold path is byte-identical.
+                    const dialedOos = affectShares
+                      ? applyDial(
+                          GATE_OOS_THRESHOLD_DIAL.settings.rest,
+                          GATE_OOS_THRESHOLD_DIAL,
+                          affectShares,
+                          affectGain,
+                        )
+                      : null
+                    if (dialedOos !== null && dialedOos !== GATE_OOS_THRESHOLD_DIAL.settings.rest) {
+                      logger.info(
+                        {
+                          sessionId,
+                          dial: 'gate-oos-threshold',
+                          dialed: dialedOos,
+                          shares: affectShares,
+                        },
+                        'affect dial applied',
+                      )
+                    }
                     const decision = shouldElicit({
                       prompt: query,
                       maxPriorSimilarity: maxSim,
                       sessionAskCount: countSessionGateAsks(store, conv),
+                      ...(dialedOos !== null ? { oosThreshold: dialedOos } : {}),
                     })
                     // Phase A — RECORD the decision (ask or decline) before acting on it, so the
                     // funnel is observed rather than inferred. Fail-safe; never gates the response.
@@ -1523,6 +1667,15 @@ program
                       reason: decision.reason,
                       maxPriorSimilarity: maxSim,
                     })
+                    // #112 — the gate's OOS/novelty signal becomes an affect_input
+                    // event when it was actually measured AND the briefing carried a
+                    // real session key (the cwd fallback is not a hook session id).
+                    // Emission is observability in the log; only the SCNS_AFFECT-
+                    // gated service folds it. Inside this try: a logging failure
+                    // degrades to the existing warn, never gates anything.
+                    if (maxSim !== null && sessionId) {
+                      broker.eventLog.affectInput(sessionId, { kind: 'novelty', maxSim })
+                    }
                     if (!decision.ask) return
                     await withTemporaryDirectory('scns-gate-', async (dir) => {
                       const provider = createAcpGateQuestionProvider({ cwd: dir })
@@ -1549,6 +1702,16 @@ program
               return { stored: true, key }
             },
           },
+      // W4 verb (a) — ask feedback: wired only when this broker has an
+      // experience store; the route 503s honestly otherwise.
+      ...(experienceStore
+        ? {
+            experienceFeedback: {
+              record: (input: import('./memory/ask-feedback.js').AskFeedbackInput) =>
+                recordAskFeedback(experienceStore!, input),
+            },
+          }
+        : {}),
       memoryStats: {
         getStats: () => {
           const files = vault.listFiles()
@@ -2031,7 +2194,7 @@ program
         })
         logger.info(
           { task: 'settle-sweep', ...summary, settledIds: summary.settledIds.slice(0, 50) },
-          `settle-sweep: scanned ${summary.conversationsScanned} conversation(s) — settled ${summary.chainSettled} by chain rule, ${summary.followupSettled} by follow-up read, ${summary.followupAbstained} abstained, ${summary.deferredByBackoff} deferred by refusal back-off (reads: ${summary.readsOnNewPairs} new / ${summary.readsOnRetriedPairs} retried)`,
+          `settle-sweep: scanned ${summary.conversationsScanned} conversation(s) — settled ${summary.chainSettled} by chain rule, ${summary.followupSettled} by follow-up read, ${summary.followupAbstained} abstained, ${summary.deferredByBackoff} deferred by refusal back-off, ${summary.terminalMarked} marked terminal (reads: ${summary.readsOnNewPairs} new / ${summary.readsOnRetriedPairs} retried)`,
         )
       } catch (err) {
         logger.warn({ err, task: 'settle-sweep' }, 'settle-sweep failed')
@@ -2255,6 +2418,188 @@ program
       },
     })
     void northStarNudge
+
+    // #104 — per-session affect state folded from hook outcome signals.
+    // Dark by default and NOT part of the unattended family (it never acts
+    // outside the machine): SCNS_AFFECT=1 creates the hook_received
+    // subscriber, the affect_state table, and the read-only exposure
+    // (GET /api/affect/:sessionId + context snapshot). Absent, nothing is
+    // created or registered and behavior is identical.
+    if (process.env['SCNS_AFFECT'] === '1') {
+      const { createAffectStateService } = await import('./broker/services/affect-state.js')
+      const affectService = createAffectStateService({
+        db: broker.db,
+        dispatcher: broker.dispatcher,
+      })
+      broker.broker.setDashboardDeps({ affectStore: affectService, affectGain })
+      // #114 — let the hooks route stamp negative memories at capture.
+      affectStoreHolder.store = affectService
+      console.log(
+        affectGain > 0
+          ? `  Affect state enabled (SCNS_AFFECT=1) — dials live, gain ${affectGain}`
+          : '  Affect state enabled (SCNS_AFFECT=1) — exposure only, gain zero',
+      )
+
+      // #132 retune — fold v3 ships dark; the operator flips it with
+      // SCNS_AFFECT_FOLD_VERSION=3. Activation also relocates the relief
+      // seed region to where v3 dynamics actually land it (finding 1);
+      // proposals and human-committed concepts are never touched.
+      const { activeFoldVersion } = await import('./affect/fold-version.js')
+      if (activeFoldVersion() === 3) {
+        try {
+          const { refreshSeedRegionsForV3 } = await import('./dream/affect-concepts.js')
+          const DatabaseCtor = (await import('better-sqlite3')).default
+          const vaultPath = join(resolveScnsHome(), '.scns', 'memory', 'vault.db')
+          if (existsSync(vaultPath)) {
+            const vault = new DatabaseCtor(vaultPath)
+            try {
+              const updated = refreshSeedRegionsForV3(vault)
+              if (updated > 0) {
+                console.log(`  Affect fold v3 active — ${updated} seed region(s) relocated`)
+              }
+            } finally {
+              vault.close()
+            }
+          }
+          console.log('  Affect fold v3 active (SCNS_AFFECT_FOLD_VERSION=3) — #132 retune')
+        } catch (err) {
+          logger.warn({ err }, 'fold v3 seed-region refresh failed (fold still active)')
+        }
+      }
+
+      // #113 (generalized) — situational recall, DARK behind its OWN flag so
+      // SCNS_AFFECT=1 alone stays exposure-only: enabling the state never
+      // silently starts injecting text. Reads the existing lesson surfaces
+      // (correction lessons + scoped general lessons), writes nothing, one
+      // shared cap per session across all triggers, fail-open end to end.
+      // Recall is not negative-only (docs/affect-invariants.md): the
+      // surprising-success trigger is served by the same route, and the
+      // #114 capture stamps refine ranking as distance-in-situation only.
+      if (process.env['SCNS_AFFECT_RECALL'] === '1') {
+        const { createFailureRecallService } = await import('./broker/services/failure-recall.js')
+        const stampOf = (m: {
+          affect?: { valence: number; arousal: number } | null
+        }): { capturedAffect: { valence: number; arousal: number } } | Record<string, never> =>
+          m.affect
+            ? { capturedAffect: { valence: m.affect.valence, arousal: m.affect.arousal } }
+            : {}
+        const correctionRule = (m: {
+          dontRule: string
+          criticVerdict?: { status?: string; revisedRule?: string } | null
+        }): string =>
+          m.criticVerdict?.status === 'revise' && m.criticVerdict.revisedRule
+            ? m.criticVerdict.revisedRule
+            : m.dontRule
+        const failureRecall = createFailureRecallService({
+          searchLessons: (tool) =>
+            // Store order IS the ranking: the search's situational-fit score,
+            // with capture severity deliberately absent (resolved tension 3).
+            negMemStore.search(tool, 5).map((m) => ({
+              rule: correctionRule(m),
+              pinned: m.pinned ?? false,
+              suppressed: m.criticVerdict?.status === 'suppress',
+              ...stampOf(m),
+            })),
+          searchGeneralLessons: (tool) => {
+            // Same lexical situational-fit discipline as the store search:
+            // ≥3-char words of the tool name against tags + body.
+            const words = tool
+              .toLowerCase()
+              .split(/[^a-z0-9]+/)
+              .filter((w) => w.length > 2)
+            if (words.length === 0) return []
+            return earlyLessonStore
+              .listAll()
+              .map((l) => {
+                const text = `${l.frontmatter.tags.join(' ')} ${l.body}`.toLowerCase()
+                return { l, score: words.filter((w) => text.includes(w)).length }
+              })
+              .filter((s) => s.score > 0)
+              .sort((a, b) => b.score - a.score)
+              .slice(0, 5)
+              .map((s) => ({ rule: s.l.body }))
+          },
+          listStampedLessons: () =>
+            negMemStore
+              .list({ limit: 1000 })
+              .filter((m) => m.affect && m.criticVerdict?.status !== 'suppress')
+              .map((m) => ({
+                rule: correctionRule(m),
+                pinned: m.pinned ?? false,
+                ...stampOf(m),
+              })),
+          getToolExpectation: (sessionId, tool) => affectService.toolExpectation(sessionId, tool),
+          getSessionAffect: (sessionId) => {
+            const snapshot = affectService.get(sessionId)
+            return snapshot ? { valence: snapshot.valence, arousal: snapshot.arousal } : null
+          },
+        })
+        broker.broker.setDashboardDeps({ failureRecall })
+        console.log(
+          '  Affect situational recall enabled (SCNS_AFFECT_RECALL=1) — capped, fail-open',
+        )
+      }
+
+      // #107 — pre-tool check-in, STRICTLY OPT-IN behind its own flag.
+      // Alarm-share hysteresis + a per-session cap live in the service;
+      // the extension enforces interactive-only (team mode never asks)
+      // and applies the ask to consequential tools only.
+      if (process.env['SCNS_AFFECT_ASK'] === '1') {
+        const { createPretoolCheckinService } = await import('./broker/services/pretool-checkin.js')
+        const pretoolCheckin = createPretoolCheckinService({
+          getAlarmShare: (sessionId) => affectService.get(sessionId)?.shares.alarm ?? null,
+        })
+        broker.broker.setDashboardDeps({ pretoolCheckin })
+        console.log('  Affect pre-tool check-in enabled (SCNS_AFFECT_ASK=1) — capped, opt-in')
+      }
+
+      // P1 — the affect session reaper: interactive session-ends are not
+      // reliably delivered (the host tears the extension process down
+      // before the hook flushes — reproduced 2026-12-03: clean /exit,
+      // kill-pane, and Ctrl-C all left the fold undelivered), so a
+      // scheduler sweep folds idle, never-folded sessions through the
+      // same marker-guarded path the handler uses. Registered inside the
+      // SCNS_AFFECT block: flag off → no handler → the seeded task is
+      // silently skipped by the scheduler.
+      broker.registerTaskHandler('affect-session-reaper', async () => {
+        try {
+          const { examined, folded } = affectService.reapIdleSessions()
+          if (folded > 0) {
+            return { status: 'success', detail: `folded ${folded} of ${examined} idle sessions` }
+          }
+          return { status: 'skipped', detail: `no idle unfolded sessions (examined ${examined})` }
+        } catch (err) {
+          return {
+            status: 'failure',
+            detail: err instanceof Error ? err.message : 'reaper failed',
+          }
+        }
+      })
+    }
+
+    // Meta coordination graph refresh (meta-coordination-graph.md §6) —
+    // registered only when SCNS_META_GRAPH=1, the same dark-by-default
+    // pattern as the reaper: flag off → no handler → the seeded task is
+    // silently skipped. Children never receive the flag and have no meta
+    // registry in their relocated SCNS_HOME, so the handler would skip
+    // there even if one did.
+    if (process.env['SCNS_META_GRAPH'] === '1') {
+      const { runMetaGraphRefresh } = await import('./meta-broker/meta-graph-refresh.js')
+      broker.registerTaskHandler('meta-graph-refresh', async () => {
+        try {
+          const result = await runMetaGraphRefresh({
+            metaDbPath: join(resolveScnsHome(), '.scns', 'meta-broker.db'),
+          })
+          return { status: result.status, detail: result.detail }
+        } catch (err) {
+          return {
+            status: 'failure',
+            detail: err instanceof Error ? err.message : 'meta graph refresh failed',
+          }
+        }
+      })
+      console.log('  Meta coordination graph enabled (SCNS_META_GRAPH=1) — GET-only reads')
+    }
 
     // Step 3 (anti-drift) M3 — daily staleness + deferral watchdog. The
     // specs tree lives OUTSIDE the repo (scns_root/specs), default
@@ -3281,6 +3626,9 @@ program
             maintenanceGuard: DEFAULT_MAINTENANCE_GUARD,
             // WS-1 (DEFAULT-OFF): event/outcome substrate. Inert unless SCNS_EVENT_SEGMENTATION=1.
             eventSegmentation: process.env.SCNS_EVENT_SEGMENTATION === '1',
+            affectReappraisal: process.env.SCNS_AFFECT === '1',
+            affectConcepts: process.env.SCNS_AFFECT === '1',
+            experienceDbPath: join(scnsDir, 'memory', 'experience.db'),
           }
         : {}),
     })
@@ -3428,6 +3776,41 @@ program
       }
     } catch (err) {
       console.error(`Search failed: ${err instanceof Error ? err.message : String(err)}`)
+      process.exitCode = 1
+    }
+  })
+
+program
+  .command('ask <question>')
+  .description(
+    'Ask the meta coordination graph a question — fans out to every running project broker ' +
+      'plus the global brain and merges the answers with provenance (needs SCNS_META_GRAPH=1 ' +
+      'on the singleton broker)',
+  )
+  .option('--broker-url <url>', 'singleton broker URL', 'http://localhost:3456')
+  .option('-n, --top-k <n>', 'max hits per broker', '5')
+  .option('--json', 'print the raw response instead of rendered text')
+  .action(async (question: string, opts: { brokerUrl: string; topK: string; json?: boolean }) => {
+    const { renderAskResponse } = await import('./meta-broker/ask-render.js')
+    const topK = Math.min(Math.max(parseInt(opts.topK, 10) || 5, 1), 20)
+    const url = `${opts.brokerUrl}/api/meta/graph/ask?q=${encodeURIComponent(question)}&top_k=${topK}`
+    try {
+      const headers: Record<string, string> = {}
+      const token = process.env['BROKER_TOKEN']?.trim()
+      if (token) headers['Authorization'] = `Bearer ${token}`
+      const res = await fetch(url, { method: 'GET', headers })
+      const body = (await res.json()) as import('./meta-broker/ask-render.js').AskResponseBody
+      if (opts.json) {
+        console.log(JSON.stringify(body, null, 2))
+        return
+      }
+      console.log(renderAskResponse(body))
+      if (res.status === 404) process.exitCode = 1
+    } catch (err) {
+      console.error(
+        `Could not reach the singleton broker at ${opts.brokerUrl}: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      )
       process.exitCode = 1
     }
   })
@@ -4557,6 +4940,48 @@ program
 
 const memory = program.command('memory').description('Inspect scoped lessons and memory vault')
 
+// Operator unseal for settle_terminal marks. Directly operates on the experience DB so it works
+// with the broker down; the next sweep picks the change up without a restart.
+memory
+  .command('unseal')
+  .description(
+    'Drop settle_terminal marks with the given reason so the sweep re-derives those rows — e.g. ' +
+      '--reason no-transcript the day a new transcript oracle makes its sessions labellable',
+  )
+  .requiredOption('--reason <reason>', 'the one terminal reason to unseal (never wholesale)')
+  .option(
+    '--db <path>',
+    'experience DB path (children have their own stores)',
+    join(resolveScnsHome(), '.scns', 'memory', 'experience.db'),
+  )
+  .action(async (opts: { reason: string; db: string }) => {
+    const { openExperienceStore, unsealSettleTerminalByReason, SETTLE_TERMINAL_REASONS } =
+      await import('./memory/experience-store.js')
+    const reason = opts.reason.trim() as import('./memory/experience-store.js').SettleTerminalReason
+    if (!SETTLE_TERMINAL_REASONS.includes(reason)) {
+      console.error(
+        `Unknown reason ${JSON.stringify(opts.reason)} — expected one of: ` +
+          SETTLE_TERMINAL_REASONS.join(', '),
+      )
+      process.exitCode = 2
+      return
+    }
+    if (!existsSync(opts.db)) {
+      console.error(`No experience DB at ${opts.db}`)
+      process.exitCode = 2
+      return
+    }
+    const store = openExperienceStore(opts.db)
+    try {
+      const dropped = unsealSettleTerminalByReason(store, reason)
+      console.log(
+        `Unsealed ${dropped} '${reason}' mark(s) in ${opts.db} — the next settle sweep re-derives them.`,
+      )
+    } finally {
+      store.close()
+    }
+  })
+
 memory
   .command('list')
   .description('List scoped lessons matching a context (global + project + agent scopes)')
@@ -4609,15 +5034,33 @@ memory
   .description('Migrate legacy flat-file lessons into ~/.scns/memory/lessons/ (idempotent)')
   .option('--dry-run', 'show what would be migrated without touching files')
   .action(async (opts: { dryRun?: boolean }) => {
-    const { migrateLegacyLessons } = await import('./memory/lessons.js')
+    const { migrateLegacyLessons, loadInstanceMigrationRules, DEFAULT_MIGRATION_RULES } =
+      await import('./memory/lessons.js')
     const scnsDir = join(resolveScnsHome(), '.scns')
     const root = join(scnsDir, 'memory')
     const lessonsDir = join(root, 'lessons')
+    // Instance-specific rules (this install's own project prefixes) are
+    // config, not engine code — issue #67.
+    const rulesPath = join(scnsDir, 'lesson-migration-rules.json')
+    let instanceRules: Awaited<ReturnType<typeof loadInstanceMigrationRules>>
+    try {
+      instanceRules = loadInstanceMigrationRules(rulesPath)
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err))
+      process.exitCode = 1
+      return
+    }
+    if (instanceRules.length > 0) {
+      console.log(`Loaded ${instanceRules.length} instance rule(s) from ${rulesPath}`)
+    }
     if (opts.dryRun) {
       console.log(`(dry-run) Would migrate legacy lessons in ${root} → ${lessonsDir}`)
       return
     }
-    const result = migrateLegacyLessons(root, lessonsDir)
+    const result = migrateLegacyLessons(root, lessonsDir, [
+      ...DEFAULT_MIGRATION_RULES,
+      ...instanceRules,
+    ])
     console.log(`Migrated: ${result.migrated.length}`)
     for (const m of result.migrated) {
       console.log(
@@ -4632,8 +5075,8 @@ memory
 
 // ── memory critic ────────────────────────────────────────────────────
 //
-// Filter the negative-memory vault before rules land in
-// .github/copilot-instructions.md. The default mode is dry-run so the
+// Filter the negative-memory vault before rules land in the managed
+// instructions file. The default mode is dry-run so the
 // command is always safe to invoke.
 
 const critic = memory
@@ -5783,6 +6226,55 @@ program
       })
   })
 
+// ── Claude Code Integration ──────────────────────────────────────────
+
+program
+  .command('install-claude-adapter')
+  .description(
+    'Wire SCNS into Claude Code: hook script + ~/.claude/settings.json entries ' +
+      '(session lifecycle, tool outcomes, memory briefing, situational recall)',
+  )
+  .option('--settings <path>', 'Claude Code settings file (default: ~/.claude/settings.json)')
+  .option('--target <dir>', 'Directory to install the hook script into')
+  .option('--remove', 'Remove the adapter hook entries instead of installing', false)
+  .action(async (opts: { settings?: string; target?: string; remove: boolean }) => {
+    try {
+      const { installClaudeAdapter, ADAPTER_SCRIPT_NAME } =
+        await import('./claude-adapter/install.js')
+      const { fileURLToPath } = await import('node:url')
+      const scriptSourcePath = join(
+        dirname(fileURLToPath(import.meta.url)),
+        'claude-adapter',
+        ADAPTER_SCRIPT_NAME,
+      )
+      const result = installClaudeAdapter({
+        scriptSourcePath,
+        ...(opts.settings ? { settingsPath: opts.settings } : {}),
+        ...(opts.target ? { targetDir: opts.target } : {}),
+        remove: opts.remove,
+      })
+      if (result.removed) {
+        console.log(`SCNS adapter hooks removed from ${result.settingsPath}`)
+      } else {
+        console.log(`SCNS Claude Code adapter installed.`)
+        console.log(`  Hook script:   ${result.scriptPath}`)
+        console.log(`  Settings:      ${result.settingsPath}`)
+      }
+      if (result.backupPath) console.log(`  Settings backup: ${result.backupPath}`)
+      if (!result.removed) {
+        console.log(
+          '\nHooks fire on new Claude Code hook invocations (running sessions pick up ' +
+            'settings changes via the file watcher). Sessions in directories registered ' +
+            'with `scns meta-broker register` feed their project brain; unregistered ' +
+            'directories get read-only briefings and write nothing, by design.',
+        )
+      }
+    } catch (err) {
+      console.error(`Failed: ${err instanceof Error ? err.message : String(err)}`)
+      process.exitCode = 1
+    }
+  })
+
 // Phase 13.12.16 — manual one-shot housekeeping.
 // Useful when the broker DB has grown unboundedly and you want to reclaim
 // space now without waiting for the next dream cycle.
@@ -6445,6 +6937,239 @@ metaDashboard
         messageSince: opts.messageSince,
       })
       console.log(JSON.stringify(overview, null, 2))
+    },
+  )
+
+// ── scns update (#65) — merge-down for taking an upstream update ─────
+// One wrapped command on the home topology (#57/#64): fetch + merge
+// upstream/main onto the local main, npm ci --include=dev, build, restart
+// via the installed supervision root. Falls back to origin on a plain
+// clone. Refuses on a dirty tree; stops with guidance on conflict; NEVER
+// pushes (publishing the home's main stays an explicit human git push).
+// --branch <name> follows a release channel: the merge source becomes
+// upstream/<name> (e.g. preview) while everything else stays identical.
+program
+  .command('update')
+  .description(
+    'take an upstream update: fetch + merge onto main, npm ci --include=dev, build, restart',
+  )
+  .option('--no-restart', 'leave running services on the old build')
+  .option(
+    '--rebuild',
+    'force install/build/restart even when nothing was merged (post-conflict rerun, stale dist)',
+    false,
+  )
+  .option(
+    '--branch <name>',
+    'merge <source>/<name> instead of <source>/main (release channel, e.g. preview)',
+    'main',
+  )
+  .action(async (opts: { restart: boolean; rebuild: boolean; branch: string }) => {
+    const { runUpdate } = await import('./cli/update.js')
+    const { execFile: execFileCb } = await import('node:child_process')
+    const { promisify: promisifyFn } = await import('node:util')
+    const execFileP = promisifyFn(execFileCb)
+
+    const run = async (
+      file: 'git' | 'npm' | 'launchctl' | 'systemctl',
+      args: readonly string[],
+      runOpts?: { env?: Readonly<Record<string, string>>; cwd?: string },
+    ): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
+      try {
+        const { stdout, stderr } = await execFileP(file, [...args], {
+          ...(runOpts?.cwd !== undefined ? { cwd: runOpts.cwd } : {}),
+          env: runOpts?.env ? { ...process.env, ...runOpts.env } : process.env,
+          windowsHide: true,
+          // npm ci output is normally small, but a cold cache narrates; the
+          // default 1 MB cap would turn that into a spurious failure.
+          maxBuffer: 8 * 1024 * 1024,
+        })
+        return { ok: true, stdout, stderr }
+      } catch (err) {
+        const e = err as { stdout?: string; stderr?: string; message?: string }
+        return { ok: false, stdout: e.stdout ?? '', stderr: e.stderr ?? e.message ?? String(err) }
+      }
+    }
+
+    // Discover the installed supervision-root services this machine actually
+    // has; the module restarts exactly what it is handed. On win32 the
+    // watchdog shim is the supervision root (#61) and relaunches on its own
+    // probe cycle, so an empty list (→ skip + guidance) is correct there.
+    const restartTargets: Array<
+      { kind: 'launchctl'; label: string; uid: number } | { kind: 'systemctl'; unit: string }
+    > = []
+    if (process.platform === 'darwin') {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : null
+      if (uid !== null) {
+        const agents = join(homedir(), 'Library', 'LaunchAgents')
+        for (const label of ['com.scns.broker', 'com.scns.meta-broker']) {
+          if (existsSync(join(agents, `${label}.plist`))) {
+            restartTargets.push({ kind: 'launchctl', label, uid })
+          }
+        }
+      }
+    } else if (process.platform === 'linux') {
+      const paths = getServicePaths('linux')
+      if (existsSync(paths.installPath)) {
+        restartTargets.push({ kind: 'systemctl', unit: `${paths.serviceName}.service` })
+      }
+    }
+
+    const result = await runUpdate(
+      {
+        cwd: process.cwd(),
+        restart: opts.restart,
+        rebuild: opts.rebuild ?? false,
+        branch: opts.branch,
+        restartTargets,
+      },
+      { run },
+    )
+
+    console.log('update:')
+    for (const step of result.steps) console.log(`  - ${step}`)
+    if (!result.ok) {
+      console.error(`\nrefused: ${result.refusal}`)
+      process.exitCode = 1
+      return
+    }
+    if (result.mergedCount > 0) {
+      console.log(`\nupdated from ${result.source}: ${result.mergedCount} commit(s) taken`)
+    }
+  })
+
+// ── scns contribute (#68) — human-only sanitize-and-propose path ─────
+// A change born on a private home reaches upstream only through a person:
+// rebase onto upstream/main in a scratch worktree, run the secret +
+// names-and-paths sanitizers over the full diff and PR text (every hit
+// blocks until edited away or individually waived), enforce the path
+// allowlist, then push to the human's public fork and open the upstream
+// PR under their own gh account. Never schedulable: waive/propose require
+// an interactive terminal; only --dry-run works piped.
+program
+  .command('contribute')
+  .argument('<ref>', 'home branch name, or home PR number')
+  .description('sanitize a home branch and propose it upstream (human-only)')
+  .option('--dry-run', 'show the hits and sanitized diff, then stop — nothing leaves the machine')
+  .option('--title <title>', 'upstream PR title (a home PR number brings its own)')
+  .option('--body <body>', 'upstream PR body')
+  .option('--fork-remote <name>', 'remote pointing at your public fork of upstream', 'fork')
+  .action(
+    async (
+      ref: string,
+      opts: { dryRun?: boolean; title?: string; body?: string; forkRemote: string },
+    ) => {
+      const dryRun = opts.dryRun ?? false
+      // Structural human-only guard: the waive and propose stages exist only
+      // at a terminal a person is sitting at. A daemon piping "y" is exactly
+      // what this refuses; --dry-run (which cannot leak) stays scriptable.
+      if (!dryRun && (!process.stdin.isTTY || !process.stdout.isTTY)) {
+        console.error(
+          'refused: contribute is human-only — run it from an interactive terminal ' +
+            '(--dry-run works anywhere and never leaves the machine)',
+        )
+        process.exitCode = 1
+        return
+      }
+
+      const { runContribute } = await import('./cli/contribute.js')
+      const { createLinePrompt } = await import('./cli/line-prompt.js')
+      const { execFile: execFileCb } = await import('node:child_process')
+      const { promisify: promisifyFn } = await import('node:util')
+      const { mkdtempSync, rmSync } = await import('node:fs')
+      const { tmpdir } = await import('node:os')
+      const execFileP = promisifyFn(execFileCb)
+
+      const run = async (
+        file: 'git' | 'gh',
+        args: readonly string[],
+        runOpts?: { cwd?: string },
+      ): Promise<{ ok: boolean; stdout: string; stderr: string }> => {
+        try {
+          const { stdout, stderr } = await execFileP(file, [...args], {
+            ...(runOpts?.cwd !== undefined ? { cwd: runOpts.cwd } : {}),
+            windowsHide: true,
+            // A full engine diff can be large; the default 1 MB cap would
+            // turn a big (legitimate) contribution into a spurious failure.
+            maxBuffer: 64 * 1024 * 1024,
+          })
+          return { ok: true, stdout, stderr }
+        } catch (err) {
+          const e = err as { stdout?: string; stderr?: string; message?: string }
+          return { ok: false, stdout: e.stdout ?? '', stderr: e.stderr ?? e.message ?? String(err) }
+        }
+      }
+
+      // Names-and-paths context: the account's other repos (identifying) and
+      // the registry's project rows. Both best-effort — a missing source
+      // narrows detection and says so, it never blocks the run.
+      const accountRepos: string[] = []
+      const ghRepos = await run('gh', ['api', '--paginate', 'user/repos', '--jq', '.[].full_name'])
+      if (ghRepos.ok) {
+        accountRepos.push(...ghRepos.stdout.split('\n').filter((l) => l.trim() !== ''))
+      } else {
+        console.error(
+          'warning: could not list your repositories (gh api failed) — ' +
+            'account-repo detection is off for this run',
+        )
+      }
+      const projectNames: string[] = []
+      const projectRoots: string[] = []
+      try {
+        const { readRegistryTargets } = await import('./cli/meta-supervision.js')
+        const rows = readRegistryTargets(join(resolveScnsHome(), '.scns', 'meta-broker.db')) ?? []
+        for (const row of rows) {
+          if (row.projectId === 'global') continue
+          if (row.projectId.trim() !== '') projectNames.push(row.projectId)
+          if (row.projectRoot.trim() !== '' && /^([A-Za-z]:[\\/]|\/)/.test(row.projectRoot)) {
+            projectRoots.push(row.projectRoot)
+          }
+        }
+      } catch {
+        console.error(
+          'warning: could not read the meta registry — project-name detection is off for this run',
+        )
+      }
+
+      const scratchDir = mkdtempSync(join(tmpdir(), 'scns-contribute-'))
+      const prompt = createLinePrompt({ input: process.stdin, output: process.stdout })
+      try {
+        const result = await runContribute(
+          {
+            cwd: process.cwd(),
+            ref,
+            dryRun,
+            title: opts.title,
+            body: opts.body,
+            forkRemote: opts.forkRemote,
+            scratchDir,
+            namesPathsContext: { accountRepos, projectNames, projectRoots },
+          },
+          { run, ask: (q) => prompt.ask(q) },
+        )
+
+        console.log('contribute:')
+        for (const step of result.steps) console.log(`  - ${step}`)
+        if (result.hits.length > 0) {
+          console.log(`\nblocking hits (${result.hits.length}):`)
+          for (const hit of result.hits) {
+            console.log(`  [${hit.source}:${hit.line}] ${hit.type}: "${hit.excerpt}"`)
+          }
+        }
+        if (dryRun && result.sanitizedDiff !== null) {
+          console.log('\nsanitized diff preview:')
+          console.log(result.sanitizedDiff)
+        }
+        if (!result.ok) {
+          console.error(`\nrefused: ${result.refusal}`)
+          process.exitCode = 1
+          return
+        }
+        if (result.proposedUrl) console.log(`\nproposed upstream: ${result.proposedUrl}`)
+      } finally {
+        prompt.close()
+        rmSync(scratchDir, { recursive: true, force: true })
+      }
     },
   )
 

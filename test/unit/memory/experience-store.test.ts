@@ -35,6 +35,12 @@ import {
   recordFollowupRefusal,
   isFollowupDeferred,
   clearFollowupRefusal,
+  markSettleTerminal,
+  SETTLE_TERMINAL_REASONS,
+  unsealSettleTerminalByReason,
+  settleTerminalReason,
+  annotateAffectState,
+  settleNoticeToAffectInput,
   FOLLOWUP_REFUSAL_BACKOFF_BASE_MS,
   FOLLOWUP_REFUSAL_BACKOFF_CAP_MS,
   type ExperienceStore,
@@ -252,6 +258,53 @@ describe('settleRetrievalExperience', () => {
     logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [1] })
     expect(() => settleRetrievalExperience(store, -1, { judgeScore: 1 })).not.toThrow()
     expect(rows(store)[0]!.judge_score).toBeNull() // untouched
+  })
+})
+
+// ── #112 bridge — the ONE settle-notice → affect_input mapping (cli.ts wires onSettle through it) ──
+describe('settleNoticeToAffectInput', () => {
+  it('a hook session key rides as the session id; the payload is the settled outcome', () => {
+    const out = settleNoticeToAffectInput({
+      experienceId: 7,
+      value: 0.8,
+      conversationId: 'session-abc123',
+      answerSource: 'followup:verbatim-re-ask',
+    })
+    expect(out.sessionId).toBe('session-abc123')
+    expect(out.payload).toEqual({
+      kind: 'settled-outcome',
+      value: 0.8,
+      experienceId: 7,
+      source: 'followup:verbatim-re-ask',
+    })
+  })
+
+  it('a path-shaped conversation key (cwd fallback) maps session-less — repo mood only', () => {
+    expect(
+      settleNoticeToAffectInput({
+        experienceId: 1,
+        value: 0.2,
+        conversationId: '/Users/j/Coding_Projects/atlas',
+        answerSource: null,
+      }).sessionId,
+    ).toBeNull()
+    expect(
+      settleNoticeToAffectInput({
+        experienceId: 2,
+        value: 0.2,
+        conversationId: 'C:\\Users\\j\\atlas',
+        answerSource: null,
+      }).sessionId,
+    ).toBeNull()
+    const noConv = settleNoticeToAffectInput({
+      experienceId: 3,
+      value: 1.0,
+      conversationId: null,
+      answerSource: null,
+    })
+    expect(noConv.sessionId).toBeNull()
+    // No source field minted when the settle carried no provenance.
+    expect('source' in noConv.payload).toBe(false)
   })
 })
 
@@ -594,6 +647,60 @@ describe('settleHumanOutcome — Phase D: the human accept-vs-waste write (6-pt 
     const store = openExperienceStore(':memory:')
     expect(settleHumanOutcome(store, -1, 0.5)).toBe(false)
     expect(settleHumanOutcome(store, 99999, 0.5)).toBe(false)
+    store.close()
+  })
+
+  // #112 — the settle listener: the ONE seam that makes settlements
+  // replayable for the affect fold (every settle path funnels through
+  // settleHumanOutcome, so one listener covers re-ask, gate, chain,
+  // follow-up reader, and sweep alike).
+  it('fires onSettle exactly once, with the landed value and the row conversation key', () => {
+    const store = openExperienceStore(':memory:')
+    const id = logRetrievalExperience(store, {
+      queryText: 'q',
+      levers: {},
+      retrievedChunkIds: [],
+      conversationId: 'conv-1',
+    })
+    const notices: unknown[] = []
+    store.onSettle = (n) => notices.push(n)
+    expect(settleHumanOutcome(store, id, 0.2, 'human-reask:exact-match')).toBe(true)
+    expect(notices).toEqual([
+      {
+        experienceId: id,
+        value: 0.2,
+        conversationId: 'conv-1',
+        answerSource: 'human-reask:exact-match',
+      },
+    ])
+    // first-signal-wins refusal does NOT fire the listener again
+    expect(settleHumanOutcome(store, id, 1.0)).toBe(false)
+    expect(notices).toHaveLength(1)
+    store.close()
+  })
+
+  it('never fires onSettle for a refused settle (invalid value, missing row)', () => {
+    const store = openExperienceStore(':memory:')
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    let fired = 0
+    store.onSettle = () => fired++
+    expect(settleHumanOutcome(store, id, NaN)).toBe(false)
+    expect(settleHumanOutcome(store, 99999, 0.5)).toBe(false)
+    expect(fired).toBe(0)
+    store.close()
+  })
+
+  it('a throwing listener never un-succeeds the settle', () => {
+    const store = openExperienceStore(':memory:')
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    store.onSettle = () => {
+      throw new Error('listener bug')
+    }
+    expect(settleHumanOutcome(store, id, 0.8)).toBe(true)
+    const r = store.db
+      .prepare('SELECT human_outcome FROM retrieval_experience WHERE id = ?')
+      .get(id) as { human_outcome: number | null }
+    expect(r.human_outcome).toBe(0.8)
     store.close()
   })
 })
@@ -1445,5 +1552,200 @@ describe('T069 [US4] — recordFollowupRefusal / isFollowupDeferred / clearFollo
     ).not.toThrow()
     expect(isFollowupDeferred(store, { experienceId: id, currentTurnCount: 2 })).toBe(false)
     expect(() => clearFollowupRefusal(store, id)).not.toThrow()
+  })
+})
+
+// ── (#105) affect annotation — retrieval-moment state on the row ─────────────
+// ── Terminal-for-the-human-harvest marks (#147) ───────────────────────────────
+// The mark lives OUTSIDE `human_outcome`: it only hides a row from the sweep's frontier, never
+// blocks a settle, and a real label landing later clears it at the one settle seam — so
+// first-signal-wins and the oracle-over-derived precedence are untouched by construction.
+describe('#147 — markSettleTerminal / settleTerminalReason / clear-on-settle', () => {
+  const mkRow = (store: ExperienceStore, conversationId: string): number =>
+    logRetrievalExperience(store, {
+      queryText: 'how do i restart the scns broker safely',
+      levers: { traverse: true, synthesize: true },
+      retrievedChunkIds: [1, 2],
+      conversationId,
+      latencyMs: 200,
+    })
+
+  it('marks a row with a reason; an unmarked row reads null', () => {
+    const store = openExperienceStore(':memory:')
+    const id = mkRow(store, 'conv-1')
+    expect(settleTerminalReason(store, id)).toBeNull()
+    markSettleTerminal(store, {
+      experienceId: id,
+      conversationId: 'conv-1',
+      reason: 'no-next-turn',
+    })
+    expect(settleTerminalReason(store, id)).toBe('no-next-turn')
+    store.close()
+  })
+
+  it('FIRST MARK WINS: a repeat mark with a different reason does not overwrite', () => {
+    const store = openExperienceStore(':memory:')
+    const id = mkRow(store, 'conv-1')
+    markSettleTerminal(store, { experienceId: id, conversationId: 'conv-1', reason: 'undelivered' })
+    markSettleTerminal(store, {
+      experienceId: id,
+      conversationId: 'conv-1',
+      reason: 'no-next-turn',
+    })
+    expect(settleTerminalReason(store, id)).toBe('undelivered')
+    store.close()
+  })
+
+  it('INVARIANT: a mark never blocks a settle, and the settle clears the mark', () => {
+    const store = openExperienceStore(':memory:')
+    const id = mkRow(store, 'conv-1')
+    markSettleTerminal(store, {
+      experienceId: id,
+      conversationId: 'conv-1',
+      reason: 'no-next-turn',
+    })
+    // The live path never consults marks — a real (oracle-grade) label still lands…
+    expect(settleHumanOutcome(store, id, 1.0, 'transcript-oracle:answer:turn-3')).toBe(true)
+    // …and the derived "never labellable" verdict does not outlive the label that disproved it.
+    expect(settleTerminalReason(store, id)).toBeNull()
+    store.close()
+  })
+
+  // The by-reason granularity exists precisely for "the day a second oracle lands" — unsealing
+  // `no-transcript` must never loosen any other seal.
+  it('unsealSettleTerminalByReason drops exactly the given reason and reports the count', () => {
+    const store = openExperienceStore(':memory:')
+    const a = mkRow(store, 'conv-a')
+    const b = mkRow(store, 'conv-b')
+    const c = mkRow(store, 'conv-c')
+    markSettleTerminal(store, {
+      experienceId: a,
+      conversationId: 'conv-a',
+      reason: 'no-transcript',
+    })
+    markSettleTerminal(store, {
+      experienceId: b,
+      conversationId: 'conv-b',
+      reason: 'no-transcript',
+    })
+    markSettleTerminal(store, { experienceId: c, conversationId: 'conv-c', reason: 'undelivered' })
+    expect(unsealSettleTerminalByReason(store, 'no-transcript')).toBe(2)
+    expect(settleTerminalReason(store, a)).toBeNull()
+    expect(settleTerminalReason(store, b)).toBeNull()
+    expect(settleTerminalReason(store, c)).toBe('undelivered')
+    // Idempotent: a second unseal has nothing left to drop.
+    expect(unsealSettleTerminalByReason(store, 'no-transcript')).toBe(0)
+    store.close()
+  })
+
+  it('SETTLE_TERMINAL_REASONS enumerates every reason the classifier can emit', () => {
+    // The CLI validates --reason against this list; a reason added to the type but not the list
+    // would be impossible to unseal.
+    expect(SETTLE_TERMINAL_REASONS).toEqual([
+      'undelivered',
+      'empty-prompt',
+      'machine-authored-prior',
+      'no-transcript',
+      'not-in-transcript',
+      'no-next-turn',
+    ])
+  })
+})
+
+describe('annotateAffectState (#105)', () => {
+  let store: ExperienceStore
+  beforeEach(() => (store = openExperienceStore(':memory:')))
+  afterEach(() => store.close())
+
+  const SAMPLE = { valence: -0.4, arousal: 0.6, capturedAtMs: 1_700_000_000_000, foldVersion: 1 }
+
+  function affectRow(id: number) {
+    return store.db
+      .prepare(
+        `SELECT affect_valence, affect_arousal, affect_captured_at, affect_fold_version
+           FROM retrieval_experience WHERE id = ?`,
+      )
+      .get(id) as {
+      affect_valence: number | null
+      affect_arousal: number | null
+      affect_captured_at: number | null
+      affect_fold_version: number | null
+    }
+  }
+
+  it('the migration adds nullable columns — a fresh row carries NULLs, not neutrals', () => {
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    expect(affectRow(id)).toEqual({
+      affect_valence: null,
+      affect_arousal: null,
+      affect_captured_at: null,
+      affect_fold_version: null,
+    })
+  })
+
+  it('annotates the sample onto the row', () => {
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    annotateAffectState(store, id, SAMPLE)
+    expect(affectRow(id)).toEqual({
+      affect_valence: -0.4,
+      affect_arousal: 0.6,
+      affect_captured_at: 1_700_000_000_000,
+      affect_fold_version: 1,
+    })
+  })
+
+  it('FIRST write wins — a later annotation cannot move the capture point toward the outcome', () => {
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    annotateAffectState(store, id, SAMPLE)
+    annotateAffectState(store, id, {
+      valence: 0.9,
+      arousal: 0.9,
+      capturedAtMs: SAMPLE.capturedAtMs + 60_000,
+      foldVersion: 1,
+    })
+    expect(affectRow(id).affect_valence).toBe(-0.4)
+    expect(affectRow(id).affect_captured_at).toBe(SAMPLE.capturedAtMs)
+  })
+
+  it('settling the row preserves the annotation (annotate-only, never entangled with outcomes)', () => {
+    const id = logRetrievalExperience(store, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    annotateAffectState(store, id, SAMPLE)
+    settleRetrievalExperience(store, id, { genAnswer: 'a', judgeScore: 0.8, dropped: false })
+    expect(affectRow(id).affect_valence).toBe(-0.4)
+    expect(
+      (
+        store.db.prepare('SELECT judge_score FROM retrieval_experience WHERE id = ?').get(id) as {
+          judge_score: number
+        }
+      ).judge_score,
+    ).toBe(0.8)
+  })
+
+  it('is fail-safe: id<0, unknown id, and a closed store never throw', () => {
+    expect(() => annotateAffectState(store, -1, SAMPLE)).not.toThrow()
+    expect(() => annotateAffectState(store, 99_999, SAMPLE)).not.toThrow()
+    const dir = mkdtempSync(join(tmpdir(), 'scns-exp-affect-'))
+    const path = join(dir, 'experience.db')
+    const s = openExperienceStore(path)
+    const id = logRetrievalExperience(s, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    s.close()
+    expect(() => annotateAffectState(s, id, SAMPLE)).not.toThrow()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('the migration is idempotent across re-opens and keeps annotated data', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'scns-exp-affect2-'))
+    const path = join(dir, 'experience.db')
+    const s1 = openExperienceStore(path)
+    const id = logRetrievalExperience(s1, { queryText: 'q', levers: {}, retrievedChunkIds: [] })
+    annotateAffectState(s1, id, SAMPLE)
+    s1.close()
+    const s2 = openExperienceStore(path)
+    const row = s2.db
+      .prepare('SELECT affect_valence FROM retrieval_experience WHERE id = ?')
+      .get(id) as { affect_valence: number | null }
+    expect(row.affect_valence).toBe(-0.4)
+    s2.close()
+    rmSync(dir, { recursive: true, force: true })
   })
 })

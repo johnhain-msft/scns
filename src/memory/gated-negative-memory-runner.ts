@@ -2,7 +2,7 @@
  * SCNS selfopt — Phase 1 wedge C: the LIVE gated negative-memory writer.
  *
  * Today the dream daemon calls the BLIND `applyNegativeMemories`, which
- * `writeFileSync`s `.github/copilot-instructions.md` every cycle with NO
+ * `writeFileSync`s the managed instructions file every cycle with NO
  * behavioural check (repo issue #5). This runner is the default-OFF, opt-in
  * replacement: it routes the live self-edit through the per-rule non-regression
  * gate (`gatedApplyNegativeMemories`) so a NEW "don't" rule only lands if it does
@@ -82,14 +82,13 @@ export interface BackendWithPid {
 
 export interface GatedNegMemLiveDeps {
   readonly vault: Vault
-  /** The WRITE target root holding `.github/copilot-instructions.md`. */
+  /** The WRITE target root holding the managed instructions file. */
   readonly projectRoot: string
   /** Environment to read the opt-in from. Default `process.env` (injectable). */
   readonly env?: NodeJS.ProcessEnv
   /** Rule-judged gate set. Default {@link DEFAULT_BEHAVIORAL_VAL_TASKS} (Q4). */
   readonly valTasks?: readonly TaskRecord[]
   /** Forwarded to `deriveEligibleRules` (same source as the blind path). */
-  readonly minConfidence?: number
   readonly allowUnjudged?: boolean
   /** Non-regression tolerance forwarded to the gate. */
   readonly epsilon?: number
@@ -198,14 +197,17 @@ export interface DefaultBackendDeps {
  */
 export function defaultMakeBackend(cwd: string, deps: DefaultBackendDeps = {}): BackendWithPid {
   const createAcp = deps.createClientFn ?? createAcpClient
-  const makeReplayBackend =
-    deps.makeReplayBackend ?? ((opts) => new AcpReplayBackend(opts))
+  const makeReplayBackend = deps.makeReplayBackend ?? ((opts) => new AcpReplayBackend(opts))
   let pid: number | null = null
   const spawnFn = ((command: string, args: readonly string[], options: unknown) => {
-    const child = nodeSpawn(command, args as string[], {
-      ...(options as object),
-      windowsHide: true,
-    } as never)
+    const child = nodeSpawn(
+      command,
+      args as string[],
+      {
+        ...(options as object),
+        windowsHide: true,
+      } as never,
+    )
     pid = child.pid ?? null
     return child
   }) as typeof nodeSpawn
@@ -278,9 +280,21 @@ function markAdopted(
 }
 
 /**
- * Run the LIVE gated negative-memory apply honouring the (default-OFF) spawn
- * opt-in. Default-OFF + no `allowMockWrite` ⇒ refuses to mutate the target (no
- * write). Opted-in ⇒ exactly the gate's spawns in a throwaway worktree, reaped by
+ * Skip reason returned when the gated path is selected but the ACP spawn
+ * opt-in is absent (and no `allowMockWrite`): the runner refuses to mutate the
+ * live target. Exported so callers (the dream daemon) can fall back to the
+ * blind writer on exactly this reason instead of string-matching a literal.
+ */
+export const SKIP_REASON_MOCK_REFUSED_LIVE_WRITE = 'mock-backend-refused-live-write'
+
+/**
+ * Run the LIVE gated negative-memory apply honouring the ACP spawn opt-in
+ * (`SCNS_GATED_NEG_MEM_LIVE_ACP`, default-OFF). Note the gated PATH SELECTION
+ * itself (`SCNS_GATED_NEG_MEM_LIVE`) is default-ON in cli.ts — so without the
+ * ACP opt-in this runner refuses to mutate the target (no write) and returns
+ * `SKIP_REASON_MOCK_REFUSED_LIVE_WRITE`; the dream daemon then falls back to
+ * the blind writer so the managed file and legacy migration still happen.
+ * Opted-in ⇒ exactly the gate's spawns in a throwaway worktree, reaped by
  * PID, worktree removed in `finally`. NEVER erases the existing block (ADD-ONLY).
  */
 export async function runGatedNegativeMemoryApplyLive(
@@ -323,8 +337,7 @@ export async function runGatedNegativeMemoryApplyLive(
 
   // Eligible "don't" rules — SAME source the blind/shadow paths use. Map rule
   // text → its source memory so only ADOPTED rules get marked applied.
-  const { eligible, rules } = deriveEligibleRules(deps.vault, {
-    ...(deps.minConfidence !== undefined ? { minConfidence: deps.minConfidence } : {}),
+  const { eligible, rules, suppressedRules } = deriveEligibleRules(deps.vault, {
     ...(deps.allowUnjudged !== undefined ? { allowUnjudged: deps.allowUnjudged } : {}),
   })
   if (eligible.length === 0) return skipped('no-eligible-rules') // Q1: never erase, just skip
@@ -335,9 +348,17 @@ export async function runGatedNegativeMemoryApplyLive(
   })
 
   // Read the target read-only to compute the ADD-ONLY baseline (current block).
+  // An absent file is a fresh instance (the standalone managed file only exists
+  // once the first apply creates it — issue #66), not an error: baseline = [].
+  // Deliberate mid-migration consequence: rules still projected only in the
+  // LEGACY tracked file are not grandfathered — they re-pass the gate like any
+  // other candidate, and until adopted (or critic-retired) they keep force
+  // from the legacy file, which the rule-level migration leaves in place for
+  // exactly that reason (issue #90). The vault copy is untouched either way.
   const targetPath = join(resolve(deps.projectRoot), TARGET_FILE)
-  if (!existsSync(targetPath)) return skipped('no-live-instructions-file')
-  const currentRules = parseManagedBlockRules(readFileSync(targetPath, 'utf-8'))
+  const currentRules = existsSync(targetPath)
+    ? parseManagedBlockRules(readFileSync(targetPath, 'utf-8'))
+    : []
   const currentSet = new Set(currentRules)
   const candidateRules = rules.filter((r) => !currentSet.has(r))
   if (candidateRules.length === 0) {
@@ -347,7 +368,7 @@ export async function runGatedNegativeMemoryApplyLive(
   // Q2 guard: a Mock/non-ACP backend must not mutate the (live) target unless an
   // isolated proof explicitly opts in. Only the real ACP path writes by default.
   if (!useAcp && !deps.allowMockWrite) {
-    return skipped('mock-backend-refused-live-write', {
+    return skipped(SKIP_REASON_MOCK_REFUSED_LIVE_WRITE, {
       candidateCount: candidateRules.length,
       currentRuleCount: currentRules.length,
     })
@@ -362,6 +383,9 @@ export async function runGatedNegativeMemoryApplyLive(
     currentRules,
     valTasks,
     backupDir,
+    // Critic-suppressed rules may leave the legacy block without a managed
+    // copy; gate-rejected ones may not (issue #90).
+    droppableRules: suppressedRules,
     ...(deps.epsilon !== undefined ? { epsilon: deps.epsilon } : {}),
     ...(deps.metric ? { metric: deps.metric } : {}),
   }

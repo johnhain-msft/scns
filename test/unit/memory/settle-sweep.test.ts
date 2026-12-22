@@ -7,7 +7,7 @@ import {
   type ExperienceStore,
 } from '../../../src/memory/experience-store.js'
 import type { SessionTranscript, HumanTurn } from '../../../src/memory/session-transcript.js'
-import { findUnsettledConversations } from '../../../src/memory/query-chain.js'
+import { findTerminalRows, findUnsettledConversations } from '../../../src/memory/query-chain.js'
 import { runSettleSweep } from '../../../src/memory/settle-sweep.js'
 import type { FollowupReading } from '../../../src/memory/followup-satisfaction.js'
 
@@ -538,6 +538,171 @@ describe('runSettleSweep — a refusal is durable across runs (#17)', () => {
     expect(rest.every((s) => s.followupSettled === maxReads)).toBe(true)
     const majorityOnNew = summaries.filter((s) => s.readsOnNewPairs > s.readsOnRetriedPairs)
     expect(majorityOnNew.length).toBeGreaterThanOrEqual(8)
+    store.close()
+  })
+})
+
+// ── COOPERATIVE YIELD — the sweep must never read as a hang ────────────────────────────────────────
+// Everything in the walk except the ACP read is synchronous (better-sqlite3 + transcript lookups),
+// and live runs usually spend ZERO reads (the budget is deferred by refusal back-off). Before the
+// per-conversation yield, a full-frontier walk was therefore ONE solid block of the broker's event
+// loop — measured live 2026-12-01→03 at ~188s dark per hourly run — and the external watchdog
+// (3×15s /api/health probes) kickstarted the broker mid-sweep at :17:56 every hour from 12-03 on,
+// so the sweep never completed again and the frontier only grew.
+
+describe('runSettleSweep — yields the event loop while walking the frontier', () => {
+  it('macrotasks scheduled before the sweep run BEFORE it finishes', async () => {
+    const store = openExperienceStore(':memory:')
+    const bySession: Record<string, readonly HumanTurn[]> = {}
+    for (let i = 0; i < 200; i++) {
+      const q = `how do i tune retrieval for corpus slice ${i}`
+      mk(store, `conv-${i}`, q)
+      bySession[`conv-${i}`] = [turn(0, q)] // single turn ⇒ nothing settles; the walk still visits
+    }
+
+    // A self-rescheduling immediate: it can only ever fire if the sweep yields a macrotask turn.
+    // A fully synchronous sweep resolves its promise in a microtask, which runs before ANY pending
+    // macrotask — so `ticks` stays 0 deterministically without the yield, timing plays no part.
+    let ticks = 0
+    let im: ReturnType<typeof setImmediate>
+    const tick = () => {
+      ticks++
+      im = setImmediate(tick)
+    }
+    im = setImmediate(tick)
+
+    const summary = await runSettleSweep({ store, transcript: mkTranscript(bySession) })
+    clearImmediate(im)
+
+    expect(summary.conversationsScanned).toBe(200)
+    expect(ticks).toBeGreaterThan(0)
+    store.close()
+  })
+})
+
+// ── Terminal marks (#147) — the frontier stops re-deriving permanent "no"s ────────────────────────
+// Measured live 2026-12-06: 5,702 of 5,821 rows unsettled across 5,198 conversations, 2,681 sweep
+// runs settled ZERO — the frontier counted rows the harvest can PROVE it will never label
+// (machine-origin rows the settle seam refuses unconditionally; undelivered briefings; aged
+// conversations whose transcript can no longer yield a next human turn) and re-derived the same
+// "no" every hour. Scope (John, 2026-12-06): bookkeeping for the HUMAN accept/waste harvest only —
+// no judgment of the memory, affect/valence annotations untouched, machine turns stay available to
+// any future machine-outcome producer (reasons are granular so each class can be unsealed alone).
+
+describe('terminal marks (#147) — provably-dead rows leave the sweep frontier', () => {
+  const age = (store: ExperienceStore, id: number) =>
+    store.db
+      .prepare(
+        `UPDATE retrieval_experience SET created_at = datetime('now','-8 days') WHERE id = ?`,
+      )
+      .run(id)
+
+  const reasonOf = (store: ExperienceStore, id: number): string | null =>
+    (
+      store.db.prepare(`SELECT reason FROM settle_terminal WHERE experience_id = ?`).get(id) as
+        { reason: string } | undefined
+    )?.reason ?? null
+
+  it('a machine-origin row never enters the frontier (the settle seam refuses it anyway)', () => {
+    const store = openExperienceStore(':memory:')
+    mk(store, 'conv-machine', 'You are worker-3 on team __fleet__; execute the brief verbatim')
+    mk(store, 'conv-human', 'how do i tune the retrieval cache')
+    expect(findUnsettledConversations(store)).toEqual(['conv-human'])
+    store.close()
+  })
+
+  it('an UNDELIVERED row is marked on the first walk and its conversation leaves the frontier', async () => {
+    const store = openExperienceStore(':memory:')
+    const q = 'how do i restart the scns broker safely'
+    const id = mk(store, 'conv-1', q, null) // NULL latency — the briefing never reached the human
+    const transcript = mkTranscript({ 'conv-1': [turn(0, q), turn(1, 'thanks, perfect')] })
+
+    const first = await runSettleSweep({ store, transcript })
+    expect(first.terminalMarked).toBe(1)
+    expect(first.chainSettled).toBe(0) // the delivery gate held — terminal is a mark, not a label
+    expect(reasonOf(store, id)).toBe('undelivered')
+    expect(outcomeOf(store, id)).toBeNull()
+
+    const second = await runSettleSweep({ store, transcript })
+    expect(second.conversationsScanned).toBe(0)
+    store.close()
+  })
+
+  it('turn-dependent verdicts respect the age grace: a fresh last-turn query stays in the frontier', async () => {
+    const store = openExperienceStore(':memory:')
+    const q = 'how do i tune the semantic edge threshold'
+    const id = mk(store, 'conv-1', q)
+    const transcript = mkTranscript({ 'conv-1': [turn(0, q)] }) // query IS the final turn
+
+    const fresh = await runSettleSweep({ store, transcript })
+    expect(fresh.terminalMarked).toBe(0) // the conversation may still grow a next turn
+    expect(findUnsettledConversations(store)).toEqual(['conv-1'])
+
+    age(store, id)
+    const later = await runSettleSweep({ store, transcript })
+    expect(later.terminalMarked).toBe(1)
+    expect(reasonOf(store, id)).toBe('no-next-turn')
+    expect(findUnsettledConversations(store)).toEqual([])
+    store.close()
+  })
+
+  it('an aged conversation the transcript oracle has no record of is no-transcript', async () => {
+    const store = openExperienceStore(':memory:')
+    const id = mk(store, 'conv-elsewhere', 'how do i configure the scheduler window')
+    age(store, id)
+    const first = await runSettleSweep({ store, transcript: mkTranscript({}) })
+    expect(first.terminalMarked).toBe(1)
+    expect(reasonOf(store, id)).toBe('no-transcript')
+    store.close()
+  })
+
+  it('an aged delivered prompt absent from its transcript is not-in-transcript', async () => {
+    const store = openExperienceStore(':memory:')
+    const id = mk(store, 'conv-1', 'how do i configure the scheduler window')
+    age(store, id)
+    const transcript = mkTranscript({
+      'conv-1': [turn(0, 'a wholly unrelated question'), turn(1, 'and another one')],
+    })
+    const first = await runSettleSweep({ store, transcript })
+    expect(first.terminalMarked).toBe(1)
+    expect(reasonOf(store, id)).toBe('not-in-transcript')
+    store.close()
+  })
+
+  it('a row with an outstanding gate question is NEVER terminal — an answer is in flight', async () => {
+    const store = openExperienceStore(':memory:')
+    const id = mk(store, 'conv-1', 'how do i configure the scheduler window')
+    age(store, id)
+    store.db
+      .prepare(`UPDATE retrieval_experience SET gate_question = 'which scheduler?' WHERE id = ?`)
+      .run(id)
+    const first = await runSettleSweep({ store, transcript: mkTranscript({}) })
+    expect(first.terminalMarked).toBe(0)
+    expect(findUnsettledConversations(store)).toEqual(['conv-1'])
+    store.close()
+  })
+
+  it('NEGATIVE CONTROL: no oracle ⇒ no verdicts — a "never" without ground truth is contamination', () => {
+    const store = openExperienceStore(':memory:')
+    const id = mk(store, 'conv-1', 'how do i configure the scheduler window', null)
+    age(store, id)
+    const fallback = mkTranscript({}, 'fallback')
+    expect(findTerminalRows(store, { conversationId: 'conv-1', transcript: fallback })).toEqual([])
+    store.close()
+  })
+
+  it('a labellable pair is settled, not marked — candidates and terminal never overlap', async () => {
+    const store = openExperienceStore(':memory:')
+    const q = 'how do i restart the scns broker safely'
+    const id = mk(store, 'conv-1', q)
+    age(store, id)
+    const transcript = mkTranscript({
+      'conv-1': [turn(0, q), turn(1, 'how do i restart the scns broker without losing state')],
+    })
+    const summary = await runSettleSweep({ store, transcript })
+    expect(summary.chainSettled).toBe(1)
+    expect(summary.terminalMarked).toBe(0)
+    expect(reasonOf(store, id)).toBeNull()
     store.close()
   })
 })

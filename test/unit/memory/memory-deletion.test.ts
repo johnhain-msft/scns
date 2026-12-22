@@ -2,7 +2,7 @@
  * Shared memory-deletion primitive (#71) — the ONE operation that removes or revises a
  * canonical vault record and reconciles every active representation of it: the source
  * Markdown, the searchable index (vault_files / chunks / chunks_fts / memory_edges /
- * chunk_embeddings), and the managed `.github/copilot-instructions.md` block.
+ * chunk_embeddings), and the managed instructions-file block.
  *
  * Deleting one representation is not deletion — these tests pin all of them, plus the
  * refusals (path escape, identity mismatch, stale plan) and the recovery/partial-failure
@@ -65,7 +65,7 @@ ${body ?? rule}
   }
 
   function instructionsPath(): string {
-    return join(projectRoot, '.github', 'copilot-instructions.md')
+    return join(projectRoot, '.github', 'instructions', 'scns-learned.instructions.md')
   }
 
   function writeInstructions(
@@ -78,7 +78,7 @@ ${body ?? rule}
         : `${BLOCK_START}\n## Things to AVOID (learned from experience)\n\n${rules
             .map((r) => `- ${r}`)
             .join('\n')}\n${BLOCK_END}`
-    mkdirSync(join(projectRoot, '.github'), { recursive: true })
+    mkdirSync(join(projectRoot, '.github', 'instructions'), { recursive: true })
     writeFileSync(instructionsPath(), `${preamble}${block}\n\nTrailing user prose.\n`, 'utf-8')
   }
 
@@ -294,6 +294,38 @@ ${body ?? rule}
     expect(instructions).toContain('Trailing user prose.')
     expect(result.managedBlock.status).toBe('ok')
     expect(result.managedBlock.rulesRemoved).toBe(1)
+  })
+
+  it('also strips the deleted bullet from the LEGACY instructions file mid-migration (issue #66)', () => {
+    const gone = seedNegative('m1', 'Wait for the other session before merging')
+    seedNegative('m2', 'Verify output content, not just HTTP status codes')
+    indexVaultSync(db, vault)
+    writeInstructions(['Wait for the other session before merging'])
+    // Legacy tracked file still carries the pre-migration projection of BOTH rules.
+    const legacyPath = join(projectRoot, '.github', 'copilot-instructions.md')
+    writeFileSync(
+      legacyPath,
+      `${BLOCK_START}\n## Things to AVOID (learned from experience)\n\n- Wait for the other session before merging\n- Verify output content, not just HTTP status codes\n${BLOCK_END}\n`,
+      'utf-8',
+    )
+
+    const plan = previewMemoryDeletion({
+      vault,
+      db,
+      identity: identity(),
+      targets: [{ path: gone }],
+      mode: 'retire',
+    })
+    const result = applyMemoryDeletion({ vault, db, identity: identity(), plan })
+    expect(result.applied).toBe(true)
+
+    // Deleted rule is gone from BOTH projections; the other rule survives in the legacy file.
+    expect(readFileSync(instructionsPath(), 'utf-8')).not.toContain(
+      'Wait for the other session before merging',
+    )
+    const legacy = readFileSync(legacyPath, 'utf-8')
+    expect(legacy).not.toContain('Wait for the other session before merging')
+    expect(legacy).toContain('Verify output content, not just HTTP status codes')
   })
 
   it('does not resurrect a removed memory on the next index pass', () => {
