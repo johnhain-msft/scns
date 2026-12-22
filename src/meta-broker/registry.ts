@@ -374,6 +374,7 @@ export function getGlobalTargets(db: Database.Database): GlobalTargets | null {
 }
 
 export function getProject(db: Database.Database, projectId: string): ProjectRow | null {
+  if (projectId === GLOBAL_BROKER_ID) return null
   const row = db.prepare('SELECT * FROM projects WHERE project_id = ?').get(projectId) as
     RawRow | undefined
   return row ? rowToProject(row) : null
@@ -419,6 +420,7 @@ export function listProjects(db: Database.Database): ReadonlyArray<ProjectRow> {
 }
 
 export function removeProject(db: Database.Database, projectId: string): boolean {
+  if (projectId === GLOBAL_BROKER_ID) return false
   return db.prepare('DELETE FROM projects WHERE project_id = ?').run(projectId).changes > 0
 }
 
@@ -445,6 +447,7 @@ export function removeProject(db: Database.Database, projectId: string): boolean
  * @returns true when a row was actually reset.
  */
 export function resetProject(db: Database.Database, projectId: string): boolean {
+  if (projectId === GLOBAL_BROKER_ID) return false
   return (
     db
       .prepare(
@@ -485,6 +488,7 @@ export function resetProject(db: Database.Database, projectId: string): boolean 
  * @returns true when this call performed the wake.
  */
 export function wakeIdleProject(db: Database.Database, projectId: string): boolean {
+  if (projectId === GLOBAL_BROKER_ID) return false
   return (
     db
       .prepare(
@@ -495,6 +499,47 @@ export function wakeIdleProject(db: Database.Database, projectId: string): boole
          last_error = NULL,
          updated_at = datetime('now')
        WHERE project_id = ? AND status = 'stopped' AND stopped_reason = 'idle'`,
+      )
+      .run(projectId).changes > 0
+  )
+}
+
+/**
+ * Operator stop, requested through the registry.
+ *
+ * The supervisor has no HTTP listener, so the registry is the only control
+ * channel an operator (or the meta-dashboard) has. Before this existed the
+ * only way to stop a child was to hand-edit the row AND kill the pid — and the
+ * supervisor's exit handler then wrote `failing` over the edit and respawned
+ * it within a tick (see `supervisor-deliberate-stop.test.ts`). There was, in
+ * practice, no way to stop a child broker.
+ *
+ * This flips the row to `stopped`/`operator` but DELIBERATELY KEEPS
+ * `bound_port`, `child_pid` and `instance_id`: a `stopped` row that still has
+ * a bound port is the planner's cue (`stop-operator` in `supervisor-tick.ts`)
+ * to perform the stop itself, through the same verified SIGTERM→SIGKILL path
+ * the idle reaper uses, and to clear the identity only once the process is
+ * provably gone. Until then the row reads as "stop requested".
+ *
+ * Accepts every non-terminal state plus `failed` (an operator may pin down a
+ * project the retry backoff would otherwise keep respawning) and an
+ * idle-reaped `stopped` row (so demand can no longer wake it). An existing
+ * operator stop is a no-op — idempotent and race-free like `wakeIdleProject`.
+ *
+ * @returns true when this call recorded the request.
+ */
+export function requestOperatorStop(db: Database.Database, projectId: string): boolean {
+  if (projectId === GLOBAL_BROKER_ID) return false
+  return (
+    db
+      .prepare(
+        `UPDATE projects SET
+           status = 'stopped',
+           stopped_reason = 'operator',
+           updated_at = datetime('now')
+         WHERE project_id = ?
+           AND (status IN ('registered','starting','running','failing','failed')
+                OR (status = 'stopped' AND stopped_reason = 'idle'))`,
       )
       .run(projectId).changes > 0
   )

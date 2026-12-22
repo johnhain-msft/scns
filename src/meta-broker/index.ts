@@ -13,6 +13,7 @@ export {
   resetHealthFailures,
   resetProject,
   wakeIdleProject,
+  requestOperatorStop,
   recordProjectResolved,
   setGlobalTargets,
   getGlobalTargets,

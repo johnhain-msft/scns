@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>SCNS Broker Mesh</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <h1>SCNS Broker Mesh</h1>
+    <span id="live-dot" class="live-dot is-connecting" role="status" aria-live="polite" title="connecting">
+      <span class="sr-only">connecting</span>
+    </span>
+    <span id="updated" class="muted small"></span>
+  </div>
+  <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+    <button type="button" class="tab-btn" role="tab" data-tab="overview" aria-selected="true">Overview</button>
+    <button type="button" class="tab-btn" role="tab" data-tab="brokers" aria-selected="false">Brokers <span class="count" data-count="brokers"></span></button>
+    <button type="button" class="tab-btn" role="tab" data-tab="sessions" aria-selected="false">Sessions <span class="count" data-count="sessions"></span></button>
+    <button type="button" class="tab-btn" role="tab" data-tab="messages" aria-selected="false">Messages <span class="count" data-count="messages"></span></button>
+    <button type="button" class="tab-btn" role="tab" data-tab="activity" aria-selected="false">Activity <span class="count" data-count="activity"></span></button>
+  </nav>
+  <div class="topbar-actions">
+    <button type="button" id="btn-refresh" class="btn">Refresh</button>
+    <button type="button" id="btn-register" class="btn btn-primary">Register project…</button>
+  </div>
+</header>
+
+<div id="warnings" class="warnings" role="alert" hidden></div>
+
+<main id="main">
+  <section id="tab-overview" class="tab" role="tabpanel" aria-label="Overview">
+    <div id="kpis" class="kpis" aria-label="Key figures"></div>
+
+    <section class="panel">
+      <header class="panel-head">
+        <h2>Topology</h2>
+        <span class="muted small">Click a broker to inspect it. Arcs are messages between its sessions.</span>
+      </header>
+      <div id="topology" class="topology" role="img" aria-label="Broker topology"></div>
+      <ul id="legend" class="legend" aria-label="Legend"></ul>
+    </section>
+
+    <div class="two-col">
+      <section class="panel">
+        <header class="panel-head"><h2>Needs attention</h2></header>
+        <ul id="attention" class="plain-list"></ul>
+      </section>
+      <section class="panel">
+        <header class="panel-head"><h2>Latest messages</h2><button type="button" class="link-btn" data-goto="messages">All messages →</button></header>
+        <ol id="overview-messages" class="feed"></ol>
+      </section>
+    </div>
+  </section>
+
+  <section id="tab-brokers" class="tab" role="tabpanel" aria-label="Brokers" hidden>
+    <div class="filter-row">
+      <label>State
+        <select id="f-broker-state">
+          <option value="">all</option>
+          <option value="running">running</option>
+          <option value="starting">starting</option>
+          <option value="failing">failing</option>
+          <option value="failed">failed</option>
+          <option value="unreachable">unreachable</option>
+          <option value="stop-requested">stop requested</option>
+          <option value="stopped-idle">stopped (idle)</option>
+          <option value="stopped-operator">stopped (operator)</option>
+          <option value="registered">registered</option>
+        </select>
+      </label>
+      <label class="grow">Search <input id="f-broker-q" type="search" placeholder="project id, path, port…"></label>
+    </div>
+    <div id="brokers" class="cards"></div>
+  </section>
+
+  <section id="tab-sessions" class="tab" role="tabpanel" aria-label="Sessions" hidden>
+    <div class="filter-row">
+      <label>Broker <select id="f-session-broker"><option value="">all</option></select></label>
+      <label>Status <select id="f-session-status"><option value="">all</option></select></label>
+      <label class="grow">Search <input id="f-session-q" type="search" placeholder="id, purpose, directory…"></label>
+      <label class="check"><input id="f-show-operator" type="checkbox"> show operator console</label>
+    </div>
+    <div class="table-wrap">
+      <table class="table" id="sessions-table">
+        <thead>
+          <tr><th scope="col">Session</th><th scope="col">Broker</th><th scope="col">Status</th><th scope="col">Purpose</th><th scope="col">Working dir</th><th scope="col">Heartbeat</th><th scope="col">Team</th><th scope="col"><span class="sr-only">Actions</span></th></tr>
+        </thead>
+        <tbody id="sessions-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-messages" class="tab" role="tabpanel" aria-label="Messages" hidden>
+    <section class="panel compose" aria-label="Send a message as the operator">
+      <header class="panel-head"><h2>Send as operator</h2><span class="muted small">Delivered through the selected broker as the <code>meta-dashboard-operator</code> participant.</span></header>
+      <form id="compose" class="compose-form">
+        <label>Broker <select id="c-broker" required></select></label>
+        <label>To <select id="c-recipient"><option value="">everyone (broadcast)</option></select></label>
+        <label class="grow">Message <textarea id="c-content" rows="2" required placeholder="Coordinate: e.g. “pause edits to src/broker until the QA pass finishes”"></textarea></label>
+        <button type="submit" class="btn btn-primary">Send</button>
+      </form>
+    </section>
+    <div class="filter-row">
+      <label>Broker <select id="f-msg-broker"><option value="">all</option></select></label>
+      <label>Session <select id="f-msg-session"><option value="">any</option></select></label>
+      <label class="grow">Search <input id="f-msg-q" type="search" placeholder="content, sender, receiver…"></label>
+    </div>
+    <ol id="messages" class="feed"></ol>
+  </section>
+
+  <section id="tab-activity" class="tab" role="tabpanel" aria-label="Activity" hidden>
+    <ol id="activity" class="feed activity"></ol>
+  </section>
+</main>
+
+<aside id="drawer" class="drawer" aria-label="Details" hidden>
+  <header class="drawer-head"><h2 id="drawer-title">Details</h2><button type="button" id="drawer-close" class="icon-btn" aria-label="Close details">×</button></header>
+  <div id="drawer-body" class="drawer-body"></div>
+</aside>
+
+<dialog id="dlg-register" class="dialog">
+  <form method="dialog" id="register-form">
+    <h2>Register a project</h2>
+    <p class="muted small">The meta-broker spawns a dedicated child broker for this directory on its next tick. Start a new Copilot session in that directory afterwards — routing is resolved once at session start.</p>
+    <label>Absolute path <input id="r-path" type="text" required placeholder="C:\repos\my-repo" spellcheck="false"></label>
+    <div class="row">
+      <label>Port (optional) <input id="r-port" type="number" min="1" max="65535" placeholder="pool"></label>
+      <label>Autonomy (optional) <input id="r-autonomy" type="number" min="0" max="3" placeholder="0"></label>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="btn" value="cancel" data-close>Cancel</button>
+      <button type="submit" class="btn btn-primary">Register</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-confirm" class="dialog">
+  <form method="dialog">
+    <h2 id="confirm-title">Confirm</h2>
+    <p id="confirm-text"></p>
+    <div class="dialog-actions">
+      <button type="button" class="btn" data-close>Cancel</button>
+      <button type="submit" id="confirm-ok" class="btn btn-danger">Confirm</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

@@ -13,6 +13,9 @@
  *   - stop-idle — healthy child that nothing has talked to for the idle
  *               timeout; stopped and parked as `stopped`/`idle` until a
  *               session asks for it again
+ *   - stop-operator — an operator recorded `stopped`/`operator` on a row that
+ *               still has a bound port (`requestOperatorStop`); the child is
+ *               stopped through the verified path and the identity cleared
  *
  * Keeping this pure makes the orchestrator trivially testable. Side effects
  * (process.fork, HTTP requests, signal handling) live entirely in
@@ -38,6 +41,16 @@ export type TickAction =
       readonly reason: string
       /** How long the child had gone without a request, per the last probe. */
       readonly idleMs: number
+    }
+  | {
+      /**
+       * An operator recorded `stopped`/`operator` on a row that still carries a
+       * bound port (`requestOperatorStop`). The process is still ours to stop.
+       */
+      readonly kind: 'stop-operator'
+      readonly projectId: string
+      readonly boundPort: number
+      readonly reason: string
     }
 
 export interface TickPlan {
@@ -300,8 +313,26 @@ function planForProject(proj: ProjectRow, input: PlanTickInput): TickAction | nu
       return { kind: 'spawn', projectId: proj.projectId, projectRoot: proj.projectRoot }
     }
 
-    case 'stopped':
-      // Terminal — skip. True for BOTH kinds of stop, and deliberately so:
+    case 'stopped': {
+      // An operator stop that still carries a bound port is a REQUEST, not a
+      // record: `requestOperatorStop` writes the intent and leaves the runtime
+      // identity in place precisely so this loop can find and stop the
+      // process through the verified path, then clear the identity. Paced by
+      // the same cooldown as a refused reap — a stop that cannot be verified
+      // must not escalate on every tick.
+      if (proj.stoppedReason === 'operator' && proj.boundPort !== null) {
+        const lastAttempt = input.lastReapAttemptByProject?.get(proj.projectId)
+        const cooldownMs = input.policy.reapCooldownMs ?? DEFAULT_REAP_COOLDOWN_MS
+        if (lastAttempt !== undefined && input.nowMs - lastAttempt < cooldownMs) return null
+        return {
+          kind: 'stop-operator',
+          projectId: proj.projectId,
+          boundPort: proj.boundPort,
+          reason: 'operator requested stop (registry row stopped/operator with a bound port)',
+        }
+      }
+      // Otherwise terminal — skip. True for BOTH kinds of stop, and
+      // deliberately so:
       //  - `stopped_reason = 'operator'` (or NULL) stays down until
       //    `meta-broker reset`.
       //  - `stopped_reason = 'idle'` stays down until DEMAND wakes it. The
@@ -309,6 +340,7 @@ function planForProject(proj: ProjectRow, input: PlanTickInput): TickAction | nu
       //    (`wakeIdleProject`), never a timer here — a reaped child that
       //    respawned on its own would make the whole feature pointless.
       return null
+    }
   }
 }
 

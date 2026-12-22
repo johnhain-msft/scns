@@ -169,6 +169,18 @@ See [docs/copilot-integration.md](copilot-integration.md) for full documentation
 
 ---
 
+## src/meta-dashboard/ — Broker-Mesh Dashboard
+
+One loopback page over the global broker, the meta-broker supervisor and every child broker: sessions, teams, the messages between sessions, and operator controls. Served by `scns meta-dashboard serve` and embedded in the GitHub Copilot app by the `.github/extensions/scns-broker-canvas/` canvas.
+
+**Key files:** `aggregator.ts` (registry read + per-broker HTTP fan-out → `MetaOverview`; pure `build*`/`derive*` functions), `broker-client.ts` (one REST client shape for global and child brokers; reads carry the supervisor's `x-scns-meta-probe` header so polling is not demand), `registry-actions.ts` (wake / reset / stop / register / remove as guarded registry writes), `operator.ts` (the `meta-dashboard-operator` identity + send), `activity.ts` (feed derived by diffing snapshots), `server.ts` (node:http: static UI, JSON API, SSE, CSP, host/origin guards), `ui/` (three static files, no build step)
+
+**Key exports:** `startMetaDashboardServer()`, `collectOverview()`, `resolveBrokerToken()`, `requestOperatorStop` (in `meta-broker/registry.ts`)
+
+**Architecture:** The registry is the control channel — the supervisor has no HTTP listener, so every management action is a registry write its next tick executes. `stop` is the new `stop-operator` supervisor action: the row flips to `stopped`/`operator` with its runtime identity intact, the planner sees "stopped/operator with a bound port", and the supervisor stops the child through the verified SIGTERM→SIGKILL path before clearing the identity. The broker token stays in the server; the browser never sees it. See `docs/meta-dashboard.md`.
+
+---
+
 ## src/observe/ — Observation Layer
 
 See [docs/observer-plugins.md](observer-plugins.md) for full documentation.
