@@ -253,6 +253,24 @@ const DEFAULT_TASKS = [
     cron_expression: '30 */6 * * *',
     enabled: true,
   },
+  {
+    id: 'meta-graph-refresh',
+    name: 'Meta Graph Refresh',
+    description:
+      'Rebuild the meta coordination graph (meta_nodes/meta_edges in meta-broker.db): registry-derived structure rebuilt cheaply, digest content pulled from children (GET-only HTTP when running, read-only vault file when stopped). Reads, never decides — writes only the two graph tables, which no child reads and the supervisor ignores. Only acts when SCNS_META_GRAPH=1 registers the handler, else the scheduler silently skips the task.',
+    category: 'cron',
+    cron_expression: '*/30 * * * *',
+    enabled: true,
+  },
+  {
+    id: 'affect-session-reaper',
+    name: 'Affect Session Reaper',
+    description:
+      'Fold idle, never-folded sessions into the repository mood. Interactive session-ends are not reliably delivered (the host tears the extension down before the hook flushes), so this sweep closes the gap: a session whose affect row has been idle >30 min with no recent heartbeat is folded exactly once, at its own last-activity time, via the same marker-guarded path the session-end handler uses. Only acts when the affect service is live (SCNS_AFFECT=1), else the handler reports skipped.',
+    category: 'cron',
+    cron_expression: '*/10 * * * *',
+    enabled: true,
+  },
 ] as const
 
 // ── Repository Functions ─────────────────────────────────────
@@ -284,8 +302,7 @@ export function findAllTasks(db: Database.Database): ReadonlyArray<ScheduledTask
 
 export function findTaskById(db: Database.Database, id: string): ScheduledTask | null {
   const row = db.prepare('SELECT * FROM scheduled_tasks WHERE id = ?').get(id) as
-    | ScheduledTaskRow
-    | undefined
+    ScheduledTaskRow | undefined
   return row ? rowToTask(row) : null
 }
 

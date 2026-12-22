@@ -4,7 +4,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, utimesSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { openMemoryDb, closeMemoryDb } from '../../../src/memory/db.js'
@@ -75,13 +75,47 @@ describe('Memory pipeline integration', () => {
     vault.write('MEMORY.md', 'The project uses Express 4 for the HTTP server.')
     indexVaultSync(db, vault)
 
-    // Update content
+    // Update content. The indexer shortlists candidates by mtime (the
+    // content-hash only gates files already shortlisted), so a second write
+    // landing in the same mtime granule is invisible to it — that product gap
+    // is issue #52 and has flaked this test on CI for months. This test is
+    // about re-indexing an updated file, not about granule collisions, so
+    // force the update into a fresh granule deterministically.
     vault.write('MEMORY.md', 'The project uses Express 5 for the HTTP server.')
+    const bumped = new Date(Date.now() + 2000)
+    utimesSync(join(rootDir, 'MEMORY.md'), bumped, bumped)
     indexVaultSync(db, vault)
 
     const results = keywordOnlySearch(db, 'Express')
     expect(results.length).toBeGreaterThan(0)
     // Should find the updated version
+    expect(results[0]!.content).toContain('Express 5')
+  })
+
+  it('re-indexes an update that lands in the same mtime granule (#52)', () => {
+    // The race from #52: a second write whose mtime equals the one already
+    // indexed (same-length content, same filesystem timestamp granule), so
+    // the mtime shortlist alone would never see the update. Simulate the
+    // granule collision by pinning BOTH writes to one shared timestamp. The
+    // timestamp sits minutes in the future so the first write stays inside
+    // the indexer's racy window even if a loaded CI runner stalls this test
+    // between the write and the index pass — with a PAST pinned mtime, a
+    // >2s stall makes the first pass persist an exact (unsmudged) mtime and
+    // the test would then exercise nothing. A real same-granule second write
+    // can never carry an mtime older than the pass that indexed its
+    // predecessor, so the future pin loses no realism.
+    const sharedMtime = new Date(Date.now() + 5 * 60_000)
+    const filePath = join(rootDir, 'MEMORY.md')
+    vault.write('MEMORY.md', 'The project uses Express 4 for the HTTP server.')
+    utimesSync(filePath, sharedMtime, sharedMtime)
+    indexVaultSync(db, vault)
+
+    vault.write('MEMORY.md', 'The project uses Express 5 for the HTTP server.')
+    utimesSync(filePath, sharedMtime, sharedMtime)
+    indexVaultSync(db, vault)
+
+    const results = keywordOnlySearch(db, 'Express')
+    expect(results.length).toBeGreaterThan(0)
     expect(results[0]!.content).toContain('Express 5')
   })
 

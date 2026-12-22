@@ -12,14 +12,19 @@
  * system; tests exercise every branch on any host. Output is ASCII-only so
  * cmd.exe renders it faithfully.
  */
+import { execFile } from 'node:child_process'
 import { existsSync as fsExistsSync, readdirSync, readFileSync as fsReadFileSync } from 'node:fs'
 import { writeFileSync, rmSync, mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir as osHomedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
 import { resolveScnsHome } from '../shared/scns-home.js'
+import { resolveDeepestRootIndex } from '../shared/paths.js'
+import { deriveSelfIssueRepoFromGit } from '../brain/self-issue-source.js'
+import { GLOBAL_BROKER_ID } from '../meta-broker/registry.js'
 import {
   isProcessAlive,
   readLiveBrokerPid,
@@ -32,33 +37,44 @@ import {
   describeSupervision,
 } from '../broker/services/supervision.js'
 import { getServicePaths } from './service-generators.js'
-import { countRegisteredProjects, metaBrokerPidfilePath } from './meta-supervision.js'
+import {
+  countRegisteredProjects,
+  metaBrokerPidfilePath,
+  readRegistryTargets,
+  type RegistryTargetRow,
+} from './meta-supervision.js'
 import {
   UNATTENDED_EFFECTS,
   UNATTENDED_FEATURES,
   UNATTENDED_MASTER_ENV,
   isUnattendedEnabled,
   unattendedEnvVar,
+  type UnattendedFeature,
 } from '../shared/unattended.js'
 
 export type CheckStatus = 'pass' | 'fail' | 'warn' | 'info'
 
+/** #58 — how the authenticated `gh` account relates to a target repo. */
+export type RepoOwnership = 'owned' | 'not-owned' | 'unverifiable'
+
 /**
  * Node majors SCNS actually runs on.
  *
- * This is a floor AND a ceiling, and the ceiling is not cosmetic: it tracks the
- * `better-sqlite3` prebuild matrix, because a contributor without a C++
- * toolchain cannot build the native module from source. For win32-x64 the
- * `~12.9` line ships NODE_MODULE_VERSION 115 (Node 20), 127 (22), 131 (23),
- * 137 (24) and 141 (25).
+ * This is a floor AND a ceiling. The floor tracks `better-sqlite3@~13`, whose
+ * `engines` requires Node >= 22 (and Node 20 is EOL since 2026-04 anyway). The
+ * ceiling is the newest major CI exercises: since the `~13` line better-sqlite3
+ * is an N-API addon with prebuilds bundled in the npm tarball, any newer major
+ * would almost certainly *load*, but a major no CI job runs is a claim nothing
+ * checks — so it stays unlisted until the matrix grows to cover it.
  *
- * Node 21 (ABI 120) is deliberately absent: it falls *inside* 20..25 but has no
- * prebuild, which is why this is an explicit list of majors rather than a plain
- * `>=20 <26` range. The previous check was `major >= 20` — a floor with no
- * ceiling — so it passed Node 24 while the very next check failed with an ABI
- * mismatch, blessing the cause of the failure it then reported.
+ * This is an explicit list of majors rather than a `>=22 <27` range because
+ * odd-numbered non-LTS majors (and brand-new ones) join only once CI tests
+ * them. The historical bug this guards against: the check was once
+ * `major >= 20` — a floor with no ceiling — so it blessed a Node that the
+ * (then ABI-specific) native module could not run on, green-lighting the cause
+ * of the failure the very next check reported.
  */
-export const SUPPORTED_NODE_MAJORS = [20, 22, 23, 24, 25] as const
+export const SUPPORTED_NODE_MAJORS = [22, 23, 24, 25, 26] as const
 
 /**
  * The same fact as a semver range, for `package.json#engines`. Derived rather
@@ -111,6 +127,12 @@ export interface DoctorDeps {
   readonly countRegisteredProjects?: (metaDbPath: string) => number | null
   /** #61 — pid recorded in a runtime pidfile whose process is alive, or null. */
   readonly readLivePid?: (pidfilePath: string) => number | null
+  /** #58 — GitHub `owner/name` of a directory's origin remote, or null. */
+  readonly getOriginRepoSlug?: (dir: string) => Promise<string | null>
+  /** #58 — whether the authenticated gh account owns (is admin on) `slug`. */
+  readonly probeRepoOwnership?: (slug: string) => Promise<RepoOwnership>
+  /** #63 — the registry's declared target graph; null when unreadable. */
+  readonly readRegistryTargets?: (metaDbPath: string) => ReadonlyArray<RegistryTargetRow> | null
 }
 
 function defaultListDir(path: string): ReadonlyArray<string> {
@@ -159,6 +181,28 @@ function createRequireForDoctor(): NodeRequire {
   return createRequire(import.meta.url)
 }
 
+const execFileAsync = promisify(execFile)
+
+/**
+ * #58 — default ownership probe: `gh repo view` reports the viewer's
+ * permission on the repo; only ADMIN counts as ownership. Any failure
+ * (gh missing, unauthenticated, repo unreachable) is `unverifiable`,
+ * which the target check treats as a FAIL — consent to write somewhere
+ * must be verifiable, not assumed.
+ */
+async function defaultProbeRepoOwnership(slug: string): Promise<RepoOwnership> {
+  try {
+    const { stdout } = await execFileAsync(
+      'gh',
+      ['repo', 'view', slug, '--json', 'viewerPermission', '-q', '.viewerPermission'],
+      { windowsHide: true },
+    )
+    return stdout.trim() === 'ADMIN' ? 'owned' : 'not-owned'
+  } catch {
+    return 'unverifiable'
+  }
+}
+
 async function defaultHttpGet(url: string, headers?: Record<string, string>): Promise<HttpResult> {
   const res = await fetch(url, {
     ...(headers ? { headers } : {}),
@@ -190,6 +234,9 @@ export function defaultDoctorDeps(): DoctorDeps {
     httpGet: defaultHttpGet,
     countRegisteredProjects,
     readLivePid: (p: string) => readLiveBrokerPid(p),
+    getOriginRepoSlug: (dir: string) => deriveSelfIssueRepoFromGit(dir),
+    probeRepoOwnership: defaultProbeRepoOwnership,
+    readRegistryTargets,
   }
 }
 
@@ -216,8 +263,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
               ? `${deps.nodeVersion} is below the required Node ${floor}`
               : `${deps.nodeVersion} is not a supported Node major (supported: ${readableMajors})`,
           hint:
-            `SCNS runs on Node ${readableMajors} — the majors better-sqlite3 ships ` +
-            'prebuilt binaries for, and building it from source needs a C++ toolchain. ' +
+            `SCNS runs on Node ${readableMajors} — the majors its CI actually tests. ` +
             `Switch with a version manager (e.g. \`nvm use ${Math.max(...supportedMajors)}\`), ` +
             'then re-run `npm ci && npm run build`.',
         },
@@ -244,11 +290,14 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   // 3. Native modules
   const native = deps.loadNativeModules()
   // An ABI mismatch describes the interpreter running `scns doctor`, not the
-  // install. SCNS pins Node 20 for better-sqlite3 while the Copilot CLI requires
-  // Node >= 24, so doctor normally runs under a different Node than the stack
-  // does, and reporting that as a FAIL told alpha testers a healthy machine was
-  // broken. `broker-reachable` is the authority on the RUNNING stack: a stack
-  // that genuinely cannot load the binary cannot serve, and fails there.
+  // install. Historically SCNS pinned one Node major for better-sqlite3 while
+  // the Copilot CLI required another, so doctor often ran under a different
+  // Node than the stack, and reporting that as a FAIL told alpha testers a
+  // healthy machine was broken. better-sqlite3 13 (N-API) makes a mismatch
+  // rare — a leftover v12-era binary is the remaining way to hit it — but the
+  // principle stands: `broker-reachable` is the authority on the RUNNING
+  // stack; a stack that genuinely cannot load the binary cannot serve, and
+  // fails there.
   const abiMismatch = !native.ok && /NODE_MODULE_VERSION/.test(native.detail)
   add(
     native.ok
@@ -259,7 +308,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
           detail: native.detail,
           hint: abiMismatch
             ? `this is the ABI of the Node running \`scns doctor\` (${deps.nodeVersion}), ` +
-              "not necessarily the one running the stack — see `broker-reachable` for " +
+              'not necessarily the one running the stack — see `broker-reachable` for ' +
               'whether the live broker loads it. To clear this locally, run doctor under ' +
               'the pinned Node, or install the prebuild for THIS Node: ' +
               '`cd node_modules/better-sqlite3 && node ../prebuild-install/bin.js ' +
@@ -423,7 +472,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
           detail: `cwd does NOT route to a child broker (${body?.reason ?? `HTTP ${resolve.status}`}) — sessions here use the GLOBAL brain`,
           hint:
             '`scns meta-broker register <this repo root>` + ensure the supervisor is ' +
-            'running; with SCNS_REQUIRE_PROJECT_BROKER=1 stores will be refused until then',
+            'running; writes from this directory to the global brain are refused until then',
         })
       }
     } catch (err) {
@@ -466,14 +515,15 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
     })
   }
 
-  // 11. Strict-mode flag
-  const strict = deps.env['SCNS_REQUIRE_PROJECT_BROKER'] === '1'
+  // 11. Strict-mode flag — DEFAULT ON since the global-write-fallback fix;
+  // =0 restores the legacy client behavior (the server still refuses).
+  const strictOptOut = deps.env['SCNS_REQUIRE_PROJECT_BROKER'] === '0'
   add({
     id: 'strict-mode',
-    status: 'info',
-    detail: strict
-      ? 'SCNS_REQUIRE_PROJECT_BROKER=1 — ON (stores refused on the global brain)'
-      : 'SCNS_REQUIRE_PROJECT_BROKER — OFF (stores allowed anywhere; work machine should set =1)',
+    status: strictOptOut ? 'warn' : 'info',
+    detail: strictOptOut
+      ? 'SCNS_REQUIRE_PROJECT_BROKER=0 — client strict routing OPTED OUT (server-side write guard still refuses foreign-cwd writes)'
+      : 'strict routing ON by default — writes from unregistered directories to the global brain are refused',
   })
 
   // 12. Unattended actions (#53 AC4) — anything that reaches outside this
@@ -501,7 +551,166 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
         },
   )
 
-  // 13. Supervision root (#61) — DURABILITY, not current health.
+  // 13. Unattended target repos (#58, graph rules from #63) — the check
+  // above answers "is anything allowed to act?"; this one answers "and at
+  // WHAT repo?". An enabled writer with no resolvable target, or a target
+  // the authenticated account does not own, is a misdirected daemon: it
+  // would push branches or file issues on somebody else's repository — most
+  // likely the public upstream this install was cloned from. That is a
+  // FAIL, not a warning, and it fails CLOSED when ownership cannot be
+  // verified. #63 adds the registry's declared target graph: the reserved
+  // `global` row now supplies the singleton's target when env does not
+  // (env > registry > refuse), a write target equal to the declared
+  // upstream FAILS even when owned (the maintainer owns the public
+  // upstream, so ownership alone would bless daemons writing to it), and
+  // an origin remote that disagrees with the declared write target WARNS.
+  const githubWritingFeatures: readonly UnattendedFeature[] = [
+    'gate-pass-publisher',
+    'north-star-nudge',
+    'drift-watchdog',
+  ]
+  const enabledGithubWriters = githubWritingFeatures.filter((f) => isUnattendedEnabled(f, deps.env))
+  const registryTargets = (deps.readRegistryTargets ?? readRegistryTargets)(registryPath)
+  const globalRow = registryTargets?.find((r) => r.projectId === GLOBAL_BROKER_ID)
+  const envSelfIssueTarget = (deps.env['SCNS_SELF_ISSUE_REPO'] ?? '').trim()
+  const selfIssueTarget =
+    envSelfIssueTarget !== '' ? envSelfIssueTarget : (globalRow?.writeTargetRepo ?? '')
+
+  // #63 graph rule: identity with the declared upstream is a misdirection
+  // regardless of who owns it. Declared config, so checked even while every
+  // writer is off.
+  const problems: string[] = []
+  for (const row of registryTargets ?? []) {
+    if (row.upstreamRepo !== null && row.upstreamRepo === row.writeTargetRepo) {
+      problems.push(
+        `the registry declares broker '${row.projectId}' writing to its own upstream ` +
+          `${row.upstreamRepo} — upstream is fetch-only, never a write target`,
+      )
+    }
+  }
+  if (envSelfIssueTarget !== '' && globalRow?.upstreamRepo === envSelfIssueTarget) {
+    problems.push(
+      `SCNS_SELF_ISSUE_REPO=${envSelfIssueTarget} is the declared upstream of the global ` +
+        'broker — upstream is fetch-only, never a write target',
+    )
+  }
+
+  if (enabledGithubWriters.length === 0 && selfIssueTarget === '' && problems.length === 0) {
+    add({
+      id: 'unattended-target-repo',
+      status: 'info',
+      detail:
+        'no unattended GitHub writer is enabled and no self-issue target is set — nothing to verify',
+    })
+  } else {
+    const targets = new Map<string, readonly string[]>()
+    const noteTarget = (slug: string, source: string): void => {
+      targets.set(slug, [...(targets.get(slug) ?? []), source])
+    }
+    // The writers act on the origin remote of the broker's project root —
+    // same resolution the broker itself uses (BROKER_PROJECT_ROOT, else cwd).
+    const writerRoot = deps.env['BROKER_PROJECT_ROOT'] ?? deps.cwd
+    const originSlugOf = deps.getOriginRepoSlug ?? deriveSelfIssueRepoFromGit
+    let writerOriginSlug: string | null | undefined
+    if (enabledGithubWriters.length > 0) {
+      const writerNames = enabledGithubWriters.join(' + ')
+      writerOriginSlug = await originSlugOf(writerRoot)
+      if (writerOriginSlug === null) {
+        problems.push(
+          `${writerNames} act on the origin remote of ${writerRoot}, ` +
+            'which has no GitHub origin — their target is unset',
+        )
+      } else {
+        noteTarget(writerOriginSlug, writerNames)
+        if (globalRow?.upstreamRepo === writerOriginSlug) {
+          problems.push(
+            `${writerNames} act on ${writerOriginSlug}, the declared upstream of the ` +
+              'global broker — upstream is fetch-only, never a write target',
+          )
+        }
+      }
+    }
+    if (selfIssueTarget !== '') {
+      noteTarget(
+        selfIssueTarget,
+        envSelfIssueTarget !== ''
+          ? 'self-issue ingestion (SCNS_SELF_ISSUE_REPO)'
+          : 'self-issue ingestion (registry global row)',
+      )
+    }
+    const probeOwnership = deps.probeRepoOwnership ?? defaultProbeRepoOwnership
+    const verified: string[] = []
+    for (const [slug, sources] of targets) {
+      const ownership = await probeOwnership(slug)
+      if (ownership === 'owned') {
+        verified.push(`${slug} (${sources.join('; ')})`)
+      } else if (ownership === 'not-owned') {
+        problems.push(
+          `${slug} (${sources.join('; ')}) is not owned by the authenticated gh account`,
+        )
+      } else {
+        problems.push(
+          `${slug} (${sources.join('; ')}) ownership could not be verified — ` +
+            'is gh installed and authenticated?',
+        )
+      }
+    }
+    // #63 graph rule: WARN when the git topology drifted from the declared
+    // graph. The row that governs this clone is the deepest registered
+    // project containing it, else the reserved global row.
+    const warnings: string[] = []
+    if (registryTargets && registryTargets.length > 0) {
+      const childRows = registryTargets.filter(
+        (r) => r.projectId !== GLOBAL_BROKER_ID && r.projectRoot !== '',
+      )
+      const governingIdx = resolveDeepestRootIndex(
+        childRows.map((r) => r.projectRoot),
+        writerRoot,
+      )
+      const governing = governingIdx === -1 ? globalRow : childRows[governingIdx]
+      if (governing?.writeTargetRepo != null) {
+        const originSlug =
+          writerOriginSlug !== undefined ? writerOriginSlug : await originSlugOf(writerRoot)
+        if (originSlug !== null && originSlug !== governing.writeTargetRepo) {
+          warnings.push(
+            `the origin remote of ${writerRoot} is ${originSlug} but the registry declares ` +
+              `write target ${governing.writeTargetRepo} for broker '${governing.projectId}' — ` +
+              'git topology drifted from the declared graph',
+          )
+        }
+      }
+    }
+    add(
+      problems.length > 0
+        ? {
+            id: 'unattended-target-repo',
+            status: 'fail',
+            detail: problems.join('; '),
+            hint:
+              'every unattended writer must target a repository the authenticated account ' +
+              'owns AND that is not the upstream it updates from (for SCNS self-improvement ' +
+              'that means your own private home repository, never the public upstream — see ' +
+              'docs/plans/public-private-split.md) — set SCNS_SELF_ISSUE_REPO / the registry ' +
+              'target graph / fix the origin remote, or disable the writer',
+          }
+        : warnings.length > 0
+          ? {
+              id: 'unattended-target-repo',
+              status: 'warn',
+              detail: `every target is owned by the authenticated account: ${verified.join(', ')}; ${warnings.join('; ')}`,
+              hint:
+                're-point the origin remote at the declared write target (or update the ' +
+                'registry row) so the git topology and the declared graph agree',
+            }
+          : {
+              id: 'unattended-target-repo',
+              status: 'pass',
+              detail: `every target is owned by the authenticated account: ${verified.join(', ')}`,
+            },
+    )
+  }
+
+  // 14. Supervision root (#61) — DURABILITY, not current health.
   //
   // Every check above asks "is it up now?". This one asks "will anything bring
   // it back?" — the question that would have caught an 11h47m outage while the
@@ -510,7 +719,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   const supervisionRoot = supervisionRootCheck(deps, supervisionPort)
   add(supervisionRoot)
 
-  // 14. Meta-broker supervision (#61).
+  // 15. Meta-broker supervision (#61).
   //
   // The meta-broker fails quietly and totally: when it dies every per-project
   // child dies with it, and every session in every registered repo silently
@@ -519,7 +728,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   // GLOBAL broker stays perfectly healthy throughout.
   add(metaBrokerSupervisionCheck(deps, registryPath))
 
-  // 14. Self-heal arming (#61). Self-heal drains and exit(1)s expecting a
+  // 16. Self-heal arming (#61). Self-heal drains and exit(1)s expecting a
   // supervisor to relaunch. Where none exists that is a permanent death, so
   // say out loud which way this host is configured.
   const arming = decideSelfHealArming({ platform: deps.platform, env: deps.env })

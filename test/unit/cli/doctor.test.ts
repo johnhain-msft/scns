@@ -35,6 +35,7 @@ function healthyDeps(overrides: Partial<DoctorDeps> = {}): DoctorDeps {
     loadNativeModules: () => ({ ok: true, detail: 'better-sqlite3 + sqlite-vec + fastembed' }),
     countRegisteredProjects: () => 1,
     readLivePid: () => 7788,
+    readRegistryTargets: () => null,
     httpGet: async (url: string) => {
       if (url.endsWith('/health')) return { status: 200, body: { status: 'ok' } }
       if (url.includes('/api/meta/resolve')) {
@@ -81,6 +82,7 @@ describe('runDoctor — healthy machine', () => {
       'extension-installed',
       'strict-mode',
       'unattended-actions',
+      'unattended-target-repo',
       'supervision-root',
       'meta-broker-supervision',
       'self-heal-arming',
@@ -89,11 +91,11 @@ describe('runDoctor — healthy machine', () => {
 })
 
 describe('runDoctor — per-layer failures carry actionable hints', () => {
-  it('fails node-version below 20', async () => {
+  it('fails node-version below 22', async () => {
     const report = await run({ nodeVersion: 'v18.19.0' })
     const c = check(report, 'node-version')
     expect(c.status).toBe('fail')
-    expect(c.hint).toMatch(/20/)
+    expect(c.hint).toMatch(/22/)
     expect(report.ok).toBe(false)
   })
 
@@ -106,25 +108,28 @@ describe('runDoctor — per-layer failures carry actionable hints', () => {
 
   // The regression that motivated the ceiling: `major >= 20` green-lit the very
   // Node that breaks the native modules, then the next check failed with an ABI
-  // mismatch. Doctor must not bless a Node it cannot run on.
+  // mismatch. better-sqlite3 13 (N-API) removed the ABI hazard, but an untested
+  // major is still an unchecked claim — doctor must not bless a Node CI never ran.
   it('fails above the supported ceiling instead of green-lighting it', async () => {
-    const report = await run({ nodeVersion: 'v26.0.0' })
+    const report = await run({ nodeVersion: 'v28.0.0' })
     const c = check(report, 'node-version')
     expect(c.status).toBe('fail')
-    expect(c.detail).toContain('v26.0.0')
+    expect(c.detail).toContain('v28.0.0')
     expect(report.ok).toBe(false)
   })
 
-  // Node 21 sits *inside* the floor/ceiling but has no better-sqlite3 win32-x64
-  // prebuild (NODE_MODULE_VERSION 120 is absent from the 12.9.x matrix), so a
-  // naive `>=20 <26` range would still be a lie.
-  it('fails on a major inside the range that has no prebuild (Node 21)', async () => {
-    const c = check(await run({ nodeVersion: 'v21.7.3' }), 'node-version')
-    expect(c.status).toBe('fail')
+  // Majors earlier releases accepted but this one does not: Node 20 (EOL
+  // 2026-04, below better-sqlite3 13's `>=22` floor) and Node 21 (never
+  // supported). Dropping a major must actually drop it.
+  it('fails on majors below the floor that older releases accepted (20, 21)', async () => {
+    for (const version of ['v20.11.1', 'v21.7.3']) {
+      const c = check(await run({ nodeVersion: version }), 'node-version')
+      expect(c.status, `${version} must fail`).toBe('fail')
+    }
   })
 
   it('names a Node the user can actually switch to when it fails', async () => {
-    const c = check(await run({ nodeVersion: 'v26.0.0' }), 'node-version')
+    const c = check(await run({ nodeVersion: 'v28.0.0' }), 'node-version')
     expect(c.hint).toBeTruthy()
     const suggested = SUPPORTED_NODE_MAJORS.some((m) => c.hint?.includes(String(m)))
     expect(suggested, `hint should name a supported major: ${c.hint}`).toBe(true)
@@ -171,11 +176,13 @@ describe('runDoctor — per-layer failures carry actionable hints', () => {
   })
 
   // An ABI mismatch describes the interpreter running `scns doctor`, NOT the
-  // install. SCNS pins Node 20 for better-sqlite3 while the Copilot CLI requires
-  // Node >= 24, so on Windows `scns doctor` normally runs under the global Node
-  // and reported `1 check(s) failed` on a perfectly healthy machine — the same
-  // "looks broken to an alpha tester" trap as #54/#56. A genuinely broken binary
-  // still fails, and a stack that truly cannot load it fails `broker-reachable`.
+  // install. Historically SCNS pinned one Node major for better-sqlite3 while
+  // the Copilot CLI required another, so on Windows `scns doctor` ran under the
+  // global Node and reported `1 check(s) failed` on a perfectly healthy machine
+  // — the same "looks broken to an alpha tester" trap as #54/#56. N-API (13.x)
+  // makes mismatches rare (a leftover v12-era binary is the remaining case),
+  // but the downgrade-to-WARN stays: a genuinely broken binary still fails, and
+  // a stack that truly cannot load it fails `broker-reachable`.
   it('WARNS rather than fails when the native error is an ABI mismatch', async () => {
     const report = await run({
       nodeVersion: 'v24.15.0',
@@ -300,12 +307,13 @@ describe('runDoctor — per-layer failures carry actionable hints', () => {
     expect(check(without, 'extension-installed').detail).toMatch(/no token/)
   })
 
-  it('reports strict-mode as info ON/OFF from the env', async () => {
-    const on = await run({ env: { SCNS_REQUIRE_PROJECT_BROKER: '1' } })
-    expect(check(on, 'strict-mode').detail).toMatch(/ON/)
-    const off = await run()
-    expect(check(off, 'strict-mode').status).toBe('info')
-    expect(check(off, 'strict-mode').detail).toMatch(/OFF/)
+  it('reports strict-mode ON by default and warns on the =0 opt-out', async () => {
+    const dflt = await run()
+    expect(check(dflt, 'strict-mode').status).toBe('info')
+    expect(check(dflt, 'strict-mode').detail).toMatch(/ON by default/)
+    const optOut = await run({ env: { SCNS_REQUIRE_PROJECT_BROKER: '0' } })
+    expect(check(optOut, 'strict-mode').status).toBe('warn')
+    expect(check(optOut, 'strict-mode').detail).toMatch(/OPTED OUT/)
   })
 
   // #53 AC4 — a tester must be able to SEE, from doctor alone, that
@@ -322,6 +330,8 @@ describe('runDoctor — per-layer failures carry actionable hints', () => {
   it('names each unattended action that is enabled, and warns', async () => {
     const report = await run({
       env: { BROKER_PUBLISH_GATE_PASS: '1', SCNS_DRIFT_WATCHDOG: '1' },
+      getOriginRepoSlug: async () => 'j/repo',
+      probeRepoOwnership: async () => 'owned',
     })
     const c = check(report, 'unattended-actions')
     expect(c.status).toBe('warn')
@@ -333,11 +343,206 @@ describe('runDoctor — per-layer failures carry actionable hints', () => {
   })
 
   it('surfaces the family switch turning the whole set on', async () => {
-    const report = await run({ env: { SCNS_UNATTENDED: '1' } })
+    const report = await run({
+      env: { SCNS_UNATTENDED: '1' },
+      getOriginRepoSlug: async () => 'j/repo',
+      probeRepoOwnership: async () => 'owned',
+    })
     const c = check(report, 'unattended-actions')
     expect(c.status).toBe('warn')
     expect(c.detail).toContain('gate-pass-publisher')
     expect(c.detail).toContain('team-task-autospawner')
+  })
+})
+
+// #58 — an enabled unattended writer must act on a repository the
+// authenticated account owns. The check FAILS (not warns) on a missing or
+// foreign target: a misdirected daemon would push branches or file issues
+// on somebody else's repo — most likely the public upstream this install
+// was cloned from.
+describe('runDoctor — unattended target repo (#58)', () => {
+  it('has nothing to verify when no GitHub writer is enabled and no self-issue target is set', async () => {
+    const report = await run()
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('info')
+    expect(c.detail).toMatch(/nothing to verify/i)
+    expect(report.ok).toBe(true)
+  })
+
+  it('passes when an enabled writer targets a repo the authenticated account owns', async () => {
+    const report = await run({
+      env: { BROKER_PUBLISH_GATE_PASS: '1' },
+      getOriginRepoSlug: async () => 'me/my-fork',
+      probeRepoOwnership: async () => 'owned',
+    })
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('pass')
+    expect(c.detail).toContain('me/my-fork')
+  })
+
+  it('FAILS when an enabled writer has no resolvable GitHub target', async () => {
+    const report = await run({
+      env: { BROKER_NORTH_STAR_NUDGE: '1' },
+      getOriginRepoSlug: async () => null,
+    })
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('fail')
+    expect(c.detail).toContain('north-star-nudge')
+    expect(report.ok).toBe(false)
+  })
+
+  it('FAILS when the target repo is not owned by the authenticated account', async () => {
+    const report = await run({
+      env: { BROKER_PUBLISH_GATE_PASS: '1' },
+      getOriginRepoSlug: async () => 'someone-else/scns',
+      probeRepoOwnership: async () => 'not-owned',
+    })
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('fail')
+    expect(c.detail).toContain('someone-else/scns')
+    expect(report.ok).toBe(false)
+  })
+
+  it('FAILS closed when ownership cannot be verified', async () => {
+    const report = await run({
+      env: { SCNS_DRIFT_WATCHDOG: '1' },
+      getOriginRepoSlug: async () => 'me/my-fork',
+      probeRepoOwnership: async () => 'unverifiable',
+    })
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('fail')
+    expect(c.detail).toMatch(/gh/i)
+    expect(report.ok).toBe(false)
+  })
+
+  it('verifies a set SCNS_SELF_ISSUE_REPO even when the unattended family is OFF', async () => {
+    const report = await run({
+      env: { SCNS_SELF_ISSUE_REPO: 'someone-else/scns' },
+      probeRepoOwnership: async () => 'not-owned',
+    })
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('fail')
+    expect(c.detail).toContain('someone-else/scns')
+  })
+
+  it('uses BROKER_PROJECT_ROOT, when set, as the directory whose origin the writers act on', async () => {
+    const seen: string[] = []
+    await run({
+      env: { BROKER_PUBLISH_GATE_PASS: '1', BROKER_PROJECT_ROOT: '/srv/work-repo' },
+      getOriginRepoSlug: async (dir) => {
+        seen.push(dir)
+        return 'me/my-fork'
+      },
+      probeRepoOwnership: async () => 'owned',
+    })
+    expect(seen).toEqual(['/srv/work-repo'])
+  })
+})
+
+// #63 — the target graph in the meta registry extends the check with two
+// graph rules. FAIL on write target = upstream (ownership alone would bless
+// the maintainer's daemons writing to the public upstream they own); WARN
+// when the clone's origin drifts from the declared write target.
+describe('runDoctor — registry target graph (#63)', () => {
+  const globalRow = (upstream: string | null, writeTarget: string | null) => ({
+    projectId: 'global',
+    projectRoot: '',
+    upstreamRepo: upstream,
+    writeTargetRepo: writeTarget,
+  })
+
+  it('verifies a registry-declared singleton target even when env is unset', async () => {
+    const report = await run({
+      readRegistryTargets: () => [globalRow('owner/public', 'me/home')],
+      getOriginRepoSlug: async () => 'me/home',
+      probeRepoOwnership: async () => 'owned',
+    })
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('pass')
+    expect(c.detail).toContain('me/home')
+  })
+
+  it('FAILS a registry-declared target the authenticated account does not own', async () => {
+    const report = await run({
+      readRegistryTargets: () => [globalRow('owner/public', 'someone-else/home')],
+      getOriginRepoSlug: async () => 'someone-else/home',
+      probeRepoOwnership: async () => 'not-owned',
+    })
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('fail')
+    expect(c.detail).toContain('someone-else/home')
+  })
+
+  it('FAILS when the declared write target equals the declared upstream, even if owned', async () => {
+    // The maintainer owns the public repo, so the ownership rule alone would
+    // bless daemons writing to upstream. Identity with upstream is a
+    // misdirection regardless of who owns it.
+    const report = await run({
+      readRegistryTargets: () => [globalRow('owner/public', 'owner/public')],
+      getOriginRepoSlug: async () => 'owner/public',
+      probeRepoOwnership: async () => 'owned',
+    })
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('fail')
+    expect(c.detail).toMatch(/upstream/i)
+    expect(report.ok).toBe(false)
+  })
+
+  it('FAILS when the env override points at the declared upstream', async () => {
+    const report = await run({
+      env: { SCNS_SELF_ISSUE_REPO: 'owner/public' },
+      readRegistryTargets: () => [globalRow('owner/public', null)],
+      getOriginRepoSlug: async () => 'owner/public',
+      probeRepoOwnership: async () => 'owned',
+    })
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('fail')
+    expect(c.detail).toMatch(/upstream/i)
+  })
+
+  it('WARNS when the clone origin disagrees with the declared write target', async () => {
+    const report = await run({
+      env: { BROKER_PUBLISH_GATE_PASS: '1' },
+      readRegistryTargets: () => [globalRow('owner/public', 'me/new-home')],
+      getOriginRepoSlug: async () => 'me/old-home',
+      probeRepoOwnership: async () => 'owned',
+    })
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('warn')
+    expect(c.detail).toMatch(/drift/i)
+    expect(c.detail).toContain('me/old-home')
+    expect(c.detail).toContain('me/new-home')
+    // Drift is a warning, not a failure — the write still lands somewhere owned.
+    expect(report.ok).toBe(true)
+  })
+
+  it('lets a registered child row govern a writer root inside that project', async () => {
+    const report = await run({
+      env: { BROKER_PUBLISH_GATE_PASS: '1', BROKER_PROJECT_ROOT: '/srv/child-repo' },
+      readRegistryTargets: () => [
+        globalRow('owner/public', 'me/home'),
+        {
+          projectId: 'child-a',
+          projectRoot: '/srv/child-repo',
+          upstreamRepo: null,
+          writeTargetRepo: 'me/child-repo',
+        },
+      ],
+      getOriginRepoSlug: async () => 'me/child-repo',
+      probeRepoOwnership: async () => 'owned',
+    })
+    const c = check(report, 'unattended-target-repo')
+    // Matching the child's declared target: no drift against the GLOBAL row.
+    expect(c.status).toBe('pass')
+  })
+
+  it('still has nothing to verify when the graph declares no write target and nothing is enabled', async () => {
+    const report = await run({
+      readRegistryTargets: () => [globalRow('owner/public', null)],
+    })
+    const c = check(report, 'unattended-target-repo')
+    expect(c.status).toBe('info')
+    expect(c.detail).toMatch(/nothing to verify/i)
   })
 })
 
@@ -381,11 +586,11 @@ describe('supported Node range is declared consistently', () => {
     expect(SUPPORTED_NODE_RANGE).toBe(SUPPORTED_NODE_MAJORS.map((m) => `^${m}.0.0`).join(' || '))
   })
 
-  it('excludes the majors with no better-sqlite3 win32-x64 prebuild', () => {
-    for (const unsupported of [18, 19, 21, 26]) {
+  it('excludes EOL majors and majors CI does not exercise', () => {
+    for (const unsupported of [18, 19, 20, 21, 27]) {
       expect(
         SUPPORTED_NODE_MAJORS as readonly number[],
-        `Node ${unsupported} has no prebuild and must not be declared supported`,
+        `Node ${unsupported} is EOL or untested by CI and must not be declared supported`,
       ).not.toContain(unsupported)
     }
   })

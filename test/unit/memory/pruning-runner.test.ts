@@ -20,10 +20,7 @@ import { openMemoryDb, closeMemoryDb } from '../../../src/memory/db.js'
 import { createVault, type Vault } from '../../../src/memory/vault.js'
 import { indexVaultSync } from '../../../src/memory/indexer.js'
 import { keywordOnlySearch } from '../../../src/memory/search.js'
-import {
-  BLOCK_START,
-  BLOCK_END,
-} from '../../../src/memory/negative-memory-applicator.js'
+import { BLOCK_START, BLOCK_END } from '../../../src/memory/negative-memory-applicator.js'
 import {
   createMemoryPruningService,
   resolveProjectMemory,
@@ -32,10 +29,7 @@ import {
   inventoryRecords,
 } from '../../../src/memory/pruning-runner.js'
 import type { ProjectMemoryIdentity } from '../../../src/memory/memory-deletion.js'
-import type {
-  ProviderProposal,
-  PruningProvider,
-} from '../../../src/memory/pruning-evaluator.js'
+import type { ProviderProposal, PruningProvider } from '../../../src/memory/pruning-evaluator.js'
 
 describe('manual session-aware pruning (end to end)', () => {
   let tmpDir: string
@@ -86,16 +80,19 @@ ${body}
     const block = `${BLOCK_START}\n## Things to AVOID (learned from experience)\n\n${rules
       .map((r) => `- ${r}`)
       .join('\n')}\n${BLOCK_END}`
-    mkdirSync(join(projectRoot, '.github'), { recursive: true })
+    mkdirSync(join(projectRoot, '.github', 'instructions'), { recursive: true })
     writeFileSync(
-      join(projectRoot, '.github', 'copilot-instructions.md'),
+      join(projectRoot, '.github', 'instructions', 'scns-learned.instructions.md'),
       `# House rules\n\nHuman-authored preamble.\n\n${block}\n\nHuman-authored trailer.\n`,
       'utf-8',
     )
   }
 
   function instructions(): string {
-    return readFileSync(join(projectRoot, '.github', 'copilot-instructions.md'), 'utf-8')
+    return readFileSync(
+      join(projectRoot, '.github', 'instructions', 'scns-learned.instructions.md'),
+      'utf-8',
+    )
   }
 
   function createBrokerDb(): Database.Database {
@@ -310,7 +307,11 @@ ${body}
   })
 
   it('keeps durable and pinned lessons when no session is active at all', async () => {
-    seedMemory('m-durable', 'Verify output content, not just status codes', 'body distinctivepegasus')
+    seedMemory(
+      'm-durable',
+      'Verify output content, not just status codes',
+      'body distinctivepegasus',
+    )
     seedMemory('m-pinned', 'Never fabricate evidence', 'body distinctivephoenix', { pinned: true })
     indexVaultSync(db, vault)
     writeInstructions(['Verify output content, not just status codes', 'Never fabricate evidence'])
@@ -350,9 +351,7 @@ ${body}
       'Use hub-and-spoke networking and do not implement in this handoff session. durableclause stays, obsoleteclause goes.',
     )
     indexVaultSync(db, vault)
-    writeInstructions([
-      'Use hub-and-spoke networking and do not implement in this handoff session',
-    ])
+    writeInstructions(['Use hub-and-spoke networking and do not implement in this handoff session'])
     seedSession('s-now')
     const taskId = seedClosedTask('handoff planning phase')
 
@@ -675,7 +674,13 @@ ${body}
       )
       brokerDb.transaction(() => {
         // Oldest: the only row touching s-owner, and the first one the cap discards.
-        insert.run('mm-blocker', 's-peer', 's-owner', 'still blocked on you', '2026-09-17T00:00:00.000Z')
+        insert.run(
+          'mm-blocker',
+          's-peer',
+          's-owner',
+          'still blocked on you',
+          '2026-09-17T00:00:00.000Z',
+        )
         for (let i = 1; i <= 500; i += 1) {
           const ts = new Date(Date.UTC(2026, 8, 17, 0, 0, i)).toISOString()
           insert.run(`mm${i}`, 's-peer', 's-other', `unrelated chatter ${i}`, ts)
@@ -792,7 +797,9 @@ ${body}
       const inv = inventoryRecords(vault, db, identity())
 
       expect(inv.instructionsFileMissing).toBe(true)
-      expect(existsSync(join(projectRoot, '.github', 'copilot-instructions.md'))).toBe(false)
+      expect(
+        existsSync(join(projectRoot, '.github', 'instructions', 'scns-learned.instructions.md')),
+      ).toBe(false)
     })
   })
 

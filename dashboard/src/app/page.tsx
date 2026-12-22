@@ -34,7 +34,7 @@ export default function OverviewPage() {
     refetchInterval: 10_000,
   })
   const sessions = useQuery({ queryKey: ['sessions'], queryFn: listSessions })
-  const teams = useQuery({ queryKey: ['teams'], queryFn: listTeams })
+  const teams = useQuery({ queryKey: ['teams'], queryFn: () => listTeams() })
   const tasks = useQuery({ queryKey: ['tasks'], queryFn: getSchedulerTasks })
   const dream = useQuery({ queryKey: ['dream'], queryFn: getDreamStatus })
   const autonomy = useQuery({ queryKey: ['autonomy'], queryFn: getAutonomy })
@@ -59,16 +59,12 @@ export default function OverviewPage() {
     cost.isError
 
   const healthData = health.data as
-    | { status: string; uptime_seconds: number; version?: string }
-    | undefined
+    { status: string; uptime_seconds: number; version?: string } | undefined
 
-  const sessionCounts = (sessions.data ?? []).reduce<Record<string, number>>(
-    (acc, s) => {
-      acc[s.status] = (acc[s.status] || 0) + 1
-      return acc
-    },
-    {},
-  )
+  const sessionCounts = (sessions.data ?? []).reduce<Record<string, number>>((acc, s) => {
+    acc[s.status] = (acc[s.status] || 0) + 1
+    return acc
+  }, {})
   const totalSessions = sessions.data?.length ?? 0
 
   const allTasks = tasks.data ?? []
@@ -90,9 +86,7 @@ export default function OverviewPage() {
 
       {hasError && (
         <div role="alert" aria-live="assertive">
-          <Text color="red">
-            Failed to load dashboard data. Please try again.
-          </Text>
+          <Text color="red">Failed to load dashboard data. Please try again.</Text>
         </div>
       )}
 
@@ -106,9 +100,7 @@ export default function OverviewPage() {
             <Flex direction="column" gap="2">
               <Flex align="center" gap="2">
                 <Text weight="medium">Status</Text>
-                <Badge
-                  color={healthData?.status === 'ok' ? 'green' : 'yellow'}
-                >
+                <Badge color={healthData?.status === 'ok' ? 'green' : 'yellow'}>
                   {healthData?.status === 'ok' ? 'Healthy' : 'Degraded'}
                 </Badge>
               </Flex>
@@ -140,9 +132,7 @@ export default function OverviewPage() {
             (() => {
               const b = brain.data
               const lastTickMs = b.lastTickAt ? Date.parse(b.lastTickAt) : NaN
-              const ageMs = Number.isFinite(lastTickMs)
-                ? Date.now() - lastTickMs
-                : Infinity
+              const ageMs = Number.isFinite(lastTickMs) ? Date.now() - lastTickMs : Infinity
               const FRESH_MS = 5 * 60 * 1000
               const isReady = b.state !== 'starting'
               let color: 'green' | 'yellow' | 'red'
@@ -170,11 +160,7 @@ export default function OverviewPage() {
                   </Flex>
                   <Flex justify="between">
                     <Text>Last tick</Text>
-                    <Text>
-                      {b.lastTickAt
-                        ? formatRelativeTime(b.lastTickAt)
-                        : 'never'}
-                    </Text>
+                    <Text>{b.lastTickAt ? formatRelativeTime(b.lastTickAt) : 'never'}</Text>
                   </Flex>
                   <Flex justify="between">
                     <Text>Ticks today</Text>
@@ -245,21 +231,12 @@ export default function OverviewPage() {
               </Badge>
               <Flex gap="2">
                 {canPromote && (
-                  <Button
-                    size="1"
-                    variant="soft"
-                    onClick={() => promote.mutate()}
-                  >
+                  <Button size="1" variant="soft" onClick={() => promote.mutate()}>
                     Promote
                   </Button>
                 )}
                 {canDemote && (
-                  <Button
-                    size="1"
-                    variant="soft"
-                    color="red"
-                    onClick={() => demote.mutate()}
-                  >
+                  <Button size="1" variant="soft" color="red" onClick={() => demote.mutate()}>
                     Demote
                   </Button>
                 )}
@@ -275,7 +252,11 @@ export default function OverviewPage() {
             <Flex direction="column" gap="1">
               <Flex justify="between">
                 <Text>Status</Text>
-                <Badge color={(dreamData?.gateCheck as Record<string, unknown>)?.allPassed ? 'green' : 'gray'}>
+                <Badge
+                  color={
+                    (dreamData?.gateCheck as Record<string, unknown>)?.allPassed ? 'green' : 'gray'
+                  }
+                >
                   {(dreamData?.gateCheck as Record<string, unknown>)?.allPassed ? 'Ready' : 'Idle'}
                 </Badge>
               </Flex>
@@ -289,9 +270,7 @@ export default function OverviewPage() {
               </Flex>
               <Flex justify="between">
                 <Text>Total Runs</Text>
-                <Text weight="bold">
-                  {(dreamData?.totalRuns as number) ?? 0}
-                </Text>
+                <Text weight="bold">{(dreamData?.totalRuns as number) ?? 0}</Text>
               </Flex>
             </Flex>
           )}
@@ -307,9 +286,7 @@ export default function OverviewPage() {
               </Text>
               <Flex justify="between">
                 <Text>Tokens</Text>
-                <Text weight="bold">
-                  {(cost.data?.totalTokens ?? 0).toLocaleString()}
-                </Text>
+                <Text weight="bold">{(cost.data?.totalTokens ?? 0).toLocaleString()}</Text>
               </Flex>
               <Flex justify="between">
                 <Text>Sessions</Text>

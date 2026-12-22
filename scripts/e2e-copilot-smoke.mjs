@@ -19,19 +19,13 @@
  * Exit code 0 = every step PASSed (evidence printed as it goes).
  */
 import { execFileSync, spawn } from 'node:child_process'
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  openSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { cpSync, existsSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:net'
+import { scnsEvidenceDir } from './lib/scns-dirs.mjs'
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
@@ -226,8 +220,26 @@ async function main() {
 
   // 2. Register A+B through the real CLI, pinning ports
   const [portG, portA, portB] = [await freePort(), await freePort(), await freePort()]
-  sh(process.execPath, [CLI, 'meta-broker', 'register', repoA, '--port', String(portA), '--meta-db', META_DB])
-  sh(process.execPath, [CLI, 'meta-broker', 'register', repoB, '--port', String(portB), '--meta-db', META_DB])
+  sh(process.execPath, [
+    CLI,
+    'meta-broker',
+    'register',
+    repoA,
+    '--port',
+    String(portA),
+    '--meta-db',
+    META_DB,
+  ])
+  sh(process.execPath, [
+    CLI,
+    'meta-broker',
+    'register',
+    repoB,
+    '--port',
+    String(portB),
+    '--meta-db',
+    META_DB,
+  ])
   pass('register', `repoA→:${portA}, repoB→:${portB} in dev registry`)
 
   // 3. Global broker + REAL supervisor (spawns the child brokers)
@@ -241,7 +253,17 @@ async function main() {
   })
   spawnProc(
     'supervisor',
-    [CLI, 'meta-broker', 'run', '--meta-db', META_DB, '--broker-entry', CLI, '--project-db-dir', CHILDREN],
+    [
+      CLI,
+      'meta-broker',
+      'run',
+      '--meta-db',
+      META_DB,
+      '--broker-entry',
+      CLI,
+      '--project-db-dir',
+      CHILDREN,
+    ],
     {
       SCNS_HOME: HOME_DEV,
       OBSERVE_ACTIVE_APP_ENABLED: 'false',
@@ -265,7 +287,11 @@ async function main() {
   {
     const deadline = Date.now() + 90000
     for (;;) {
-      ra = await httpJson('GET', portG, `/api/meta/resolve?path=${encodeURIComponent(join(repoA, 'src'))}`)
+      ra = await httpJson(
+        'GET',
+        portG,
+        `/api/meta/resolve?path=${encodeURIComponent(join(repoA, 'src'))}`,
+      )
       rb = await httpJson('GET', portG, `/api/meta/resolve?path=${encodeURIComponent(repoB)}`)
       if (ra.body?.resolved && rb.body?.resolved) break
       if (Date.now() > deadline) break
@@ -273,8 +299,16 @@ async function main() {
     }
   }
   const rc = await httpJson('GET', portG, `/api/meta/resolve?path=${encodeURIComponent(repoC)}`)
-  if (ra.body?.resolved === true && ra.body.boundPort === portA && rb.body?.boundPort === portB && rc.body?.resolved === false) {
-    pass('meta-resolve', `A/sub→:${portA}, B→:${portB}, unregistered C→resolved:false (${rc.body.reason})`)
+  if (
+    ra.body?.resolved === true &&
+    ra.body.boundPort === portA &&
+    rb.body?.boundPort === portB &&
+    rc.body?.resolved === false
+  ) {
+    pass(
+      'meta-resolve',
+      `A/sub→:${portA}, B→:${portB}, unregistered C→resolved:false (${rc.body.reason})`,
+    )
   } else {
     fail('meta-resolve', `unexpected: ${JSON.stringify({ ra: ra.body, rb: rb.body, rc: rc.body })}`)
   }
@@ -350,9 +384,14 @@ async function main() {
   const rC = await waitForPane('e2e-c', ['STRICT_END'], 180000, 'strict store in repoC')
   const refusedShown = /strict-project-broker|"refused"\s*:\s*true|refused/.test(rC.text)
   const sgc = await httpJson('GET', portG, `/api/memory/search?q=must-not-land-${NONCE}`)
-  const leaked = (sgc.body?.results ?? []).some((r) => (r.content ?? '').includes(`must-not-land-${NONCE}`))
+  const leaked = (sgc.body?.results ?? []).some((r) =>
+    (r.content ?? '').includes(`must-not-land-${NONCE}`),
+  )
   if (refusedShown && !leaked) {
-    pass('strict-guard', 'unregistered repo + SCNS_REQUIRE_PROJECT_BROKER=1 → store refused, nothing landed in the global vault')
+    pass(
+      'strict-guard',
+      'unregistered repo + SCNS_REQUIRE_PROJECT_BROKER=1 → store refused, nothing landed in the global vault',
+    )
   } else {
     fail('strict-guard', `refusedShown=${refusedShown} leakedToGlobal=${leaked}`)
   }
@@ -409,9 +448,15 @@ async function main() {
   const injB = await waitForPane('e2e-b2', [/CODEWORD=\S+/], 180000, 'injection in repoB')
   const leakedB = injB.text.includes(MARKER)
   if (briefingHasMarker && injected && !leakedB) {
-    pass('context-injection', `repoA briefing carries the marker (server-verified) and the session saw it; repoB session did not (B said ${injB.matched})`)
+    pass(
+      'context-injection',
+      `repoA briefing carries the marker (server-verified) and the session saw it; repoB session did not (B said ${injB.matched})`,
+    )
   } else {
-    fail('context-injection', `serverBriefing=${briefingHasMarker} repoA injected=${injected} (${inj.matched}); repoB leaked=${leakedB}`)
+    fail(
+      'context-injection',
+      `serverBriefing=${briefingHasMarker} repoA injected=${injected} (${inj.matched}); repoB leaked=${leakedB}`,
+    )
   }
   killSession('e2e-b2')
 
@@ -439,7 +484,12 @@ async function main() {
     'e2e-a3',
     `Call scns_read_messages with receiver_id "e2e-two". If any message content contains "ping-${NONCE}" print "PINGREAD" followed immediately by "YES" as one word, else print "PINGREAD" followed immediately by "NO". Then call scns_send_message with sender_id "e2e-two", receiver_id "e2e-one", content "pong-${NONCE}" and print "PONGSENT" followed immediately by "YES" as one word.`,
   )
-  const ping = await waitForPane('e2e-a3', ['PINGREADYES', 'PINGREADNO'], 180000, 'read ping + send pong')
+  const ping = await waitForPane(
+    'e2e-a3',
+    ['PINGREADYES', 'PINGREADNO'],
+    180000,
+    'read ping + send pong',
+  )
   await waitForPane('e2e-a3', ['PONGSENTYES'], 180000, 'pong sent')
   sendPrompt(
     'e2e-a2',
@@ -447,7 +497,10 @@ async function main() {
   )
   const pong = await waitForPane('e2e-a2', ['PONGREADYES', 'PONGREADNO'], 180000, 'read pong')
   if (ping.matched === 'PINGREADYES' && pong.matched === 'PONGREADYES') {
-    pass('a2a-exchange', 'ping/pong delivered both ways between two concurrent sessions via child A')
+    pass(
+      'a2a-exchange',
+      'ping/pong delivered both ways between two concurrent sessions via child A',
+    )
   } else {
     fail('a2a-exchange', `ping=${ping.matched} pong=${pong.matched}`)
   }
@@ -504,8 +557,11 @@ try {
     '```',
     '',
   ].join('\n')
-  const evidencePath = join(REPO_ROOT, 'docs', 'evidence', `v1-copilot-e2e-${STAMP.slice(0, 10)}.md`)
+  // Evidence lands under ~/.scns/evidence/e2e/ (issue #66), never in the tree.
+  const evidenceDir = scnsEvidenceDir('e2e')
+  const evidencePath = join(evidenceDir, `v1-copilot-e2e-${STAMP.slice(0, 10)}.md`)
   try {
+    mkdirSync(evidenceDir, { recursive: true })
     writeFileSync(evidencePath, evidence)
     console.log(`\nevidence written → ${evidencePath}`)
   } catch (err) {

@@ -73,6 +73,19 @@ describe('buildChildSpawnSpec', () => {
     expect(spec.env.OBSERVE_SESSION_STORE_ENABLED).toBe('false')
   })
 
+  it("enables failure-memory recall on every child (SCNS_AFFECT_RECALL='1')", () => {
+    // Child posture decision (2026-12-07): a per-project brain consults its own
+    // negative memory on tool failures, same as the singleton. Pinned in code
+    // (not the launchd plist) so the posture survives host reconfiguration.
+    // RECALL only — ASK must NOT ride along for children, and neither does the
+    // W5 ask channel: SCNS_AFFECT_ASK_CHANNEL ships dark everywhere and is the
+    // operator's deliberate flip, never part of the default child posture.
+    const spec = buildChildSpawnSpec(base)
+    expect(spec.env.SCNS_AFFECT_RECALL).toBe('1')
+    expect(spec.env.SCNS_AFFECT_ASK).toBeUndefined()
+    expect(spec.env.SCNS_AFFECT_ASK_CHANNEL).toBeUndefined()
+  })
+
   it('includes the auto-approve threshold env only when configured', () => {
     expect(buildChildSpawnSpec(base).env.SCNS_SUGGEST_AUTO_APPROVE_THRESHOLD).toBeUndefined()
     const withThr = buildChildSpawnSpec({ ...base, autoApproveThreshold: 0.8 })
@@ -87,6 +100,23 @@ describe('buildChildSpawnSpec', () => {
     ).toBeUndefined()
     const withRepo = buildChildSpawnSpec({ ...base, selfIssueRepo: 'example-org/Cosmere_RPG' })
     expect(withRepo.env.SCNS_SELF_ISSUE_REPO).toBe('example-org/Cosmere_RPG')
+  })
+
+  // #63: write_target_repo supersedes self_issue_repo; the child still receives
+  // it through the same env variable, so the child-side resolution is unchanged.
+  it('threads writeTargetRepo as SCNS_SELF_ISSUE_REPO, winning over the legacy selfIssueRepo', () => {
+    const spec = buildChildSpawnSpec({
+      ...base,
+      writeTargetRepo: 'me/project-home',
+      selfIssueRepo: 'o/legacy',
+    })
+    expect(spec.env.SCNS_SELF_ISSUE_REPO).toBe('me/project-home')
+  })
+
+  it('omits SCNS_SELF_ISSUE_REPO when writeTargetRepo is blank and no legacy repo is set', () => {
+    expect(buildChildSpawnSpec({ ...base, writeTargetRepo: '  ' }).env.SCNS_SELF_ISSUE_REPO).toBe(
+      undefined,
+    )
   })
 })
 

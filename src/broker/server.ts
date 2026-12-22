@@ -37,6 +37,7 @@ import {
 } from './middleware/rate-limiter.js'
 import { createAuthMiddleware } from './middleware/auth.js'
 import { createRequestActivityTracker } from './request-activity.js'
+import { createWriteGuardMiddleware } from './middleware/write-guard.js'
 import { createSanitizeMiddleware } from './middleware/sanitize.js'
 import { shutdownMiddleware, type ShutdownManager } from './shutdown.js'
 import { registerTools } from './tools/register-tools.js'
@@ -49,6 +50,8 @@ import {
 import { resolveScnsHome } from '../shared/scns-home.js'
 import { isAbsolutePath } from '../shared/paths.js'
 import { registerDashboardRoutes } from './routes/dashboard-routes.js'
+import { registerMetaGraphRoutes } from './routes/meta-graph-routes.js'
+import { registerMetaProjectsRoutes } from './routes/meta-projects-routes.js'
 import { registerAdminRoutes } from './routes/admin-routes.js'
 import { createRestartManager, type RestartManagerDeps } from './restart-manager.js'
 import { applyOtelSchema } from '../otel/db.js'
@@ -248,6 +251,11 @@ export interface BrokerServerOptions {
    */
   readonly metaRegistryDbPath?: string
   /**
+   * W3 — vault path the meta-graph ask route reads affect_concepts from for
+   * its state digest. Defaults to the global vault; overridable for tests.
+   */
+  readonly metaGraphVaultDbPath?: string
+  /**
    * T056 [US5] — the immutable safety kernel; when present the outward MCP tools
    * (ask_human / consult_source) register, every call routed through its check chokepoint.
    */
@@ -355,8 +363,18 @@ export interface BrokerServerOptions {
       recommendedTarget: string
       confidence: number
       sessionId?: string
+      affect?: { valence: number; arousal: number; capturedAtMs: number; foldVersion: number }
     }): { id: string }
   }
+  /** #114 — late-bound affect store accessor for the hooks route's capture. */
+  readonly getAffectStore?: () => {
+    get(sessionId: string): {
+      readonly valence: number
+      readonly arousal: number
+      readonly updatedAtMs: number
+      readonly foldVersion: number
+    } | null
+  } | null
   readonly onSessionCompleted?: () => void
   readonly orchestrator?: import('./a2a/team-orchestrator.js').TeamOrchestrator
   readonly rateMonitor?: ReturnType<
@@ -442,7 +460,7 @@ export function createBrokerServer(
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS')
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, mcp-session-id, Accept, Authorization',
+      'Content-Type, mcp-session-id, Accept, Authorization, X-SCNS-Cwd',
     )
     if (_req.method === 'OPTIONS') {
       res.status(204).end()
@@ -474,6 +492,37 @@ export function createBrokerServer(
   if (shutdownManager) {
     app.use(shutdownMiddleware(shutdownManager))
   }
+
+  // 5b. Server-side write guard: requests claiming a working directory this
+  //     broker does not serve may read but never write (the global-fallback
+  //     context-bleed fix). Must precede /mcp and every route registration.
+  //     Shares the meta-registry path with /api/meta/resolve below.
+  const guardProjectRoot = options?.projectRoot ?? process.env['BROKER_PROJECT_ROOT'] ?? null
+  const guardMetaRegistryDbPath =
+    options?.metaRegistryDbPath ?? join(resolveScnsHome(), '.scns', 'meta-broker.db')
+  app.use(
+    createWriteGuardMiddleware({
+      projectRoot: guardProjectRoot,
+      projectId: options?.projectId ?? process.env['BROKER_PROJECT_ID'] ?? null,
+      classifyForeignPath: (path: string) => {
+        // Read-only, never-throw registry probe — refusal-path only, so the
+        // per-request open cost lands on the rare 409, not the hot path.
+        if (!existsSync(guardMetaRegistryDbPath)) return null
+        let metaDb: InstanceType<typeof Database> | null = null
+        try {
+          metaDb = new Database(guardMetaRegistryDbPath, { readonly: true, fileMustExist: true })
+          return resolveProjectForPath(metaDb, path) ? 'registered-elsewhere' : 'unregistered'
+        } catch {
+          return null
+        } finally {
+          metaDb?.close()
+        }
+      },
+      onUnclaimedWrite: (path: string) => {
+        logger.debug({ path }, 'write-guard: identity-less write accepted (no cwd claim)')
+      },
+    }),
+  )
 
   const transports = new Map<string, ActiveTransport>()
 
@@ -538,7 +587,14 @@ export function createBrokerServer(
           version: PACKAGE_VERSION,
         })
 
-        registerTools(mcpServer, db, eventLog, options?.projectId, options?.safetyKernel)
+        registerTools(
+          mcpServer,
+          db,
+          eventLog,
+          options?.projectId,
+          options?.safetyKernel,
+          guardProjectRoot,
+        )
         await mcpServer.connect(transport)
         await transport.handleRequest(req, res, req.body)
         return
@@ -653,6 +709,7 @@ export function createBrokerServer(
     costTracker: options?.costTracker,
     sentimentAnalyzer: options?.sentimentAnalyzer,
     negativeMemoryStore: options?.negativeMemoryStore,
+    getAffectStore: options?.getAffectStore,
     onSessionCompleted: options?.onSessionCompleted,
     gitDiffChecker: options?.gitDiffChecker,
   })
@@ -822,6 +879,26 @@ export function createBrokerServer(
       metaDb?.close()
     }
   })
+
+  // 11c-ter. Meta coordination graph — GET-only reads over the same registry,
+  // behind SCNS_META_GRAPH=1 (404 names the flag when dark). Children never
+  // receive the flag and their relocated SCNS_HOME has no registry, so the
+  // graph answers only on the singleton (meta-coordination-graph.md §1).
+  // memorySearch is late-bound via setDashboardDeps, hence the getter.
+  registerMetaGraphRoutes(app, {
+    metaRegistryDbPath,
+    getMemorySearch: () => dashboardDeps.memorySearch,
+    brokerDb: db,
+    // W5 — lets the global brain fold its flag-gated ask-exchange when its
+    // own vault answers an ask (SCNS_AFFECT_ASK_CHANNEL, dark by default).
+    eventLog,
+    ...(options?.metaGraphVaultDbPath ? { vaultDbPath: options.metaGraphVaultDbPath } : {}),
+  })
+
+  // 11c-quater. Directory registration — the ONE deliberate write companion
+  // to the GET-only meta surfaces above, behind the same flag. Writes the
+  // META registry only; the supervisor's own tick spawns the child.
+  registerMetaProjectsRoutes(app, { metaRegistryDbPath })
 
   // 11d. Secret vault fetch — Phase 13.12.17.
   // Guarded by X-SCNS-Internal-Token header (64-hex token generated at

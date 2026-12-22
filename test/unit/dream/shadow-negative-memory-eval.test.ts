@@ -63,7 +63,7 @@ beforeEach(() => {
   shadowTempRoot = join(tmpRoot, 'shadow-parent')
   mkdirSync(vaultDir, { recursive: true })
   mkdirSync(shadowTempRoot, { recursive: true })
-  mkdirSync(join(projectDir, '.github'), { recursive: true })
+  mkdirSync(join(projectDir, '.github', 'instructions'), { recursive: true })
 })
 
 afterEach(() => {
@@ -191,9 +191,7 @@ describe('shadow temp-dir assertion is scoped, not global (#54 item 1)', () => {
 
       // The decoy is genuinely visible to the OLD global scan — without this
       // the test could pass for the wrong reason (no interference to ignore).
-      const globalScan = readdirSync(tmpdir()).filter((n) =>
-        n.startsWith('scns-negmem-shadow-'),
-      )
+      const globalScan = readdirSync(tmpdir()).filter((n) => n.startsWith('scns-negmem-shadow-'))
       expect(globalScan, 'decoy must be visible globally, else nothing is proven').toContain(
         basename(decoy),
       )
@@ -221,15 +219,17 @@ describe('runShadowNegativeMemoryEval — skips WITHOUT a temp dir', () => {
     expect(shadowTempDirs()).toHaveLength(0)
   })
 
-  it('returns ran=false when the live instructions file is absent', async () => {
+  it('runs from a header-only seed when the live instructions file is absent (fresh instance)', async () => {
     seedMemory(SAFE_RULE, 'mem-safe')
 
     const res = await runShadow()
 
-    expect(res.ran).toBe(false)
-    expect(res.skipReason).toBe('no-live-instructions-file')
-    expect(res.shadowRoot).toBeNull()
-    expect(shadowTempDirs()).toHaveLength(0)
+    // Issue #66: the standalone managed file only exists once the first apply
+    // creates it, so an absent live file is a fresh instance, not a skip —
+    // and the shadow run STILL never creates the live file.
+    expect(res.ran).toBe(true)
+    expect(res.adopted.map((a) => a.rule)).toEqual([SAFE_RULE])
+    expect(existsSync(join(projectDir, TARGET_FILE))).toBe(false)
   })
 })
 

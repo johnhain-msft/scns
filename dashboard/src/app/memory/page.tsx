@@ -29,7 +29,7 @@ interface MemoryResult {
   [key: string]: unknown
 }
 
-type TabId = 'lessons' | 'scoped' | 'negative' | 'archive' | 'tiers' | 'search'
+type TabId = 'lessons' | 'scoped' | 'archive' | 'tiers' | 'search'
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`

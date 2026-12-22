@@ -18,6 +18,8 @@ import {
   OtelTracesQuerySchema,
   OtelTimeseriesQuerySchema,
   ExtensionContextSchema,
+  AskFeedbackSchema,
+  MemoryRememberSchema,
   MemoryStoreSchema,
   CreateNegativeMemorySchema,
   HeuristicNegativeMemorySchema,
@@ -25,6 +27,7 @@ import {
   NegativeMemorySearchSchema,
 } from '../schemas.js'
 import { SuggestionInputSchema, SuggestionSchema } from '../../suggest/types.js'
+import { deriveRememberKey } from '../../memory/remember.js'
 import { randomUUID } from 'node:crypto'
 import { ZodError } from 'zod'
 import {
@@ -33,6 +36,8 @@ import {
   NEGATIVE_RULE_RELEVANCE_FLOOR,
   type ClassifiableNegativeMemory,
 } from '../../memory/negative-memory-applicator.js'
+import { applyDial, GUARDRAIL_FLOOR_DIAL } from '../../affect/dials.js'
+import { SCNS_CWD_CONTEXT, type ScnsCwdContext } from '../middleware/write-guard.js'
 import {
   injectionRelevanceEnabled,
   makePromptRelevanceScorer,
@@ -146,6 +151,60 @@ function listRecentRealMessages(
 export interface DashboardRouteDeps {
   readonly db: Database.Database
   readonly eventLog: EventLog
+  /**
+   * #104 — per-session affect state, late-bound (setDashboardDeps) and
+   * present only when the affect service is enabled (SCNS_AFFECT=1).
+   * Absent → GET /api/affect/:sessionId answers 404 and the context
+   * response carries no affect field; the flag-off context response is
+   * golden-tested as unchanged.
+   */
+  readonly affectStore?: {
+    get(sessionId: string): {
+      readonly sessionId: string
+      readonly valence: number
+      readonly arousal: number
+      readonly updatedAtMs: number
+      readonly counts: {
+        readonly events: number
+        readonly failures: number
+        readonly denials: number
+        readonly errors: number
+        /** #112 — human corrections recognized by authorship + sentiment. */
+        readonly corrections?: number
+      }
+      readonly foldVersion: number
+      /** #112 — five-corner projection of the decayed state. */
+      readonly shares?: {
+        readonly rest: number
+        readonly flow: number
+        readonly settled: number
+        readonly alarm: number
+        readonly stuck: number
+      }
+      /** #112 — the repository mood this session decays toward. */
+      readonly mood?: { readonly valence: number; readonly arousal: number }
+    } | null
+  }
+  /**
+   * #113 (generalized) — situational recall, DARK behind
+   * SCNS_AFFECT_RECALL=1. Absent → POST /api/affect/recall answers 404 and
+   * nothing is ever injected. `recallForSuccess` is the surprising-success
+   * trigger (recall is not negative-only); optional so a minimal dep still
+   * fits.
+   */
+  readonly failureRecall?: {
+    recallForFailure(sessionId: string, tool: string): Promise<string | null>
+    recallForSuccess?(sessionId: string, tool: string): Promise<string | null>
+  }
+  /** #106 — the affect gain resolved at startup (0 = every dial at base). */
+  readonly affectGain?: number
+  /**
+   * #107 — pre-tool check-in, STRICTLY OPT-IN (SCNS_AFFECT_ASK=1).
+   * Absent → the failure-consult response never carries checkIn: true.
+   */
+  readonly pretoolCheckin?: {
+    shouldCheckIn(sessionId: string): boolean
+  }
   /** WI-6 — execute a scheduled task's real handler (dashboard run-now). */
   readonly schedulerRunNow?: (taskId: string) => Promise<'ran' | 'no-task' | 'no-handler'>
   readonly dreamDaemon?: {
@@ -186,12 +245,26 @@ export interface DashboardRouteDeps {
     }>
   }
   readonly memorySearch?: {
-    search(query: string, topK: number): Promise<unknown>
+    search(query: string, topK: number, opts?: { skipExperience?: boolean }): Promise<unknown>
     briefing?(
       query: string,
       topK: number,
-      opts?: { sessionId?: string; cwd?: string },
+      opts?: { sessionId?: string; cwd?: string; skipExperience?: boolean },
     ): Promise<unknown>
+    /**
+     * #105 — annotate the retrieval-moment affect sample onto the experience
+     * row a briefing just created. Wired only alongside the affect service;
+     * the store side is first-write-wins and fail-safe.
+     */
+    annotateAffect?(
+      experienceId: number,
+      annotation: {
+        readonly valence: number
+        readonly arousal: number
+        readonly capturedAtMs: number
+        readonly foldVersion: number
+      },
+    ): void
   }
   readonly memoryStats?: {
     getStats(): unknown
@@ -206,6 +279,15 @@ export interface DashboardRouteDeps {
   }
   readonly memoryStore?: {
     store(key: string, value: string): Promise<{ stored: boolean; key: string }>
+  }
+  /**
+   * W4 verb (a) — the ask feedback verb. Creates AND settles the experience row in one explicit
+   * action (see memory/ask-feedback.ts); wired only when the broker has an experience store.
+   */
+  readonly experienceFeedback?: {
+    record(
+      input: import('../../memory/ask-feedback.js').AskFeedbackInput,
+    ): import('../../memory/ask-feedback.js').AskFeedbackResult | null
   }
   /**
    * #71 — explicit, project-bound memory deletion executed INSIDE the owning broker, so no second
@@ -722,6 +804,18 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
 
   // ── Memory Routes ─────────────────────────────────────────────
 
+  // W5 — the ask channel itself feeds affect, dark behind
+  // SCNS_AFFECT_ASK_CHANNEL (default OFF everywhere, children included;
+  // it arrives only by the operator's deliberate flip — never set by
+  // buildChildSpawnSpec, pinned by test). Flag on, the broker folds ONE
+  // ask-exchange affect input per ask it ANSWERS on its own search
+  // surface — this route is that surface for both a dashboard search and
+  // the meta ask fan-out reaching a child. Mood only: no experience rows,
+  // no memory writes, no recall consults ride this path. The emit is
+  // session-less by construction (these requests carry no session id), so
+  // the fold moves only the repository mood.
+  const askChannelEnabled = (): boolean => process.env['SCNS_AFFECT_ASK_CHANNEL'] === '1'
+
   app.get('/api/memory/search', async (req: Request, res: Response, next) => {
     try {
       if (!deps.memorySearch) {
@@ -730,10 +824,47 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
       }
       const q = (req.query['q'] as string) || ''
       const topK = Math.min(Math.max(parseInt(req.query['top_k'] as string, 10) || 10, 1), 100)
-      const out = await deps.memorySearch.search(q, topK)
+      // Write-guard rider: the search itself is a read and always answers,
+      // but the retrieval_experience row it normally appends is a WRITE —
+      // a request claiming a foreign cwd gets results with no row and no
+      // experienceId (nothing for it to settle a verdict onto later).
+      // `experience=0` opts out explicitly — the meta coordination graph's
+      // fan-out uses it so a cross-broker read leaves this broker's
+      // learning loop untouched (meta-coordination-graph.md §7).
+      const cwdCtx = res.locals[SCNS_CWD_CONTEXT] as ScnsCwdContext | undefined
+      const foreignCwd = !!(cwdCtx && cwdCtx.claimed !== null && !cwdCtx.served)
+      const skipExperience = foreignCwd || req.query['experience'] === '0'
+      const out = await deps.memorySearch.search(
+        q,
+        topK,
+        skipExperience ? { skipExperience: true } : undefined,
+      )
+      // W5 — this broker answered an ask (empty queries are not asks).
+      // Emitted AFTER the search succeeded, guarded both ways: the flag
+      // keeps the dark baseline at literally zero events, and an emission
+      // failure must never break the answer.
+      if (askChannelEnabled() && q.trim() !== '') {
+        try {
+          eventLog.affectInput(null, { kind: 'ask-exchange', surface: 'memory-search' })
+        } catch {
+          /* an affect emission must never break an answer */
+        }
+      }
       // T024 [US2]: the live adapter returns { results, experienceId } so the human verdict can bind
       // per-attempt; a legacy array-shaped adapter is wrapped unchanged.
-      res.json(out !== null && typeof out === 'object' && 'results' in out ? out : { results: out })
+      const shaped =
+        out !== null && typeof out === 'object' && 'results' in out ? out : { results: out }
+      if (
+        skipExperience &&
+        shaped !== null &&
+        typeof shaped === 'object' &&
+        'experienceId' in shaped
+      ) {
+        const { experienceId: _dropped, ...rest } = shaped as Record<string, unknown>
+        res.json(rest)
+        return
+      }
+      res.json(shaped)
     } catch (err) {
       next(err)
     }
@@ -792,6 +923,71 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
       const key = parsed.data.key.endsWith('.md') ? parsed.data.key : `${parsed.data.key}.md`
       const result = await deps.memoryStore.store(key, parsed.data.value)
       res.json(result)
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  // ── "Remember this" — the explicit human memory verb ───────────
+  //
+  // A person tells THIS brain to keep something (W4 verb (b), 2026-12-07). The write lands on
+  // the broker that OWNS the memory — the simple surfaces post straight to the owning child (or
+  // here, for the shared brain); the meta layer coordinates reads and never forwards a write.
+  // The standing write-guard already covers it: an operator surface (dashboard/CLI) carries no
+  // cwd claim and passes; a foreign-cwd claim is refused like any other write. The server
+  // derives the key so every kept note lands under `remember/` — path-as-provenance marking it
+  // human-explicit, the one memory class that needs no harvest — and the person's words are
+  // stored VERBATIM (no header line to pollute retrieval snippets).
+
+  app.post('/api/memory/remember', async (req: Request, res: Response, next) => {
+    try {
+      if (!deps.memoryStore) {
+        res.status(503).json({ error: 'Memory store not initialized', stored: false })
+        return
+      }
+      const parsed = MemoryRememberSchema.safeParse(req.body)
+      if (!parsed.success) {
+        res
+          .status(400)
+          .json({ error: parsed.error.issues[0]?.message ?? 'Invalid request', stored: false })
+        return
+      }
+      const key = deriveRememberKey(parsed.data.text, new Date())
+      const result = await deps.memoryStore.store(key, parsed.data.text)
+      res.json({ ...result, rememberedAs: key })
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  // ── Ask feedback — the explicit human outcome verb ──────────────
+  //
+  // W4 verb (a), 2026-12-07: an ask writes NOTHING (the proven-zero baseline) — this verb
+  // reverses that deliberately, only when the person acts. The row is created at FEEDBACK time
+  // from the exchange the person judged, and the human outcome settles in the same action with
+  // provenance `human-feedback:<context>` — an outcome-in-context, never a bare verdict (the
+  // schema refuses an empty context). Posted to the broker that OWNS the answering brain, same
+  // routing as the remember verb; fan-out answers get per-brain feedback, never one global one.
+
+  app.post('/api/experience/feedback', (req: Request, res: Response, next) => {
+    try {
+      if (!deps.experienceFeedback) {
+        res.status(503).json({ error: 'Experience store not initialized', recorded: false })
+        return
+      }
+      const parsed = AskFeedbackSchema.safeParse(req.body)
+      if (!parsed.success) {
+        res
+          .status(400)
+          .json({ error: parsed.error.issues[0]?.message ?? 'Invalid request', recorded: false })
+        return
+      }
+      const result = deps.experienceFeedback.record(parsed.data)
+      if (result === null) {
+        res.status(500).json({ error: 'experience store refused the row', recorded: false })
+        return
+      }
+      res.json({ recorded: true, ...result })
     } catch (err) {
       next(err)
     }
@@ -1065,6 +1261,84 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
     }
   })
 
+  // #104 — read-only affect snapshot. Answers 404 while the affect service
+  // is not enabled/wired; exposure only, nothing consumes this to change
+  // behavior (that is #106, gated on #105's offline validation).
+  app.get('/api/affect/:sessionId', (req: Request, res: Response, next) => {
+    try {
+      if (!deps.affectStore) {
+        res.status(404).json({ error: 'affect state not enabled (SCNS_AFFECT=1)' })
+        return
+      }
+      const snapshot = deps.affectStore.get(param(req, 'sessionId'))
+      if (!snapshot) {
+        res.status(404).json({ error: 'no affect state recorded for this session' })
+        return
+      }
+      res.json({
+        sessionId: snapshot.sessionId,
+        valence: snapshot.valence,
+        arousal: snapshot.arousal,
+        updatedAt: new Date(snapshot.updatedAtMs).toISOString(),
+        counts: snapshot.counts,
+        foldVersion: snapshot.foldVersion,
+        // #112 — additive exposure; absent on a fold that predates them.
+        ...(snapshot.shares ? { shares: snapshot.shares } : {}),
+        ...(snapshot.mood ? { mood: snapshot.mood } : {}),
+      })
+    } catch (err) {
+      next(err)
+    }
+  })
+
+  // #113/#107 — the surprise consult: the extension calls this on a FAILED
+  // tool (the rare path; ordinary successes keep fire-and-forget), and —
+  // once the extension's success path activates — on a locally-gated
+  // surprising success (`event: 'success'`; the server's expectation gate
+  // stays authoritative either way). The response carries the recall text
+  // (#113, SCNS_AFFECT_RECALL=1) and the pre-tool check-in arm (#107,
+  // SCNS_AFFECT_ASK=1) — each field gated by its own service, both strictly
+  // opt-in. 404 while NEITHER is enabled — the extension's fetch helper
+  // degrades that to null, which is the fail-open posture end to end.
+  app.post('/api/affect/recall', (req: Request, res: Response, next) => {
+    try {
+      if (!deps.failureRecall && !deps.pretoolCheckin) {
+        res.status(404).json({
+          error: 'failure consult not enabled (SCNS_AFFECT_RECALL=1 / SCNS_AFFECT_ASK=1)',
+        })
+        return
+      }
+      const body = req.body as { sessionId?: unknown; tool?: unknown; event?: unknown }
+      const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
+      const tool = typeof body?.tool === 'string' ? body.tool : ''
+      const event = body?.event === 'success' ? 'success' : 'failure'
+      if (!sessionId || !tool) {
+        res.json({ recall: null, checkIn: false })
+        return
+      }
+      let checkIn = false
+      try {
+        checkIn = deps.pretoolCheckin?.shouldCheckIn(sessionId) ?? false
+      } catch {
+        checkIn = false
+      }
+      const recallService = deps.failureRecall
+      if (!recallService) {
+        res.json({ recall: null, checkIn })
+        return
+      }
+      const lookup =
+        event === 'success'
+          ? (recallService.recallForSuccess?.(sessionId, tool) ?? Promise.resolve(null))
+          : recallService.recallForFailure(sessionId, tool)
+      lookup
+        .then((recall) => res.json({ recall, checkIn }))
+        .catch(() => res.json({ recall: null, checkIn }))
+    } catch (err) {
+      next(err)
+    }
+  })
+
   app.post('/api/extension/context', async (req: Request, res: Response, next) => {
     try {
       const parsed = ExtensionContextSchema.safeParse(req.body)
@@ -1072,6 +1346,31 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
         res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid request' })
         return
       }
+
+      // Write-guard rider: the briefing is a read (an unregistered cwd may
+      // ask the global brain questions) but the retrieval_experience row it
+      // creates is a WRITE. A request claiming a foreign cwd is served the
+      // briefing with no experience row, no experienceId, and no affect
+      // annotation — nothing it can settle onto or feed back later.
+      const ctxCwd = res.locals[SCNS_CWD_CONTEXT] as ScnsCwdContext | undefined
+      const foreignCwd = !!(ctxCwd && ctxCwd.claimed !== null && !ctxCwd.served)
+
+      // #104 — optional affect snapshot rider: present only when the affect
+      // service is enabled AND this session has recorded state. Exposure
+      // only; the extension consumes nothing from it yet.
+      const affectSnapshot =
+        deps.affectStore && parsed.data.sessionId
+          ? deps.affectStore.get(parsed.data.sessionId)
+          : null
+      const affectField = affectSnapshot
+        ? {
+            affect: {
+              valence: affectSnapshot.valence,
+              arousal: affectSnapshot.arousal,
+              updatedAtMs: affectSnapshot.updatedAtMs,
+            },
+          }
+        : {}
 
       const parts: string[] = []
       let memoriesUsed = 0
@@ -1102,6 +1401,7 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
               ...(parsed.data.clientTimeoutMs
                 ? { clientTimeoutMs: parsed.data.clientTimeoutMs }
                 : {}),
+              ...(foreignCwd ? { skipExperience: true } : {}),
             })) as {
               text?: string
               chunkIds?: readonly number[]
@@ -1113,7 +1413,11 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
             }
             if (typeof b?.experienceId === 'number') experienceId = b.experienceId
           } else {
-            const results = (await deps.memorySearch.search(parsed.data.prompt, 5)) as {
+            const results = (await deps.memorySearch.search(
+              parsed.data.prompt,
+              5,
+              foreignCwd ? { skipExperience: true } : undefined,
+            )) as {
               results?: readonly { content?: string }[]
             }
             if (results?.results?.length) {
@@ -1128,6 +1432,24 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
           }
         } catch {
           // Memory search failed, continue without
+        }
+      }
+
+      // #105 — annotate the retrieval-moment affect sample onto the
+      // experience row this request just created. The snapshot was taken at
+      // request arrival — BEFORE the briefing ran — so the capture point
+      // precedes anything the outcome could contaminate. Flag off → no
+      // affectStore → no snapshot → the columns stay NULL (golden-tested).
+      if (affectSnapshot && experienceId !== undefined && experienceId > 0) {
+        try {
+          deps.memorySearch?.annotateAffect?.(experienceId, {
+            valence: affectSnapshot.valence,
+            arousal: affectSnapshot.arousal,
+            capturedAtMs: affectSnapshot.updatedAtMs,
+            foldVersion: affectSnapshot.foldVersion,
+          })
+        } catch {
+          // an annotation must never affect the response
         }
       }
 
@@ -1173,11 +1495,35 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
           // Relevance for rules runs AFTER the critic gate (quality first, topicality second)
           // and keeps a floor: pinned rules always inject, and universally-phrased guardrails
           // top up to NEGATIVE_RULE_RELEVANCE_FLOOR when the prompt matches fewer than that.
+          // #106 — the guardrail-floor dial: more learned "avoid" rules
+          // circulate when the state is degraded. Gain 0 or no snapshot ⇒
+          // the base floor exactly (golden-tested).
+          const dialedFloor =
+            affectSnapshot?.shares && (deps.affectGain ?? 0) > 0
+              ? Math.round(
+                  applyDial(
+                    NEGATIVE_RULE_RELEVANCE_FLOOR,
+                    GUARDRAIL_FLOOR_DIAL,
+                    affectSnapshot.shares,
+                    deps.affectGain ?? 0,
+                  ),
+                )
+              : NEGATIVE_RULE_RELEVANCE_FLOOR
+          if (dialedFloor !== NEGATIVE_RULE_RELEVANCE_FLOOR) {
+            logger.info(
+              {
+                sessionId: parsed.data.sessionId,
+                dial: 'guardrail-floor',
+                base: NEGATIVE_RULE_RELEVANCE_FLOOR,
+                dialed: dialedFloor,
+                shares: affectSnapshot?.shares,
+              },
+              'affect dial applied',
+            )
+          }
           const rules = selectInjectableNegativeRules(negMemories, {
             limit: 10,
-            ...(relevanceScore
-              ? { relevance: { score: relevanceScore, floor: NEGATIVE_RULE_RELEVANCE_FLOOR } }
-              : {}),
+            ...(relevanceScore ? { relevance: { score: relevanceScore, floor: dialedFloor } } : {}),
           }).map((rule) => {
             const category = categoryOf.get(rule)
             return `- ${rule}${category ? ` [${category}]` : ''}`
@@ -1198,6 +1544,7 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
           memoriesUsed: 0,
           suggestionsUsed: 0,
           ...(experienceId !== undefined ? { experienceId } : {}),
+          ...affectField,
         })
         return
       }
@@ -1207,6 +1554,7 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
         memoriesUsed,
         suggestionsUsed,
         ...(experienceId !== undefined ? { experienceId } : {}),
+        ...affectField,
       })
     } catch (err) {
       next(err)

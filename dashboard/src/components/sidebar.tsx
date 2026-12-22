@@ -5,6 +5,7 @@ import { usePathname } from 'next/navigation'
 
 const NAV_ITEMS = [
   { href: '/', label: 'Overview', icon: '🏠' },
+  { href: '/ask', label: 'Ask', icon: '💬' },
   { href: '/orchestrator', label: 'Orchestrator', icon: '🎼' },
   { href: '/sessions', label: 'Sessions', icon: '🖥️' },
   { href: '/teams', label: 'Teams', icon: '👥' },
@@ -19,10 +20,17 @@ const NAV_ITEMS = [
   { href: '/traces', label: 'Traces', icon: '📈' },
   { href: '/metrics', label: 'Metrics', icon: '📊' },
   { href: '/settings/otel', label: 'OTel Settings', icon: '⚙️' },
+  { href: '/simple', label: 'Simple mode', icon: '🪴' },
 ] as const
 
 export function Sidebar() {
   const pathname = usePathname()
+
+  // Simple mode (non-technical-ui.md Phase 1) carries its own chrome — the
+  // operator navigation never appears on the person-facing surface.
+  if (pathname.startsWith('/simple')) {
+    return null
+  }
 
   return (
     <nav

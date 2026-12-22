@@ -105,7 +105,7 @@ export const SessionHookEventSchema = z.object({
   sessionId: z.string().max(256).optional(),
   tool: z.string().max(256).optional(),
   timestamp: z.string().min(1, 'timestamp is required').max(64),
-  metadata: z.record(z.unknown()).optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   model: z.string().max(128).optional(),
   toolArgs: z.string().max(65536).optional(),
   toolResult: z.string().max(65536).optional(),
@@ -194,6 +194,31 @@ export const ExtensionContextSchema = z.object({
 export const MemoryStoreSchema = z.object({
   key: z.string().min(1).max(256),
   value: z.string().min(1).max(65536),
+})
+
+/** "Remember this" — the explicit human memory verb. The server derives the key
+ *  (remember/<date>-<slug>-<entropy>.md); the person supplies only their words. */
+export const MemoryRememberSchema = z.object({
+  text: z.string().min(1).max(65536),
+})
+
+/** POST /api/experience/feedback — the ask feedback verb (W4 verb (a)). `context` is required:
+ *  the label is an outcome-IN-CONTEXT, never a bare thumbs up/down. */
+export const AskFeedbackSchema = z.object({
+  question: z.string().min(1).max(10_000),
+  answer: z.string().min(1).max(20_000),
+  answeredBy: z.string().min(1).max(256),
+  outcome: z.number().min(0).max(1),
+  context: z.string().min(1).max(500),
+  askedAt: z.string().max(64).optional(),
+  affect: z
+    .object({
+      valence: z.number().min(-1).max(1),
+      arousal: z.number().min(0).max(1),
+      capturedAtMs: z.number().int().positive(),
+      foldVersion: z.number().int().positive(),
+    })
+    .optional(),
 })
 
 // ── Negative Memory schemas ───────────────────────────────────────────────

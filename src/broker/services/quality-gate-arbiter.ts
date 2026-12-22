@@ -668,6 +668,12 @@ export function detectStagedKernelEdits(
  *
  * `fileIO` is injectable for tests; production callers pass defaults.
  */
+// NOTE (issue #66): this gate is scoped to the LEGACY tracked location. Since
+// the managed block moved to an untracked instructions file, upstream HEAD no
+// longer carries a block and the gate is dormant on fresh installs — it stays
+// because installs mid-migration still have the block in THEIR HEAD, and the
+// HEAD-baseline check makes it a no-op everywhere else. An untracked file
+// cannot be erased by a commit, so no new-path equivalent is needed.
 export function checkNegativeMemoriesPreserved(
   run: (cmd: string, cwd: string) => RunResult,
   worktreePath: string,

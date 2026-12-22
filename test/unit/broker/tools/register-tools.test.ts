@@ -9,17 +9,27 @@ import {
 } from '../../../../src/broker/storage/repositories/session-repository.js'
 
 // ── McpServer mock ──────────────────────────────────────────
-// Capture handlers registered via server.tool() so we can invoke them directly.
+// Capture handlers registered via server.registerTool() so we can invoke
+// them directly.
 
 type ToolHandler = (args: Record<string, unknown>) => Promise<{
   content: Array<{ type: 'text'; text: string }>
   isError?: boolean
 }>
 
+interface ToolConfig {
+  title?: string
+  description?: string
+  inputSchema?: Record<string, unknown>
+  annotations?: Record<string, unknown>
+}
+
 interface CapturedTool {
   name: string
+  title: string
   description: string
   schema: Record<string, unknown>
+  annotations: Record<string, unknown>
   handler: ToolHandler
 }
 
@@ -27,16 +37,16 @@ function createMockServer() {
   const tools = new Map<string, CapturedTool>()
 
   const server = {
-    tool: vi.fn(
-      (
-        name: string,
-        description: string,
-        schema: Record<string, unknown>,
-        handler: ToolHandler,
-      ) => {
-        tools.set(name, { name, description, schema, handler })
-      },
-    ),
+    registerTool: vi.fn((name: string, config: ToolConfig, handler: ToolHandler) => {
+      tools.set(name, {
+        name,
+        title: config.title ?? '',
+        description: config.description ?? '',
+        schema: config.inputSchema ?? {},
+        annotations: config.annotations ?? {},
+        handler,
+      })
+    }),
   }
 
   return {
@@ -81,7 +91,7 @@ describe('registerTools', () => {
 
   describe('tool registration', () => {
     it('registers all tools', () => {
-      expect(tools.size).toBe(11)
+      expect(tools.size).toBe(12)
     })
 
     it('registers expected tool names', () => {
@@ -99,6 +109,7 @@ describe('registerTools', () => {
           'list_sessions',
           'register_role',
           'list_roles',
+          'ask_meta_graph',
         ]),
       )
     })
@@ -106,6 +117,89 @@ describe('registerTools', () => {
     it('each tool has a non-empty description', () => {
       for (const [, tool] of tools) {
         expect(tool.description).toBeTruthy()
+      }
+    })
+
+    it('each tool declares a title and the complete MCP annotation set', () => {
+      // Clients use these hints to reason about side effects; a missing hint
+      // falls back to a spec default (destructiveHint=true, openWorldHint=true)
+      // that misdescribes most broker tools, so every hint must be explicit.
+      for (const [name, tool] of tools) {
+        expect(tool.title, `${name} must declare a title`).toBeTruthy()
+        for (const hint of [
+          'readOnlyHint',
+          'destructiveHint',
+          'idempotentHint',
+          'openWorldHint',
+        ] as const) {
+          expect(typeof tool.annotations[hint], `${name} must declare ${hint}`).toBe('boolean')
+        }
+      }
+    })
+
+    it('read-only tools are marked as such', () => {
+      for (const name of ['get_messages', 'list_roles', 'list_sessions', 'ask_meta_graph']) {
+        expect(tools.get(name)!.annotations['readOnlyHint'], `${name}`).toBe(true)
+      }
+    })
+  })
+
+  // ── ask_meta_graph (W3) ─────────────────────────────────────
+
+  describe('ask_meta_graph', () => {
+    it('GETs the singleton ask route and renders the answer as text', async () => {
+      const { createServer } = await import('node:http')
+      const requests: Array<{ method: string; url: string }> = []
+      const singleton = createServer((req, res) => {
+        requests.push({ method: req.method ?? '', url: req.url ?? '' })
+        res.setHeader('Content-Type', 'application/json')
+        res.end(
+          JSON.stringify({
+            available: true,
+            question: 'parser',
+            answers: [
+              {
+                projectId: 'atlas',
+                hits: [{ filePath: 'lessons/p.md', snippet: 'the parser lesson', score: null }],
+              },
+            ],
+            global: { queried: false },
+            skipped: [],
+            state: null,
+          }),
+        )
+      })
+      await new Promise<void>((resolve) => singleton.listen(0, resolve))
+      const port = (singleton.address() as { port: number }).port
+      const prev = process.env['SCNS_SINGLETON_BROKER_URL']
+      process.env['SCNS_SINGLETON_BROKER_URL'] = `http://127.0.0.1:${port}`
+      try {
+        const result = await tools.get('ask_meta_graph')!.handler({ question: 'parser' })
+        expect(result.isError).toBeUndefined()
+        const text = result.content[0]!.text
+        expect(text).toContain("atlas's broker says:")
+        expect(text).toContain('the parser lesson')
+        // The tool can only GET — structural read-only.
+        expect(requests).toHaveLength(1)
+        expect(requests[0]!.method).toBe('GET')
+        expect(requests[0]!.url).toContain('q=parser')
+      } finally {
+        if (prev === undefined) delete process.env['SCNS_SINGLETON_BROKER_URL']
+        else process.env['SCNS_SINGLETON_BROKER_URL'] = prev
+        await new Promise<void>((resolve) => singleton.close(() => resolve()))
+      }
+    })
+
+    it('degrades to a plain error when the singleton is unreachable', async () => {
+      const prev = process.env['SCNS_SINGLETON_BROKER_URL']
+      process.env['SCNS_SINGLETON_BROKER_URL'] = 'http://127.0.0.1:1'
+      try {
+        const result = await tools.get('ask_meta_graph')!.handler({ question: 'anything' })
+        expect(result.isError).toBe(true)
+        expect(parseResult(result).error).toContain('could not reach')
+      } finally {
+        if (prev === undefined) delete process.env['SCNS_SINGLETON_BROKER_URL']
+        else process.env['SCNS_SINGLETON_BROKER_URL'] = prev
       }
     })
   })
@@ -159,7 +253,9 @@ describe('registerTools', () => {
       const handler = tools.get('register_session')!.handler
       await handler({ id: 'dup', purpose: 'first', working_dir: '/w' })
       testDb.db
-        .prepare("UPDATE sessions SET status = 'expired', archived_at = datetime('now') WHERE id = 'dup'")
+        .prepare(
+          "UPDATE sessions SET status = 'expired', archived_at = datetime('now') WHERE id = 'dup'",
+        )
         .run()
 
       const result = await handler({ id: 'dup', purpose: 'second', working_dir: '/w' })

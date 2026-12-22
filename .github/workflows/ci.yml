@@ -19,13 +19,13 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, preview]
     # Tags trigger the release job below. Without this the `refs/tags/v*`
     # condition on that job could never be true, because a `branches` filter
     # alone excludes tag pushes outright.
     tags: ['v*']
   pull_request:
-    branches: [main]
+    branches: [main, preview]
   workflow_dispatch:
 
 # A push storm on one ref should cost one run, not one run per push.
@@ -36,7 +36,52 @@ concurrency:
 permissions:
   contents: read
 
+# onnxruntime-node's install script downloads the CUDA EP binaries on Linux by
+# default. Upstream deleted the v1.21.0 linux-x64-gpu release asset on
+# 2026-11-18, turning every `npm ci` on these runners into a 404. The runners
+# have no GPU and the CUDA EP was never used here, so pin the skip the
+# installer documents — an upstream asset deletion must not take the gate
+# down (same failure class as the fastembed GCS bucket death, 2026-10).
+# Asserted by test/unit/ci/ci-workflow.test.ts.
+env:
+  npm_config_onnxruntime_node_install_cuda: skip
+
 jobs:
+  leak-sweep:
+    name: leak sweep (instance artifacts)
+    runs-on: ubuntu-latest
+    # Pure git queries over the checkout — no install, so keep it tight.
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: No tracked databases or Windows module caches
+        run: |
+          bad=$(git ls-files '*.db' '*.db-wal' '*.db-shm' '*.sqlite' '*.sqlite3' 'Microsoft/**')
+          if [ -n "$bad" ]; then
+            echo "$bad"
+            echo "::error::tracked instance artifacts found (databases / Microsoft/)"
+            exit 1
+          fi
+      - name: No runtime soak evidence newer than the public cut
+        # Historical soak captures were sanitized at the 2026-11-02 fresh cut
+        # and stay tracked. Runtime writers moved to ~/.scns/evidence/ and
+        # docs/evidence/ is gitignored (issue #66), so a new file here means
+        # someone force-added one — refuse it. ISO-dated filenames compare
+        # lexicographically.
+        run: |
+          git ls-files 'docs/evidence/auto-restart-soak-*' \
+            | awk -F 'auto-restart-soak-' '$2 > "2026-11-02" { print "NEW: " $0; bad = 1 } END { exit bad }'
+      - name: No machine-local home paths in tracked text
+        # The repo-owner's real home path must never appear in tracked content.
+        # Fake fixture homes (/Users/test, /Users/you, __HOME__) are fine and
+        # common in tests and plist templates, so the check is this narrow.
+        run: |
+          pattern='/(Users|home)/johnhain'
+          if git grep -nIE "$pattern" -- ':!.github/workflows/ci.yml'; then
+            echo "::error::machine-local home path found in tracked content"
+            exit 1
+          fi
+
   quality:
     name: lint · format · types
     runs-on: ubuntu-latest
@@ -79,10 +124,11 @@ jobs:
       # One bad major must not hide the state of the others.
       fail-fast: false
       matrix:
-        # Every major claimed by package.json#engines.node. Each exercises a
-        # different better-sqlite3 prebuild ABI, which is the thing that
-        # actually breaks when the range claim goes stale.
-        node-version: [20, 22, 23, 24, 25]
+        # Every major claimed by package.json#engines.node. better-sqlite3 13
+        # is N-API (one bundled prebuild per platform, no per-major ABI), so
+        # this spread now guards per-major runtime behaviour — an engines
+        # claim no job runs is a promise nothing checks.
+        node-version: [22, 23, 24, 25, 26]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

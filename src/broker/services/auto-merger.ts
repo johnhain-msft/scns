@@ -35,10 +35,7 @@
 
 import type Database from 'better-sqlite3'
 import type { EventLog } from './event-log.js'
-import type {
-  EventDispatcher,
-  TypedEvent,
-} from '../event-dispatcher.js'
+import type { EventDispatcher, TypedEvent } from '../event-dispatcher.js'
 import { logger } from '../../shared/logger.js'
 import { defaultRunCommand, type RunResult } from './quality-gate-arbiter.js'
 import { classifyChangeset } from './qg-changeset-classifier.js'
@@ -216,18 +213,13 @@ export function evaluateSafetyGates(
   }
 
   // Compute the diff between main and branch (used by next 4 gates).
-  const diffNames = run(
-    `git diff --name-only main...${JSON.stringify(branch)}`,
-    projectRoot,
-  )
+  const diffNames = run(`git diff --name-only main...${JSON.stringify(branch)}`, projectRoot)
   const changedFiles = diffNames.ok
     ? (diffNames.stdout || '').split('\n').filter((f) => f.length > 0)
     : []
 
   // Gate: no forbidden files
-  const forbiddenTouched = changedFiles.filter((f) =>
-    options.forbiddenFiles.includes(f),
-  )
+  const forbiddenTouched = changedFiles.filter((f) => options.forbiddenFiles.includes(f))
   outcomes.push({
     gate: 'no-forbidden-files',
     passed: forbiddenTouched.length === 0,
@@ -271,13 +263,14 @@ export function evaluateSafetyGates(
           : `QG-infrastructure change requires human review: ${classification.qgInfraFiles.join(', ')}`,
   })
 
-  // Gate: no negative-memories block edit
+  // Gate: no negative-memories block edit. Covers the legacy tracked location
+  // AND the standalone managed file (untracked by policy, but a branch could
+  // force-add it — issue #66).
   const negMemDiff = run(
-    `git diff main...${JSON.stringify(branch)} -- .github/copilot-instructions.md`,
+    `git diff main...${JSON.stringify(branch)} -- .github/copilot-instructions.md .github/instructions/scns-learned.instructions.md`,
     projectRoot,
   )
-  const touchedNegMem =
-    negMemDiff.ok && /SCNS:negative-memories/.test(negMemDiff.stdout || '')
+  const touchedNegMem = negMemDiff.ok && /SCNS:negative-memories/.test(negMemDiff.stdout || '')
   outcomes.push({
     gate: 'no-neg-mem-edit',
     passed: !touchedNegMem,
@@ -300,10 +293,7 @@ export function evaluateSafetyGates(
   })
 
   // Gate: diff size bounded
-  const numstat = run(
-    `git diff --numstat main...${JSON.stringify(branch)}`,
-    projectRoot,
-  )
+  const numstat = run(`git diff --numstat main...${JSON.stringify(branch)}`, projectRoot)
   let totalLines = 0
   if (numstat.ok) {
     for (const line of (numstat.stdout || '').split('\n')) {
@@ -333,9 +323,17 @@ export function evaluateSafetyGates(
 // ── Pure merge execution (exported for tests) ────────────────────────
 
 /**
- * Tree paths the broker rewrites out-of-band (dream daemon's negative-memory
- * applicator). A pending edit to one of these must NOT block an auto-merge
- * (issue #5), so {@link performMerge} excludes them from the cleanliness check.
+ * Tree paths the broker rewrites out-of-band — a pending edit to one of these
+ * must NOT block an auto-merge, so {@link performMerge} excludes them from the
+ * cleanliness check.
+ *
+ * Since issue #66 the negative-memory block lives in an UNTRACKED instructions
+ * file (see memory/managed-instructions.ts), so the broker no longer edits
+ * `.github/copilot-instructions.md` in steady state. The entry stays for the
+ * migration window: on installs whose HEAD still tracks that file, the one-time
+ * legacy strip leaves a ` D ` (or ` M `) entry in porcelain that would otherwise
+ * wedge every auto-merge until a human commits it. Remove the entry once no
+ * supported install tracks the legacy file.
  */
 export const BROKER_MANAGED_PATHS: ReadonlySet<string> = new Set([
   '.github/copilot-instructions.md',
@@ -368,9 +366,9 @@ export function performMerge(
     }
   }
 
-  // Working tree must be clean — except for broker-managed paths the dream daemon
-  // rewrites out-of-band (issue #5: negmem applicator leaves .github/copilot-instructions.md
-  // dirty). Those are filtered so a pending managed-block edit can't chronically block merges.
+  // Working tree must be clean — except for broker-managed paths (currently
+  // none; see BROKER_MANAGED_PATHS). The filter stays so a future out-of-band
+  // writer can be whitelisted without reworking this check.
   const status = run('git status --porcelain', projectRoot)
   if (!status.ok) {
     return { ok: false, reason: `git status failed: ${status.stderr}` }
@@ -425,9 +423,7 @@ export function createAutoMerger(deps: AutoMergerDeps): AutoMerger {
     })
   }
 
-  function merge(
-    branch: string,
-  ): { ok: true; sha: string } | { ok: false; reason: string } {
+  function merge(branch: string): { ok: true; sha: string } | { ok: false; reason: string } {
     return performMerge(run, branch, deps.projectRoot)
   }
 
@@ -445,10 +441,7 @@ export function createAutoMerger(deps: AutoMergerDeps): AutoMerger {
       const branch = payload.branch
       if (!branch || typeof branch !== 'string') return
       if (!branch.startsWith('scns/auto/')) {
-        log.debug(
-          { branch, teamId: payload.team_id },
-          'auto-merger: ignoring non-scns/auto branch',
-        )
+        log.debug({ branch, teamId: payload.team_id }, 'auto-merger: ignoring non-scns/auto branch')
         return
       }
 
@@ -544,8 +537,7 @@ export function createAutoMerger(deps: AutoMergerDeps): AutoMerger {
             // subscriber won the race). Anything else (no-eligible-task,
             // ambiguous-multiple-in-progress, race-status-changed) is worth
             // surfacing as a warning for monitoring.
-            const level =
-              completion.reason === 'already-completed' ? log.info : log.warn
+            const level = completion.reason === 'already-completed' ? log.info : log.warn
             level.call(
               log,
               {

@@ -1,6 +1,6 @@
 /**
  * Tests for negative memory applicator — applies learned "don't do this"
- * rules to .github/copilot-instructions.md as a managed block.
+ * rules to the managed instructions file as a managed block.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
@@ -13,6 +13,8 @@ import {
   applyNegativeMemories,
   buildManagedBlock,
   extractManagedBlock,
+  classifyNegativeMemory,
+  selectInjectableNegativeRules,
   BLOCK_START,
   BLOCK_END,
 } from '../../../src/memory/negative-memory-applicator.js'
@@ -27,7 +29,7 @@ describe('negative-memory-applicator', () => {
     vaultDir = join(tmpDir, 'vault')
     projectDir = join(tmpDir, 'project')
     mkdirSync(vaultDir, { recursive: true })
-    mkdirSync(join(projectDir, '.github'), { recursive: true })
+    mkdirSync(join(projectDir, '.github', 'instructions'), { recursive: true })
   })
 
   afterEach(() => {
@@ -42,6 +44,7 @@ describe('negative-memory-applicator', () => {
       confidence?: number
       target?: string
       targetApplied?: boolean
+      criticStatus?: 'keep' | 'suppress' | 'revise'
     } = {},
   ) {
     const id = overrides.id ?? `test-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
@@ -49,6 +52,9 @@ describe('negative-memory-applicator', () => {
     const target = overrides.target ?? 'general'
     const applied = overrides.targetApplied ?? false
     const rule = overrides.dontRule ?? 'Do not mock the thing being tested'
+    const criticLines = overrides.criticStatus
+      ? `criticStatus: ${overrides.criticStatus}\ncriticSource: heuristic\ncriticReviewedAt: 2026-01-02T00:00:00.000Z\n`
+      : ''
 
     const content = `---
 id: ${id}
@@ -58,7 +64,7 @@ target: ${target}
 confidence: ${confidence}
 source: heuristic
 targetApplied: ${applied}
-createdAt: 2026-01-01T00:00:00.000Z
+${criticLines}createdAt: 2026-01-01T00:00:00.000Z
 ---
 Original feedback text`
 
@@ -136,14 +142,12 @@ More content below.`
       const result = applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
       expect(result.appliedCount).toBe(1)
-      expect(result.skippedCount).toBe(0)
 
-      const filePath = join(projectDir, '.github', 'copilot-instructions.md')
+      const filePath = join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md')
       expect(existsSync(filePath)).toBe(true)
       const content = readFileSync(filePath, 'utf-8')
       expect(content).toContain('Do not skip manual tests')
@@ -153,7 +157,10 @@ More content below.`
 
     it('appends managed block to existing file preserving content', () => {
       const existingContent = '# Project Instructions\n\nUse TypeScript strict mode.\n'
-      writeFileSync(join(projectDir, '.github', 'copilot-instructions.md'), existingContent)
+      writeFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        existingContent,
+      )
 
       const vault = createVault({ rootDir: vaultDir })
       seedMemory(vault, { id: 'mem-2', dontRule: 'Never use console.log' })
@@ -161,11 +168,13 @@ More content below.`
       applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('# Project Instructions')
       expect(content).toContain('Use TypeScript strict mode.')
       expect(content).toContain('Never use console.log')
@@ -179,7 +188,6 @@ More content below.`
       applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
@@ -190,12 +198,14 @@ More content below.`
       const result = applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
       expect(result.appliedCount).toBe(2)
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('Do not X')
       expect(content).toContain('Do not Y')
 
@@ -206,23 +216,28 @@ More content below.`
       expect(startCount).toBe(1)
     })
 
-    it('filters out low-confidence memories', () => {
+    it('capture severity never grades reach: identical lessons apply identically', () => {
+      // Resolved tension 3 (docs/affect-invariants.md): confidence is set at
+      // capture from sentiment severity, so it must not gate eligibility —
+      // two lessons identical but for capture severity both land.
       const vault = createVault({ rootDir: vaultDir })
-      seedMemory(vault, { id: 'high-conf', dontRule: 'Do not X', confidence: 0.9 })
-      seedMemory(vault, { id: 'low-conf', dontRule: 'Maybe not Y', confidence: 0.5 })
-
-      const result = applyNegativeMemories({
-        vault,
-        projectRoot: projectDir,
-        minConfidence: 0.7,
-        allowUnjudged: true,
+      seedMemory(vault, { id: 'calm', dontRule: 'Do not X', confidence: 0.6, criticStatus: 'keep' })
+      seedMemory(vault, {
+        id: 'harsh',
+        dontRule: 'Do not Y',
+        confidence: 0.95,
+        criticStatus: 'keep',
       })
-      expect(result.appliedCount).toBe(1)
-      expect(result.skippedCount).toBe(1)
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const result = applyNegativeMemories({ vault, projectRoot: projectDir })
+      expect(result.appliedCount).toBe(2)
+
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('Do not X')
-      expect(content).not.toContain('Maybe not Y')
+      expect(content).toContain('Do not Y')
     })
 
     it('marks vault files as applied with appliedTo path', () => {
@@ -232,7 +247,6 @@ More content below.`
       applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
@@ -240,7 +254,9 @@ More content below.`
       const file = vault.read(`negative/${memId}.md`)
       expect(file).not.toBeNull()
       expect(file!.content).toContain('targetApplied: true')
-      expect(file!.content).toContain('appliedTo: .github/copilot-instructions.md')
+      expect(file!.content).toContain(
+        'appliedTo: .github/instructions/scns-learned.instructions.md',
+      )
     })
 
     it('handles all target types mapping to copilot-instructions.md', () => {
@@ -261,12 +277,14 @@ More content below.`
       const result = applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
       expect(result.appliedCount).toBe(4)
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('Rule from instructions')
       expect(content).toContain('Rule from custom-instruction')
       expect(content).toContain('Rule from general')
@@ -278,25 +296,26 @@ More content below.`
       const result = applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
       expect(result.appliedCount).toBe(0)
-      expect(result.skippedCount).toBe(0)
     })
 
     it('does not write file when no eligible memories', () => {
       const vault = createVault({ rootDir: vaultDir })
-      seedMemory(vault, { id: 'low-only', dontRule: 'Low confidence', confidence: 0.3 })
+      seedMemory(vault, {
+        id: 'suppressed-only',
+        dontRule: 'Retired rule',
+        criticStatus: 'suppress',
+      })
 
       applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
-      const filePath = join(projectDir, '.github', 'copilot-instructions.md')
+      const filePath = join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md')
       expect(existsSync(filePath)).toBe(false)
     })
 
@@ -304,7 +323,10 @@ More content below.`
       const before = '# Instructions\n\nAbove.\n'
       const after = '\n\n## Other Section\n\nBelow content.'
       const existingContent = `${before}${BLOCK_START}\n## Things to AVOID (learned from experience)\n\n- Old rule\n${BLOCK_END}${after}`
-      writeFileSync(join(projectDir, '.github', 'copilot-instructions.md'), existingContent)
+      writeFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        existingContent,
+      )
 
       const vault = createVault({ rootDir: vaultDir })
       seedMemory(vault, { id: 'new-rule', dontRule: 'New rule' })
@@ -312,11 +334,13 @@ More content below.`
       applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('# Instructions')
       expect(content).toContain('Above.')
       expect(content).toContain('New rule')
@@ -333,15 +357,111 @@ More content below.`
       const result = applyNegativeMemories({
         vault,
         projectRoot: projectDir,
-        minConfidence: 0.7,
         allowUnjudged: true,
       })
       // Both should be in the block (full regeneration includes all eligible)
       expect(result.appliedCount).toBe(2)
 
-      const content = readFileSync(join(projectDir, '.github', 'copilot-instructions.md'), 'utf-8')
+      const content = readFileSync(
+        join(projectDir, '.github', 'instructions', 'scns-learned.instructions.md'),
+        'utf-8',
+      )
       expect(content).toContain('Already applied')
       expect(content).toContain('New one')
     })
+  })
+
+  describe('legacy migration with suppressed rules (issue #90)', () => {
+    it('drops critic-suppressed legacy rules, keeps unknown ones, migrates adopted ones', () => {
+      const vault = createVault({ rootDir: vaultDir })
+      seedMemory(vault, { id: 'm-adopted', dontRule: 'adopted rule' })
+      seedMemory(vault, { id: 'm-retired', dontRule: 'retired rule', criticStatus: 'suppress' })
+
+      const legacyPath = join(projectDir, '.github', 'copilot-instructions.md')
+      writeFileSync(
+        legacyPath,
+        `${BLOCK_START}\n## Things to AVOID (learned from experience)\n\n` +
+          `- adopted rule\n- retired rule\n- rule from nowhere\n${BLOCK_END}\n`,
+        'utf-8',
+      )
+
+      const result = applyNegativeMemories({
+        vault,
+        projectRoot: projectDir,
+        allowUnjudged: true,
+      })
+      expect(result.appliedCount).toBe(1)
+      expect(result.suppressedByCriticCount).toBe(1)
+
+      const legacy = readFileSync(legacyPath, 'utf-8')
+      // migrated to the managed file
+      expect(legacy).not.toContain('- adopted rule')
+      // explicitly retired by the critic → allowed to leave force
+      expect(legacy).not.toContain('- retired rule')
+      // unknown provenance → keeps force in the legacy file (loss-free)
+      expect(legacy).toContain('- rule from nowhere')
+    })
+  })
+})
+
+/**
+ * The routes-never-grades invariant (P4 audit, 2026-12-03): stored affect on
+ * a memory is SITUATIONAL context, never a quality verdict. A memory stamped
+ * with appropriate sadness or anger is exactly as surfaceable as a positive
+ * one — selection must not read affect at all. These tests pin that the
+ * selection surface is structurally affect-blind: records carrying affect
+ * stamps of opposite sign classify and select identically.
+ */
+describe('affect routes, never grades — selection is affect-blind', () => {
+  const base = {
+    confidence: 0.9,
+    pinned: false,
+    criticVerdict: { status: 'keep' },
+  }
+
+  it('classifyNegativeMemory is identical for opposite-sign affect stamps', () => {
+    const negative = { ...base, affect: { valence: -0.8, arousal: 0.6, capturedAtMs: 1 } }
+    const positive = { ...base, affect: { valence: 0.8, arousal: 0.6, capturedAtMs: 1 } }
+    expect(classifyNegativeMemory(negative)).toBe('eligible')
+    expect(classifyNegativeMemory(positive)).toBe('eligible')
+    expect(classifyNegativeMemory(negative)).toBe(classifyNegativeMemory(positive))
+  })
+
+  it('two memories identical but for valence sign survive selection in the same order', () => {
+    const mk = (rule: string, valence: number) => ({
+      ...base,
+      dontRule: rule,
+      affect: { valence, arousal: 0.55, capturedAtMs: 1 },
+    })
+    const forward = selectInjectableNegativeRules(
+      [mk('rule-sad', -0.7), mk('rule-glad', 0.7), mk('rule-angry', -0.9)],
+      { limit: 10 },
+    )
+    expect(forward).toEqual(['rule-sad', 'rule-glad', 'rule-angry'])
+
+    // Flip every sign: the selection must not move.
+    const flipped = selectInjectableNegativeRules(
+      [mk('rule-sad', 0.7), mk('rule-glad', -0.7), mk('rule-angry', 0.9)],
+      { limit: 10 },
+    )
+    expect(flipped).toEqual(forward)
+  })
+
+  it('relevance-ranked selection is equally affect-blind', () => {
+    const mk = (rule: string, valence: number) => ({
+      ...base,
+      dontRule: rule,
+      affect: { valence, arousal: 0.5, capturedAtMs: 1 },
+    })
+    const score = (text: string) => (text.includes('deploy') ? 1 : 0)
+    const negativeFirst = selectInjectableNegativeRules(
+      [mk('never deploy on friday', -0.9), mk('always deploy with a tag', 0.9)],
+      { limit: 10, relevance: { score, floor: 1 } },
+    )
+    const positiveFirst = selectInjectableNegativeRules(
+      [mk('never deploy on friday', 0.9), mk('always deploy with a tag', -0.9)],
+      { limit: 10, relevance: { score, floor: 1 } },
+    )
+    expect(negativeFirst).toEqual(positiveFirst)
   })
 })
