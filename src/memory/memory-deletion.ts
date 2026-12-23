@@ -214,6 +214,19 @@ function assertInsideVault(vaultRoot: string, relativePath: string): string {
   return normalized
 }
 
+/**
+ * A deletion target must be a memory, and a memory is a `.md` file. The vault directory also
+ * holds the index and experience databases; "inside the vault" alone let `vault.db` through,
+ * where a retire unlinks it and leaves a recovery copy of binary bytes read as text.
+ */
+function assertMemoryFile(path: string): void {
+  if (!/\.md$/i.test(path)) {
+    throw new ValidationError(
+      `${path}: not a memory file — only .md files in the vault can be deleted`,
+    )
+  }
+}
+
 function readIndexFootprint(db: Database.Database, path: string): IndexFootprint {
   const fileRow = db.prepare('SELECT 1 AS hit FROM vault_files WHERE path = ?').get(path) as
     { hit: number } | undefined
@@ -347,6 +360,7 @@ export function previewMemoryDeletion(opts: PreviewMemoryDeletionOptions): Memor
   const targetIds = new Set<string>()
   for (const t of targets) {
     const rel = assertInsideVault(identity.vaultRoot, t.path)
+    assertMemoryFile(rel)
     const file = vault.read(rel)
     if (file) {
       const id = parseFrontmatterField(file.content, 'id')

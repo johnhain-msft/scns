@@ -746,7 +746,7 @@ program
     const indexVault: typeof indexerModule.indexVault = (db, v, cc, ep, eo = entityIndexOpts) =>
       indexerModule.indexVault(db, v, cc, ep, eo)
     const { createBackfillRunner } = await import('./memory/backfill-runner.js')
-    const { createMemoryStore } = await import('./memory/store-adapter.js')
+    const { createMemoryStore, protectExistingMemory } = await import('./memory/store-adapter.js')
     const { withIndexingLock } = await import('./memory/indexing-lock.js')
     const { resetEmbeddingClient } = await import('./memory/embeddings.js')
     const memoryDbPath = join(scnsDir, 'memory', 'vault.db')
@@ -1725,6 +1725,7 @@ program
           })
         : {
             store: async (key: string, value: string) => {
+              protectExistingMemory(vault, key, value)
               vault.write(key, value)
               return { stored: true, key }
             },

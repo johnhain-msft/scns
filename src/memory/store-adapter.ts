@@ -14,7 +14,9 @@
  * (One pre-existing exception to "stored ⇒ briefable": a store the indexer
  * classifies as low-signal is pruned to zero chunks and was never briefable.)
  */
-import { posix } from 'node:path'
+import { createHash } from 'node:crypto'
+import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { join, posix } from 'node:path'
 import type Database from 'better-sqlite3'
 import type { Vault } from './vault.js'
 import { backfillEmbeddingsForFile } from './indexer.js'
@@ -39,6 +41,65 @@ export interface MemoryStoreDeps {
   readonly onEmbedded?: (filled: number) => void
 }
 
+/** The store declined to replace an existing memory. Nothing was written. */
+export class MemoryStoreRefusedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'MemoryStoreRefusedError'
+  }
+}
+
+/** How many replaced versions of one memory are kept in `archive/replaced/`. */
+export const REPLACED_COPIES_KEPT = 5
+
+const REPLACED_NAME = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-\d{6}__(.*)$/
+let replacedSequence = 0
+
+/** The same test a deletion applies (memory-deletion.ts), so store protects what delete protects. */
+const isPinned = (content: string): boolean => /^pinned:\s*true\s*$/m.test(content)
+
+/**
+ * Storing onto an existing key is how a tool edits a memory, so it gets the two guarantees a
+ * delete already has: a pinned memory is left alone, and the text being replaced is kept.
+ *
+ * The copy goes to `archive/replaced/`, which the vault never lists or indexes: it is a
+ * recovery record, not a memory. Only the newest {@link REPLACED_COPIES_KEPT} versions of a
+ * memory are kept, so a key that is rewritten often cannot grow the archive without bound.
+ *
+ * Throws {@link MemoryStoreRefusedError} for a pinned memory. Call before the write.
+ */
+export function protectExistingMemory(vault: Vault, key: string, value: string): void {
+  const existing = vault.read(key)
+  if (!existing || existing.content === value) return
+  if (isPinned(existing.content)) {
+    throw new MemoryStoreRefusedError(
+      `${key} is pinned: a pinned memory is not replaced by a store. Store under another key.`,
+    )
+  }
+  const safeName = key.replace(/[\\/]/g, '__')
+  const dir = join(vault.rootDir, 'archive', 'replaced')
+  mkdirSync(dir, { recursive: true })
+  const now = new Date()
+  const stamp = now.toISOString().replace(/[:.]/g, '-')
+  const sequence = String(replacedSequence++ % 1_000_000).padStart(6, '0')
+  const header = [
+    '<!-- scns-replaced',
+    `originalPath: ${key}`,
+    `replacedAt: ${now.toISOString()}`,
+    `contentHash: ${createHash('sha256').update(existing.content, 'utf-8').digest('hex')}`,
+    '-->',
+    '',
+  ].join('\n')
+  writeFileSync(join(dir, `${stamp}-${sequence}__${safeName}`), header + existing.content, 'utf-8')
+
+  const mine = readdirSync(dir)
+    .filter((name) => REPLACED_NAME.exec(name)?.[1] === safeName)
+    .sort()
+  for (const name of mine.slice(0, Math.max(0, mine.length - REPLACED_COPIES_KEPT))) {
+    rmSync(join(dir, name), { force: true })
+  }
+}
+
 export function createMemoryStore(deps: MemoryStoreDeps): {
   store: (key: string, value: string) => Promise<MemoryStoreResult>
 } {
@@ -51,6 +112,7 @@ export function createMemoryStore(deps: MemoryStoreDeps): {
       // reopening the #49 gap. Backslash keys are a real shape on the
       // native-Windows work machine.
       const canonicalKey = posix.normalize(key.replace(/\\/g, '/'))
+      protectExistingMemory(deps.vault, canonicalKey, value)
       deps.vault.write(canonicalKey, value)
       // Re-index after store so search sees new content immediately
       deps.indexVaultSync(deps.db, deps.vault)

@@ -64,6 +64,13 @@ import { getEventsSinceFiltered } from '../storage/repositories/event-repository
 import { findAllMessages } from '../storage/repositories/message-repository.js'
 import { findRecentScalingDecisions } from '../storage/repositories/scaling-outcomes-repository.js'
 import { logger } from '../../shared/logger.js'
+import { ValidationError } from '../../shared/errors.js'
+import { MemoryStoreRefusedError } from '../../memory/store-adapter.js'
+import {
+  canonicalVaultPath,
+  checkToolStoreKey,
+  isUnderVaultDir,
+} from '../../memory/store-key-policy.js'
 
 /** Extract Express 5 path param (handles string | string[] union). */
 const param = (req: Request, name: string): string => {
@@ -916,14 +923,22 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
           .json({ error: parsed.error.issues[0]?.message ?? 'Invalid request', stored: false })
         return
       }
-      // The vault indexes only *.md files, but callers (extension tools pass
-      // the model-chosen key verbatim) send bare keys like "project-decision".
-      // Without this, the fact lands in an extensionless file no search will
-      // ever return — stored-but-invisible data loss.
-      const key = parsed.data.key.endsWith('.md') ? parsed.data.key : `${parsed.data.key}.md`
-      const result = await deps.memoryStore.store(key, parsed.data.value)
+      // The key is chosen by a model. The policy canonicalises it, appends
+      // `.md` to a bare key (the vault indexes only *.md, so "project-decision"
+      // would otherwise be stored and never found), and refuses the parts of
+      // the vault a tool must not write: see store-key-policy.ts.
+      const verdict = checkToolStoreKey(parsed.data.key)
+      if (!verdict.ok) {
+        res.status(400).json({ error: verdict.reason, stored: false })
+        return
+      }
+      const result = await deps.memoryStore.store(verdict.key, parsed.data.value)
       res.json(result)
     } catch (err) {
+      if (err instanceof MemoryStoreRefusedError) {
+        res.status(409).json({ error: err.message, stored: false })
+        return
+      }
       next(err)
     }
   })
@@ -1011,6 +1026,17 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
         res.status(400).json({ error: 'path is required', applied: false })
         return
       }
+      // Recovery copies are what make a retire reversible. This route is the
+      // one tools call, so it never removes them; an operator who wants one
+      // gone runs `scns memory delete`.
+      const canonical = canonicalVaultPath(path)
+      if (canonical !== null && isUnderVaultDir(canonical, 'archive')) {
+        res.status(400).json({
+          error: 'archive/ holds recovery copies; they are not removed through this route',
+          applied: false,
+        })
+        return
+      }
       const result = deps.memoryDeletion.run({
         path,
         apply: body['apply'] === true,
@@ -1020,8 +1046,9 @@ export function registerDashboardRoutes(app: express.Express, deps: DashboardRou
       res.json(result)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      // A path that escapes the vault root is a client error, not a server fault.
-      if (/traversal/i.test(message)) {
+      // A path that escapes the vault root, or names something that is not a
+      // memory file, is a client error, not a server fault.
+      if (err instanceof ValidationError || /traversal/i.test(message)) {
         res.status(400).json({ error: message, applied: false })
         return
       }

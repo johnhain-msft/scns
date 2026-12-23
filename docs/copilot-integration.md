@@ -210,6 +210,23 @@ Stores a key-value pair in SCNS memory.
 }
 ```
 
+The key is a vault-relative path; `.md` is appended to a bare key. Storing onto an existing
+key replaces it, with two protections:
+
+- A **pinned** memory is not replaced (`409`).
+- The text being replaced is first copied to `archive/replaced/` (the newest five versions of
+  a memory are kept). The archive is never indexed or searched.
+
+Some keys are refused with `400`, because a file there is trusted by where it sits and this
+route's key is chosen by a model: anything under `negative/`, `archive/` or `remember/`, and
+the core files `SOUL.md`, `USER.md` and `MEMORY.md`. Use `POST /api/memory/negative` to record
+a correction and `POST /api/memory/remember` for a note in the person's own words.
+
+### POST /api/memory/delete
+
+Retires one memory (`path`, vault-relative). Previews unless `apply` is true. Only `.md` files
+are memories: any other path is refused with `400`, as is anything under `archive/`.
+
 ### GET /api/sessions
 
 Lists all broker sessions (alias for session listing).
