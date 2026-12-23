@@ -856,9 +856,22 @@ program
               }
               embeddingsReady = finalState.status === 'ready'
             } else {
-              // Hybrid search degrades gracefully to keyword-only until the
-              // scheduled memory-reindex task fills in embeddings.
-              embeddingsReady = false
+              // No backfill here, but the vectors earlier runs wrote are still
+              // on disk. Use them now instead of answering keyword-only until
+              // the scheduled memory-reindex task runs (see vector-readiness.ts).
+              // Chunks with no vector yet stay reachable by keyword.
+              const { vectorSearchReadyFromDisk, countStoredEmbeddings, listModelCache } =
+                await import('./memory/vector-readiness.js')
+              embeddingsReady = vectorSearchReadyFromDisk({
+                countStoredEmbeddings: () => countStoredEmbeddings(embDb),
+                listModelCache,
+              })
+              logger.info(
+                { embeddingsReady },
+                embeddingsReady
+                  ? 'vector search ready from stored embeddings'
+                  : 'vector search off until the first embedding backfill (no stored vectors or no model cache)',
+              )
             }
           } catch (err) {
             logger.warn({ err }, 'Memory index failed — using keyword-only search')
@@ -1698,7 +1711,16 @@ program
         ? // #49 — awaits a file-scoped embedding backfill after the sync index,
           // so a stored memory is briefable immediately instead of after the
           // next scheduled re-index (up to ~20 min). See store-adapter.ts.
-          createMemoryStore({ db: memoryDb, vault, indexVaultSync })
+          createMemoryStore({
+            db: memoryDb,
+            vault,
+            indexVaultSync,
+            // A store that just wrote a vector proves vectors exist and the
+            // model works: stop answering keyword-only.
+            onEmbedded: () => {
+              embeddingsReady = true
+            },
+          })
         : {
             store: async (key: string, value: string) => {
               vault.write(key, value)
