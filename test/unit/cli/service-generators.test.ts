@@ -4,10 +4,12 @@ import {
   generateWatchdogPlist,
   generateMetaBrokerPlist,
   generateSystemdUnit,
+  generateSystemdMetaBrokerUnit,
   generateDailyRestartPlist,
   generateSoakPlist,
   generateBrokerPlist,
   getServicePaths,
+  getMetaBrokerServicePaths,
   detectPlatform,
   findPlistDrift,
   parsePlistProgramPaths,
@@ -200,6 +202,70 @@ describe('service-generators', () => {
       const unit = generateSystemdUnit(config)
       expect(unit).toContain('--port 9999')
       expect(unit).toContain('--autonomy 3')
+    })
+
+    // The systemd user manager's default PATH has neither the Node binary's
+    // directory (nvm, volta, a tarball) nor ~/.local/bin, so a broker started
+    // by the unit cannot find `claude`, `copilot` or an nvm-installed `gh` by
+    // name. The launchd jobs have always set PATH; the unit must too.
+    it('sets a PATH that includes the node binary dir and ~/.local/bin', () => {
+      const unit = generateSystemdUnit(baseConfig)
+      const line = unit.split('\n').find((l) => l.startsWith('Environment=PATH='))
+      expect(line).toBeDefined()
+      const entries = line!.slice('Environment=PATH='.length).split(':')
+      expect(entries[0]).toBe('/usr/local/bin')
+      expect(entries).toContain('%h/.local/bin')
+      expect(entries).toContain('/usr/bin')
+      expect(entries).toContain('/bin')
+    })
+
+    it('puts an nvm-style node bin dir first on PATH', () => {
+      const unit = generateSystemdUnit({
+        ...baseConfig,
+        execPath: '/home/user/.nvm/versions/node/v24.1.0/bin/node',
+      })
+      expect(unit).toContain('Environment=PATH=/home/user/.nvm/versions/node/v24.1.0/bin:')
+    })
+  })
+
+  // ── generateSystemdMetaBrokerUnit ──────────────────────────
+  // `scns install` on Linux used to write only the broker's unit, so a
+  // machine with registered projects had no supervised meta-broker and
+  // every session there fell back to the global brain after a reboot.
+  describe('generateSystemdMetaBrokerUnit', () => {
+    it('runs `meta-broker run` with the same node and script', () => {
+      const unit = generateSystemdMetaBrokerUnit(baseConfig)
+      expect(unit).toContain(
+        `ExecStart=${baseConfig.execPath} ${baseConfig.scriptPath} meta-broker run`,
+      )
+      expect(unit).not.toContain(' start --port')
+    })
+
+    it('is a restart-on-failure user unit ordered after the broker', () => {
+      const unit = generateSystemdMetaBrokerUnit(baseConfig)
+      expect(unit).toContain('Type=simple')
+      expect(unit).toContain('Restart=on-failure')
+      expect(unit).toContain('RestartSec=5')
+      expect(unit).toMatch(/^After=.*\bscns\.service\b/m)
+      expect(unit).toContain('WantedBy=default.target')
+      expect(unit).toContain('Environment=NODE_ENV=production')
+    })
+
+    it('carries the same PATH as the broker unit', () => {
+      const pathLine = (unit: string) =>
+        unit.split('\n').find((l) => l.startsWith('Environment=PATH='))
+      expect(pathLine(generateSystemdMetaBrokerUnit(baseConfig))).toBe(
+        pathLine(generateSystemdUnit(baseConfig)),
+      )
+      expect(pathLine(generateSystemdMetaBrokerUnit(baseConfig))).toBeDefined()
+    })
+
+    it('does not hard-require the broker unit (no Requires=/BindsTo=/PartOf=)', () => {
+      // The supervisor owns its own registry and child processes; tying its
+      // lifetime to the broker unit would take every project brain down on a
+      // broker restart.
+      const unit = generateSystemdMetaBrokerUnit(baseConfig)
+      expect(unit).not.toMatch(/^(Requires|BindsTo|PartOf)=/m)
     })
   })
 
@@ -425,6 +491,25 @@ describe('service-generators', () => {
 
     it('throws for unsupported platform', () => {
       expect(() => getServicePaths('freebsd')).toThrow('Unsupported platform')
+    })
+  })
+
+  describe('getMetaBrokerServicePaths', () => {
+    it('returns a second systemd user unit for linux', () => {
+      const paths = getMetaBrokerServicePaths('linux')
+      expect(paths).not.toBeNull()
+      expect(paths!.installPath).toBe(
+        join(homedir(), '.config', 'systemd', 'user', 'scns-meta-broker.service'),
+      )
+      expect(paths!.serviceName).toBe('scns-meta-broker')
+    })
+
+    it('returns null where `scns install` does not install a meta-broker service', () => {
+      // darwin: the launchd job is generated but installed by hand; win32:
+      // the watchdog supervises the meta-broker (--supervise-meta).
+      expect(getMetaBrokerServicePaths('darwin')).toBeNull()
+      expect(getMetaBrokerServicePaths('win32')).toBeNull()
+      expect(getMetaBrokerServicePaths('freebsd')).toBeNull()
     })
   })
 

@@ -11,6 +11,7 @@ import { describe, it, expect } from 'vitest'
 
 import {
   runUpdate,
+  discoverRestartTargets,
   type UpdateCall,
   type UpdateDeps,
   type UpdateOptions,
@@ -297,6 +298,47 @@ describe('scns update (issue #65)', () => {
     expect(calls.some((c) => c.file === 'launchctl')).toBe(false)
   })
 
+  // A unit file can be installed without being enabled: `scns install` writes
+  // the meta-broker unit on every Linux machine, but only a machine with
+  // registered projects enables it. `restart` would START it there;
+  // `try-restart` restarts a running unit and leaves a stopped one alone.
+  it('uses try-restart for a systemd target marked onlyIfActive', async () => {
+    const script = happyScript()
+    script['systemctl --user restart scns.service'] = [ok()]
+    script['systemctl --user try-restart scns-meta-broker.service'] = [ok()]
+    const { result, calls } = await runWithCalls(
+      script,
+      opts({
+        restartTargets: [
+          { kind: 'systemctl', unit: 'scns.service' },
+          { kind: 'systemctl', unit: 'scns-meta-broker.service', onlyIfActive: true },
+        ],
+      }),
+    )
+    expect(result.ok).toBe(true)
+    const systemctl = calls.filter((c) => c.file === 'systemctl').map((c) => c.args.join(' '))
+    expect(systemctl).toEqual([
+      '--user restart scns.service',
+      '--user try-restart scns-meta-broker.service',
+    ])
+    expect(result.steps.join('\n')).toMatch(/scns-meta-broker\.service/)
+  })
+
+  it('names try-restart in the manual command when that restart fails', async () => {
+    const script = happyScript()
+    script['systemctl --user try-restart scns-meta-broker.service'] = [fail('Job failed')]
+    const { result } = await runWithCalls(
+      script,
+      opts({
+        restartTargets: [
+          { kind: 'systemctl', unit: 'scns-meta-broker.service', onlyIfActive: true },
+        ],
+      }),
+    )
+    expect(result.ok).toBe(false)
+    expect(result.refusal).toMatch(/systemctl --user try-restart scns-meta-broker\.service/)
+  })
+
   // ── --branch <name>: the release-channel option ────────────────────────
   // The merge SOURCE becomes <source>/<name>; the local branch the merge
   // lands on is still main, and every posture rule applies unchanged.
@@ -360,5 +402,86 @@ describe('scns update (issue #65)', () => {
     )
     expect(result.ok).toBe(false)
     expect(result.refusal).toMatch(/main/)
+  })
+})
+
+describe('discoverRestartTargets', () => {
+  const HOME = '/home/u'
+  const present =
+    (...paths: string[]) =>
+    (p: string) =>
+      paths.includes(p)
+  const BROKER_UNIT = `${HOME}/.config/systemd/user/scns.service`
+  const META_UNIT = `${HOME}/.config/systemd/user/scns-meta-broker.service`
+
+  it('linux: the broker unit, then the meta-broker unit restarted only if active', () => {
+    const targets = discoverRestartTargets({
+      platform: 'linux',
+      uid: 1000,
+      linuxBrokerUnitPath: BROKER_UNIT,
+      linuxMetaBrokerUnitPath: META_UNIT,
+      launchAgentsDir: '/unused',
+      existsSync: present(BROKER_UNIT, META_UNIT),
+    })
+    expect(targets).toEqual([
+      { kind: 'systemctl', unit: 'scns.service' },
+      { kind: 'systemctl', unit: 'scns-meta-broker.service', onlyIfActive: true },
+    ])
+  })
+
+  it('linux: only the broker when no meta-broker unit is installed', () => {
+    const targets = discoverRestartTargets({
+      platform: 'linux',
+      uid: 1000,
+      linuxBrokerUnitPath: BROKER_UNIT,
+      linuxMetaBrokerUnitPath: META_UNIT,
+      launchAgentsDir: '/unused',
+      existsSync: present(BROKER_UNIT),
+    })
+    expect(targets).toEqual([{ kind: 'systemctl', unit: 'scns.service' }])
+  })
+
+  it('linux: a hand-installed meta-broker unit is restarted even without the broker unit', () => {
+    const targets = discoverRestartTargets({
+      platform: 'linux',
+      uid: 1000,
+      linuxBrokerUnitPath: BROKER_UNIT,
+      linuxMetaBrokerUnitPath: META_UNIT,
+      launchAgentsDir: '/unused',
+      existsSync: present(META_UNIT),
+    })
+    expect(targets).toEqual([
+      { kind: 'systemctl', unit: 'scns-meta-broker.service', onlyIfActive: true },
+    ])
+  })
+
+  it('darwin: the installed launchd jobs, broker first (unchanged behaviour)', () => {
+    const agents = '/Users/u/Library/LaunchAgents'
+    const targets = discoverRestartTargets({
+      platform: 'darwin',
+      uid: 501,
+      linuxBrokerUnitPath: BROKER_UNIT,
+      linuxMetaBrokerUnitPath: META_UNIT,
+      launchAgentsDir: agents,
+      existsSync: present(
+        `${agents}/com.scns.broker.plist`,
+        `${agents}/com.scns.meta-broker.plist`,
+      ),
+    })
+    expect(targets).toEqual([
+      { kind: 'launchctl', label: 'com.scns.broker', uid: 501 },
+      { kind: 'launchctl', label: 'com.scns.meta-broker', uid: 501 },
+    ])
+  })
+
+  it('darwin without a uid, and win32, yield nothing', () => {
+    const base = {
+      linuxBrokerUnitPath: BROKER_UNIT,
+      linuxMetaBrokerUnitPath: META_UNIT,
+      launchAgentsDir: '/Users/u/Library/LaunchAgents',
+      existsSync: () => true,
+    }
+    expect(discoverRestartTargets({ ...base, platform: 'darwin', uid: null })).toEqual([])
+    expect(discoverRestartTargets({ ...base, platform: 'win32', uid: null })).toEqual([])
   })
 })

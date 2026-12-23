@@ -873,6 +873,22 @@ The same shape, with two differences:
 - `node dist/cli.js install` generates a **launchd plist** (macOS) or **systemd unit**
   (Linux) for you. It does not support Windows — that's why Windows uses the Startup
   folder.
+- On **Linux** it writes two user units: `scns.service` (the broker) and
+  `scns-meta-broker.service` (the per-project supervisor, `meta-broker run`). Enable the
+  first always, and the second once you register a project:
+
+  ```bash
+  systemctl --user daemon-reload
+  systemctl --user enable --now scns
+  systemctl --user enable --now scns-meta-broker   # only if you use registered projects
+  ```
+
+  Both units set `PATH` to the directory of the Node binary that ran `install`, then
+  `~/.local/bin`, then the system directories, so the broker can find an agent CLI
+  installed through nvm or a native installer. `node dist/cli.js update` restarts the
+  broker unit, and the meta-broker unit if it is running. User units run while you are
+  logged in; `loginctl enable-linger "$USER"` keeps them up after logout. On macOS the
+  `com.scns.meta-broker` job is still installed by hand from the template below.
 - File-permission hardening is real: `~/.scns/.internal-token` and the secret vault are
   enforced at `0600`. On Windows those modes are meaningless on NTFS and SCNS relies on
   `%USERPROFILE%` being owner-scoped by default ACLs instead.

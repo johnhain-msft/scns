@@ -402,6 +402,31 @@ export function generateBrokerPlist(config: BrokerPlistConfig): string {
 `
 }
 
+const SYSTEMD_UNIT_NAME = 'scns'
+const METABROKER_SYSTEMD_UNIT_NAME = 'scns-meta-broker'
+
+/**
+ * PATH for the systemd user units. The user manager's default PATH carries
+ * neither the directory of the Node binary that ran `scns install` (nvm,
+ * volta, a tarball) nor `~/.local/bin`, so a broker started by the unit
+ * cannot find an agent CLI (`claude`, `copilot`) or an nvm-installed tool by
+ * name. The launchd jobs have always set PATH for the same reason. `%h` is
+ * the systemd specifier for the user's home directory.
+ */
+function systemdEnvPath(execPath: string): string {
+  const entries = [
+    dirname(execPath),
+    '%h/.local/bin',
+    '/usr/local/sbin',
+    '/usr/local/bin',
+    '/usr/sbin',
+    '/usr/bin',
+    '/sbin',
+    '/bin',
+  ]
+  return [...new Set(entries)].join(':')
+}
+
 export function generateSystemdUnit(config: ServiceConfig): string {
   const workDir = dirname(config.scriptPath)
   return `[Unit]
@@ -415,6 +440,40 @@ WorkingDirectory=${workDir}
 Restart=on-failure
 RestartSec=5
 Environment=NODE_ENV=production
+Environment=PATH=${systemdEnvPath(config.execPath)}
+
+[Install]
+WantedBy=default.target
+`
+}
+
+/**
+ * The meta-broker supervisor as a second systemd user unit.
+ *
+ * `scns install` on Linux used to write only the broker's unit, leaving
+ * `scns meta-broker run` to be started by hand. After a reboot the registered
+ * projects then had no child broker, and every session in them resolved to
+ * the global fallback (doctor: `meta-broker-supervision` FAIL).
+ *
+ * Ordered after the broker but not bound to it: the supervisor keeps its own
+ * registry and child processes, and a broker restart must not take every
+ * project brain down with it. The unit is inert until it is enabled, so
+ * writing it on a machine with no registered projects costs nothing.
+ */
+export function generateSystemdMetaBrokerUnit(config: ServiceConfig): string {
+  const workDir = dirname(config.scriptPath)
+  return `[Unit]
+Description=SCNS meta-broker (per-project broker supervisor)
+After=network.target ${SYSTEMD_UNIT_NAME}.service
+
+[Service]
+Type=simple
+ExecStart=${config.execPath} ${config.scriptPath} meta-broker run
+WorkingDirectory=${workDir}
+Restart=on-failure
+RestartSec=5
+Environment=NODE_ENV=production
+Environment=PATH=${systemdEnvPath(config.execPath)}
 
 [Install]
 WantedBy=default.target
@@ -519,8 +578,8 @@ export function getServicePaths(platform: string): ServicePaths {
       }
     case 'linux':
       return {
-        installPath: nativeJoin(home, '.config', 'systemd', 'user', 'scns.service'),
-        serviceName: 'scns',
+        installPath: nativeJoin(home, '.config', 'systemd', 'user', `${SYSTEMD_UNIT_NAME}.service`),
+        serviceName: SYSTEMD_UNIT_NAME,
       }
     case 'win32':
       return {
@@ -532,6 +591,26 @@ export function getServicePaths(platform: string): ServicePaths {
       }
     default:
       throw new ConfigurationError(`Unsupported platform for service installation: ${platform}`)
+  }
+}
+
+/**
+ * Where `scns install` puts the meta-broker's own service file, or null on a
+ * platform where it installs none: on darwin the launchd job is generated
+ * but installed by hand, and on win32 the watchdog supervises the
+ * meta-broker itself (`--supervise-meta`).
+ */
+export function getMetaBrokerServicePaths(platform: string): ServicePaths | null {
+  if (platform !== 'linux') return null
+  return {
+    installPath: nativeJoin(
+      homedir(),
+      '.config',
+      'systemd',
+      'user',
+      `${METABROKER_SYSTEMD_UNIT_NAME}.service`,
+    ),
+    serviceName: METABROKER_SYSTEMD_UNIT_NAME,
   }
 }
 

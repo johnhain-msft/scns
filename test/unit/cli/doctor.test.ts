@@ -723,6 +723,18 @@ describe('runDoctor — meta-broker supervision (#61)', () => {
     expect(r.ok).toBe(false)
   })
 
+  it('on linux, points at the systemd unit `scns install` writes', async () => {
+    const r = await run({
+      platform: 'linux',
+      countRegisteredProjects: () => 1,
+      readLivePid: () => null,
+    })
+    const c = check(r, 'meta-broker-supervision')
+    expect(c.status).toBe('fail')
+    expect(c.hint).toContain('systemctl --user enable --now scns-meta-broker')
+    expect(c.hint).toContain('scns install')
+  })
+
   it('passes when a meta-broker is running for the registered projects', async () => {
     const c = check(
       await run({ countRegisteredProjects: () => 2, readLivePid: () => 4242 }),
