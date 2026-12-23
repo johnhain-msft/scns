@@ -3,6 +3,7 @@ import { createServer, type Server } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
@@ -17,6 +18,15 @@ import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 // handling is checked against the reference implementation.
 
 const SCRIPT = join(__dirname, '../../../src/claude-adapter/scns-claude-mcp.mjs')
+
+/**
+ * A root directory as this platform writes it, and the `file:` URI a client would send for it.
+ * A URI such as `file:///from/roots` has no drive letter, so it is not a valid local path on
+ * Windows; the server is right to ignore it there.
+ */
+const nativeDir = (posixPath: string): string =>
+  process.platform === 'win32' ? 'C:' + posixPath.replace(/\//g, '\\') : posixPath
+const rootUri = (posixPath: string): string => pathToFileURL(nativeDir(posixPath)).href
 const TOOL_NAMES = [
   'scns_memory_search',
   'scns_memory_store',
@@ -186,7 +196,7 @@ async function connect(
   )
   if (opts?.roots) {
     client.setRequestHandler(ListRootsRequestSchema, async () => ({
-      roots: opts.roots!.map((p) => ({ uri: 'file://' + p, name: 'root' })),
+      roots: opts.roots!.map((p) => ({ uri: rootUri(p), name: 'root' })),
     }))
   }
   await client.connect(transport)
@@ -392,7 +402,7 @@ describe('scns-claude-mcp.mjs — tools against a fake broker', () => {
     const broker = await brokerFor({ resolved: true })
     const client = await connect({ SCNS_BROKER_URL: broker.url }, { roots: ['/from/roots'] })
     await client.callTool({ name: 'scns_memory_search', arguments: { query: 'a' } })
-    expect(broker.requests[0]!.cwdHeader).toBe('/from/roots')
+    expect(broker.requests[0]!.cwdHeader).toBe(nativeDir('/from/roots'))
   })
 })
 
@@ -760,11 +770,11 @@ describe('scns-claude-mcp.mjs — roots', () => {
     expect(second['id']).not.toBe(first['id'])
 
     // The newer answer arrives first; the older one must not overwrite it.
-    s.send({ jsonrpc: '2.0', id: second['id'], result: { roots: [{ uri: 'file:///new/root' }] } })
-    s.send({ jsonrpc: '2.0', id: first['id'], result: { roots: [{ uri: 'file:///old/root' }] } })
+    s.send({ jsonrpc: '2.0', id: second['id'], result: { roots: [{ uri: rootUri('/new/root') }] } })
+    s.send({ jsonrpc: '2.0', id: first['id'], result: { roots: [{ uri: rootUri('/old/root') }] } })
     s.send(SEARCH)
     await s.until((m) => m['id'] === 2)
-    expect(broker.requests[0]!.cwdHeader).toBe('/new/root')
+    expect(broker.requests[0]!.cwdHeader).toBe(nativeDir('/new/root'))
   })
 
   it('falls back to the starting directory when the client never answers', async () => {
@@ -803,12 +813,12 @@ describe('scns-claude-mcp.mjs — roots', () => {
         roots: [
           { uri: 'https://example.com/repo' },
           { uri: 'file://remote-host/share' },
-          { uri: 'file:///second/root' },
+          { uri: rootUri('/second/root') },
         ],
       },
     })
     s.send(SEARCH)
     await s.until((m) => m['id'] === 2)
-    expect(broker.requests[0]!.cwdHeader).toBe('/second/root')
+    expect(broker.requests[0]!.cwdHeader).toBe(nativeDir('/second/root'))
   })
 })
