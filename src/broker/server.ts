@@ -36,6 +36,7 @@ import {
   createActiveRequestCounter,
 } from './middleware/rate-limiter.js'
 import { createAuthMiddleware } from './middleware/auth.js'
+import { createOriginGuard } from './middleware/origin-guard.js'
 import { createRequestActivityTracker } from './request-activity.js'
 import { createWriteGuardMiddleware } from './middleware/write-guard.js'
 import { createSanitizeMiddleware } from './middleware/sanitize.js'
@@ -246,6 +247,12 @@ export interface BrokerServer {
 export interface BrokerServerOptions {
   readonly authToken?: string | null
   /**
+   * Interface the HTTP listener binds (`BROKER_BIND`). The origin guard
+   * enforces a loopback Host allowlist unless this is a non-loopback address.
+   * Defaults to the `BROKER_BIND` env var, then loopback.
+   */
+  readonly bind?: string
+  /**
    * W5 routing — path of the GLOBAL meta-broker registry
    * (`~/.scns/meta-broker.db`) consulted by `GET /api/meta/resolve` to map a
    * cwd to its child broker. Overridable for tests; missing file ⇒ the route
@@ -437,6 +444,18 @@ export function createBrokerServer(
   const sseManager = new SSEManager()
   const app = express()
 
+  // 0. Browser-origin guard + CORS, ahead of everything else so a refused
+  //    request is never parsed, counted or treated as demand. No wildcard:
+  //    only loopback pages (the dashboards) and origins the operator lists
+  //    may call the broker from a browser, and a loopback bind answers only
+  //    to a loopback Host. See middleware/origin-guard.ts for the threat.
+  app.use(
+    createOriginGuard({
+      bind: options?.bind ?? process.env.BROKER_BIND,
+      allowHeaders: 'Content-Type, mcp-session-id, Accept, Authorization, X-SCNS-Cwd',
+    }),
+  )
+
   // 1. JSON parsing (64KB body limit) + input sanitization
   app.use(express.json({ limit: '64kb' }))
   app.use(createSanitizeMiddleware())
@@ -455,21 +474,6 @@ export function createBrokerServer(
   //     inside the tracker — see `request-activity.ts`.
   const requestActivity = createRequestActivityTracker()
   app.use(requestActivity.middleware)
-
-  // 2. CORS
-  app.use((_req: Request, res: Response, next: express.NextFunction) => {
-    res.setHeader('Access-Control-Allow-Origin', '*')
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS')
-    res.setHeader(
-      'Access-Control-Allow-Headers',
-      'Content-Type, mcp-session-id, Accept, Authorization, X-SCNS-Cwd',
-    )
-    if (_req.method === 'OPTIONS') {
-      res.status(204).end()
-      return
-    }
-    next()
-  })
 
   // 3. Auth
   const authToken =
