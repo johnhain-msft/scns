@@ -121,6 +121,47 @@ describe('memory store adapter — store → briefable contract (#49)', () => {
     expect(embedded).toBe(0)
   })
 
+  // The broker keeps vector search off until it has evidence that vectors
+  // exist and the model works. A store that just embedded a chunk IS that
+  // evidence; without this signal a fresh install stayed keyword-only until
+  // the next scheduled re-index even though the vector was already written.
+  it('reports a successful embed through onEmbedded', async () => {
+    const onEmbedded = vi.fn()
+    const signalling = createMemoryStore({ db, vault, indexVaultSync, onEmbedded })
+
+    await signalling.store('signal.md', 'A memory whose vector is written at store time.')
+
+    expect(onEmbedded).toHaveBeenCalledTimes(1)
+    expect(onEmbedded.mock.calls[0]![0]).toBeGreaterThan(0)
+  })
+
+  it('does not report onEmbedded when the embedding failed', async () => {
+    const onEmbedded = vi.fn()
+    const signalling = createMemoryStore({ db, vault, indexVaultSync, onEmbedded })
+    mockBatch.mockRejectedValueOnce(new Error('embedding worker unavailable'))
+
+    const result = await signalling.store('quiet.md', 'Stored while the worker is down.')
+
+    expect(result).toEqual({ stored: true, key: 'quiet.md' })
+    expect(onEmbedded).not.toHaveBeenCalled()
+  })
+
+  it('a throwing onEmbedded never fails the store', async () => {
+    const signalling = createMemoryStore({
+      db,
+      vault,
+      indexVaultSync,
+      onEmbedded: () => {
+        throw new Error('observer bug')
+      },
+    })
+
+    await expect(signalling.store('robust.md', 'Still stored.')).resolves.toEqual({
+      stored: true,
+      key: 'robust.md',
+    })
+  })
+
   it('canonicalizes a non-canonical key so the backfill still finds the indexed file', async () => {
     // The indexer records file_path as the canonical POSIX relative path, so
     // a verbatim `.\x.md` / `sub\x.md` / `a//b.md` key would index fine but
