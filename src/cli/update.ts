@@ -63,7 +63,66 @@ export interface UpdateDeps {
 /** A supervision-root service the CLI layer found installed. */
 export type UpdateRestartTarget =
   | { readonly kind: 'launchctl'; readonly label: string; readonly uid: number }
-  | { readonly kind: 'systemctl'; readonly unit: string }
+  | {
+      readonly kind: 'systemctl'
+      readonly unit: string
+      /**
+       * Use `try-restart`: restart the unit if it is running, leave it alone
+       * if it is not. For a unit that can be installed without being enabled
+       * (the Linux meta-broker unit), where `restart` would start it.
+       */
+      readonly onlyIfActive?: boolean
+    }
+
+export interface DiscoverRestartTargetsInput {
+  readonly platform: NodeJS.Platform
+  /** The current user's uid; null where the platform has none (win32). */
+  readonly uid: number | null
+  /** `~/.config/systemd/user/scns.service`. */
+  readonly linuxBrokerUnitPath: string
+  /** `~/.config/systemd/user/scns-meta-broker.service`. */
+  readonly linuxMetaBrokerUnitPath: string
+  /** `~/Library/LaunchAgents`. */
+  readonly launchAgentsDir: string
+  readonly existsSync: (path: string) => boolean
+}
+
+function unitFileName(path: string): string {
+  return path.slice(Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1)
+}
+
+/**
+ * The supervision-root services installed on this machine, in restart order
+ * (broker first). Update restarts exactly what this returns.
+ *
+ * win32 yields nothing on purpose: the watchdog shim is the supervision root
+ * there (#61) and relaunches on its own probe cycle.
+ */
+export function discoverRestartTargets(input: DiscoverRestartTargetsInput): UpdateRestartTarget[] {
+  const targets: UpdateRestartTarget[] = []
+  if (input.platform === 'darwin') {
+    if (input.uid === null) return targets
+    for (const label of ['com.scns.broker', 'com.scns.meta-broker']) {
+      if (input.existsSync(`${input.launchAgentsDir}/${label}.plist`)) {
+        targets.push({ kind: 'launchctl', label, uid: input.uid })
+      }
+    }
+  } else if (input.platform === 'linux') {
+    if (input.existsSync(input.linuxBrokerUnitPath)) {
+      targets.push({ kind: 'systemctl', unit: unitFileName(input.linuxBrokerUnitPath) })
+    }
+    // Without this the children keep running the old build after an update:
+    // the supervisor and the brokers it spawned live in their own unit.
+    if (input.existsSync(input.linuxMetaBrokerUnitPath)) {
+      targets.push({
+        kind: 'systemctl',
+        unit: unitFileName(input.linuxMetaBrokerUnitPath),
+        onlyIfActive: true,
+      })
+    }
+  }
+  return targets
+}
 
 export interface UpdateOptions {
   readonly cwd: string
@@ -262,14 +321,19 @@ export async function runUpdate(opts: UpdateOptions, deps: UpdateDeps): Promise<
         }
         steps.push(`restarted ${target.label}`)
       } else {
-        const r = await deps.run('systemctl', ['--user', 'restart', target.unit])
+        const verb = target.onlyIfActive ? 'try-restart' : 'restart'
+        const r = await deps.run('systemctl', ['--user', verb, target.unit])
         if (!r.ok) {
           return refuse(
             `rebuilt, but the restart failed for ${target.unit}: ${firstLine(r.stderr)} — ` +
-              `run it manually: systemctl --user restart ${target.unit}`,
+              `run it manually: systemctl --user ${verb} ${target.unit}`,
           )
         }
-        steps.push(`restarted ${target.unit}`)
+        steps.push(
+          target.onlyIfActive
+            ? `restarted ${target.unit} (if it was running)`
+            : `restarted ${target.unit}`,
+        )
       }
     }
   }

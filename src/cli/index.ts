@@ -9,7 +9,9 @@ export {
 export {
   generateLaunchAgentPlist,
   generateSystemdUnit,
+  generateSystemdMetaBrokerUnit,
   getServicePaths,
+  getMetaBrokerServicePaths,
   detectPlatform,
   type ServiceConfig,
   type ServicePaths,
