@@ -174,6 +174,19 @@ export interface FollowupReading {
 }
 
 /**
+ * The reader could not RUN: the worker process did not start, died, or timed
+ * out. Distinct from a decline (`null`), which is the reader running and
+ * choosing not to label. Never a label either way; the difference matters only
+ * to a caller that records declines.
+ */
+export class FollowupTransportError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = 'FollowupTransportError'
+  }
+}
+
+/**
  * Neutral system framing. Deliberately NOT phrased as "did this help?" — an LLM judge asked a leading
  * question agrees with the framing (sycophancy; Zheng et al. arXiv:2406.07791 and the LLM-as-a-judge
  * survey arXiv:2411.15594). The model is asked to name a conversational PATTERN, not to rate us.
@@ -220,8 +233,8 @@ export function buildFollowupPrompt(req: FollowupClassificationRequest): string 
     describeTaxonomy(),
     '',
     'Answer with exactly three lines and nothing else:',
-    'same_need: <yes if SECOND pursues the same information need as FIRST, no if it moves to a '
-      + 'different need, unclear if you cannot tell>',
+    'same_need: <yes if SECOND pursues the same information need as FIRST, no if it moves to a ' +
+      'different need, unclear if you cannot tell>',
     'pattern: <one name from the list above>',
     'confidence: <a number between 0 and 1>',
   ].join('\n')
@@ -254,7 +267,9 @@ export function parseFollowupVerdict(raw: string): FollowupVerdict | null {
   if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) return null
   // Anchored to line starts: the contract is three lines and nothing else, so a `same_need: yes`
   // buried mid-sentence in the model's prose is NOT the model's answer (grader's third-round break).
-  const needMatches = [...text.matchAll(/^[\s>*`-]*same[_ -]?need\s*[:=][\s"'`*]*(yes|no|unclear)/gm)]
+  const needMatches = [
+    ...text.matchAll(/^[\s>*`-]*same[_ -]?need\s*[:=][\s"'`*]*(yes|no|unclear)/gm),
+  ]
   const stated = needMatches[needMatches.length - 1]?.[1]
   // An omitted or self-contradicting continuity answer is NOT a yes.
   const sameNeed: FollowupVerdict['sameNeed'] =
@@ -292,7 +307,8 @@ export interface ReadFollowupOptions {
  *   - `new-topic`, `ambiguous` and BOTH satisfaction patterns map to no cue at ANY confidence, so
  *     rule 4 is guaranteed STRUCTURALLY: there is no positive label for a topic change to become.
  *
- * Fail-safe: a provider that throws yields ABSTAIN, never a label.
+ * Fail-safe: a provider that throws yields ABSTAIN, never a label. The single exception is
+ * {@link FollowupTransportError}, which is rethrown and is still never a label.
  */
 export async function readFollowupSatisfaction(
   provider: FollowupSatisfactionProvider,
@@ -306,7 +322,11 @@ export async function readFollowupSatisfaction(
   if (classifyPromptAuthorship(next).author === 'machine') return null
   try {
     return decideCue(await provider.classify({ priorQuery: prior, nextTurn: next }))
-  } catch {
+  } catch (err) {
+    // The one throw that is let through: a caller that REMEMBERS a decline
+    // (the settle sweep) has to know the reader never ran. Only a provider
+    // built to surface it throws this; every other throw is still an abstain.
+    if (err instanceof FollowupTransportError) throw err
     return null
   }
 }

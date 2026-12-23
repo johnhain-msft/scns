@@ -59,7 +59,7 @@ import {
   type ExperienceStore,
 } from './experience-store.js'
 import type { SessionTranscript } from './session-transcript.js'
-import type { FollowupReading } from './followup-satisfaction.js'
+import { FollowupTransportError, type FollowupReading } from './followup-satisfaction.js'
 import {
   findChainOutcome,
   findChainResidue,
@@ -101,6 +101,12 @@ export interface SettleSweepSummary {
   readonly followupSettled: number
   /** Eligible pairs the reader declined to label (a deliberate abstain, not a failure). */
   readonly followupAbstained: number
+  /**
+   * Reads that failed because the reader could not run (worker missing, died, timed out). At most 1:
+   * the first one ends the run's reads. Such a pair gets NO refusal record, so it is read again as
+   * soon as the worker is back instead of waiting out a back-off it never earned.
+   */
+  readonly followupTransportFailures: number
   /** Reads spent on pairs never offered to the reader before (#17, FR-011). */
   readonly readsOnNewPairs: number
   /** Reads spent retrying previously-refused pairs whose back-off recovered (#17, FR-011). */
@@ -120,6 +126,7 @@ const EMPTY: SettleSweepSummary = {
   chainSettled: 0,
   followupSettled: 0,
   followupAbstained: 0,
+  followupTransportFailures: 0,
   readsOnNewPairs: 0,
   readsOnRetriedPairs: 0,
   deferredByBackoff: 0,
@@ -147,6 +154,8 @@ export async function runSettleSweep(
   let chainSettled = 0
   let followupSettled = 0
   let followupAbstained = 0
+  let followupTransportFailures = 0
+  let readerDown = false
   let readsOnNewPairs = 0
   let readsOnRetriedPairs = 0
   let deferredByBackoff = 0
@@ -211,7 +220,9 @@ export async function runSettleSweep(
     // `offeredResidue` Set this loop once kept — the cross-run gap that let the same permanent
     // refusals consume the whole budget every hour — is superseded by that record; `resolvedThisRun`
     // below only carries the ids this run has already refused or deferred, so the drain advances.
-    if (!deps.readFollowup) continue
+    // `readerDown`: the reader could not run earlier in this pass. The deterministic rules above
+    // keep working for the remaining conversations; only the reads stop.
+    if (!deps.readFollowup || readerDown) continue
     const resolvedThisRun = new Set<number>()
     while (reads < maxReads) {
       const residue = findChainResidue(deps.store, { ...lookup, excludeIds: resolvedThisRun })
@@ -238,8 +249,15 @@ export async function runSettleSweep(
           priorQuery: residue.priorQuery,
           nextTurn: residue.nextTurn,
         })
-      } catch {
-        /* a dead worker abstains — it never labels */
+      } catch (err) {
+        if (err instanceof FollowupTransportError) {
+          // The reader never ran. That says nothing about this pair, so leave no refusal behind,
+          // and stop reading: a worker that is down will not be back for the next pair.
+          followupTransportFailures++
+          readerDown = true
+          break
+        }
+        /* any other throw abstains — it never labels */
       }
       if (!reading) {
         followupAbstained++
@@ -276,6 +294,7 @@ export async function runSettleSweep(
     chainSettled,
     followupSettled,
     followupAbstained,
+    followupTransportFailures,
     readsOnNewPairs,
     readsOnRetriedPairs,
     deferredByBackoff,

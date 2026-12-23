@@ -2216,9 +2216,19 @@ program
           transcript: gateTranscript,
           readFollowup: (req) =>
             withTemporaryDirectory('scns-sweep-', (dir) =>
-              readFollowupSatisfaction(createAcpFollowupProvider({ cwd: dir }), req),
+              readFollowupSatisfaction(
+                // The sweep remembers a decline, so it must be told when the reader never ran.
+                createAcpFollowupProvider({ cwd: dir, surfaceTransportFailure: true }),
+                req,
+              ),
             ),
         })
+        if (summary.followupTransportFailures > 0) {
+          logger.warn(
+            { task: 'settle-sweep' },
+            'settle-sweep: the follow-up reader could not run (worker CLI missing or failing) — no pair was marked refused; reads resume on the next run',
+          )
+        }
         logger.info(
           { task: 'settle-sweep', ...summary, settledIds: summary.settledIds.slice(0, 50) },
           `settle-sweep: scanned ${summary.conversationsScanned} conversation(s) — settled ${summary.chainSettled} by chain rule, ${summary.followupSettled} by follow-up read, ${summary.followupAbstained} abstained, ${summary.deferredByBackoff} deferred by refusal back-off, ${summary.terminalMarked} marked terminal (reads: ${summary.readsOnNewPairs} new / ${summary.readsOnRetriedPairs} retried)`,

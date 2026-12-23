@@ -24,6 +24,7 @@ import { logger } from '../shared/logger.js'
 import {
   buildFollowupPrompt,
   parseFollowupVerdict,
+  FollowupTransportError,
   FOLLOWUP_SYSTEM_PROMPT,
   type FollowupClassificationRequest,
   type FollowupSatisfactionProvider,
@@ -54,6 +55,12 @@ export interface AcpFollowupOptions {
   readonly createClient?: (opts: AcpClientOptions) => AcpClient
   /** Override the deny-all policy (the reader keeps deny-all — think only, never act). */
   readonly permissionPolicy?: AcpPermissionPolicy
+  /**
+   * Throw {@link FollowupTransportError} when the round-trip itself fails (spawn, init, timeout)
+   * instead of returning `null`. A reply that does not parse is still `null`: the reader ran and
+   * declined. Default false, which keeps the never-throws contract the live briefing path relies on.
+   */
+  readonly surfaceTransportFailure?: boolean
 }
 
 /**
@@ -92,13 +99,23 @@ export function createAcpFollowupProvider(opts: AcpFollowupOptions): FollowupSat
         })()
         const timeout = new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () => reject(new Error(`followup classification timed out after ${attemptTimeoutMs}ms`)),
+            () =>
+              reject(new Error(`followup classification timed out after ${attemptTimeoutMs}ms`)),
             attemptTimeoutMs,
           )
         })
         return parseFollowupVerdict(await Promise.race([run, timeout]))
       } catch (err) {
-        log.warn({ err: String(err) }, 'followup reader threw; abstaining (a failure is never a label)')
+        if (opts.surfaceTransportFailure) {
+          log.warn({ err: String(err) }, 'followup reader could not run (transport failure)')
+          throw new FollowupTransportError(String(err instanceof Error ? err.message : err), {
+            cause: err,
+          })
+        }
+        log.warn(
+          { err: String(err) },
+          'followup reader threw; abstaining (a failure is never a label)',
+        )
         return null
       } finally {
         if (timer) clearTimeout(timer)

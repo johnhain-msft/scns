@@ -9,7 +9,11 @@ import {
 import type { SessionTranscript, HumanTurn } from '../../../src/memory/session-transcript.js'
 import { findTerminalRows, findUnsettledConversations } from '../../../src/memory/query-chain.js'
 import { runSettleSweep } from '../../../src/memory/settle-sweep.js'
-import type { FollowupReading } from '../../../src/memory/followup-satisfaction.js'
+import {
+  FollowupTransportError,
+  type FollowupReading,
+} from '../../../src/memory/followup-satisfaction.js'
+import { hasFollowupRefusal } from '../../../src/memory/experience-store.js'
 
 // ── The cross-conversation SETTLE SWEEP ───────────────────────────────────────────────────────────
 // The accept/waste harvest was reachable from EXACTLY ONE place — inside the live briefing hook
@@ -703,6 +707,92 @@ describe('terminal marks (#147) — provably-dead rows leave the sweep frontier'
     expect(summary.chainSettled).toBe(1)
     expect(summary.terminalMarked).toBe(0)
     expect(reasonOf(store, id)).toBeNull()
+    store.close()
+  })
+})
+
+// ── A reader that could not RUN is not a reader that declined ─────────────────
+// The sweep recorded both as a refusal. On a machine where the worker CLI is
+// missing (or briefly broken) every eligible pair was therefore written to
+// `followup_refusal` and pushed into a back-off that grows from hours to days,
+// spending the whole read budget each run to do it. When the worker came back,
+// those pairs stayed deferred. A transport failure must leave no trace on the
+// pair, and must stop the run's reads: a worker that is down will not come
+// back between two pairs.
+describe('runSettleSweep — a transport failure is not a refusal', () => {
+  const RESIDUE_FOLLOWUP = 'that did not help me at all, the port stays bound'
+  const Q1 = 'how do i restart the scns broker safely'
+  const Q2 = 'where does the meta broker keep its registry'
+
+  const twoConversations = () => {
+    const store = openExperienceStore(':memory:')
+    const id1 = mk(store, 'conv-1', Q1)
+    const id2 = mk(store, 'conv-2', Q2)
+    const transcript = mkTranscript({
+      'conv-1': [turn(0, Q1), turn(1, RESIDUE_FOLLOWUP)],
+      'conv-2': [turn(0, Q2), turn(1, RESIDUE_FOLLOWUP)],
+    })
+    return { store, id1, id2, transcript }
+  }
+
+  it('writes no refusal, counts the failure, and stops reading for the rest of the run', async () => {
+    const { store, id1, id2, transcript } = twoConversations()
+    const down = vi.fn(async (): Promise<FollowupReading | null> => {
+      throw new FollowupTransportError('spawn copilot ENOENT')
+    })
+
+    const summary = await runSettleSweep({ store, transcript, readFollowup: down })
+
+    expect(down).toHaveBeenCalledTimes(1) // not once per pair
+    expect(summary.followupTransportFailures).toBe(1)
+    expect(summary.followupAbstained).toBe(0)
+    expect(hasFollowupRefusal(store, id1)).toBe(false)
+    expect(hasFollowupRefusal(store, id2)).toBe(false)
+    expect(outcomeOf(store, id1)).toBeNull()
+    expect(outcomeOf(store, id2)).toBeNull()
+    store.close()
+  })
+
+  it('the pairs are read on the very next run once the worker is back', async () => {
+    const { store, transcript } = twoConversations()
+    await runSettleSweep({
+      store,
+      transcript,
+      readFollowup: async () => {
+        throw new FollowupTransportError('timed out after 60000ms')
+      },
+    })
+
+    const back = vi.fn(async (): Promise<FollowupReading | null> => null)
+    const second = await runSettleSweep({ store, transcript, readFollowup: back })
+
+    expect(back).toHaveBeenCalledTimes(2)
+    expect(second.deferredByBackoff).toBe(0)
+    expect(second.followupAbstained).toBe(2)
+    expect(second.followupTransportFailures).toBe(0)
+    store.close()
+  })
+
+  it('CONTROL: a reader that declines (null) still records a refusal', async () => {
+    const { store, id1, id2, transcript } = twoConversations()
+    const summary = await runSettleSweep({ store, transcript, readFollowup: async () => null })
+    expect(summary.followupAbstained).toBe(2)
+    expect(summary.followupTransportFailures).toBe(0)
+    expect(hasFollowupRefusal(store, id1)).toBe(true)
+    expect(hasFollowupRefusal(store, id2)).toBe(true)
+    store.close()
+  })
+
+  it('CONTROL: any other throw keeps the old meaning — abstain, recorded, run continues', async () => {
+    const { store, id1, transcript } = twoConversations()
+    const flaky = vi.fn(async (): Promise<FollowupReading | null> => {
+      throw new Error('unexpected reader bug')
+    })
+    const summary = await runSettleSweep({ store, transcript, readFollowup: flaky })
+    expect(flaky).toHaveBeenCalledTimes(2)
+    expect(summary.followupAbstained).toBe(2)
+    expect(summary.followupTransportFailures).toBe(0)
+    expect(hasFollowupRefusal(store, id1)).toBe(true)
     store.close()
   })
 })
