@@ -377,6 +377,13 @@ Two more things:
 - **`BROKER_TOKEN` is optional but recommended.** Setting it requires a bearer token on
   every broker route except `/health*` and `/api/hooks/*`. On a shared or managed machine,
   set it.
+- **Web pages on other sites can't reach the broker on its default bind.** It answers a
+  browser only for pages served from this machine (`localhost`, any port), and it ignores
+  requests addressed to any host name other than loopback. If you put a proxy in front of
+  it, name the proxy in `BROKER_ALLOWED_HOSTS` and its origin in `BROKER_ALLOWED_ORIGINS`.
+  If you set `BROKER_BIND` to a LAN address, also set `BROKER_TOKEN` (startup warns when
+  you don't), and list the origin you open the dashboard from, for example
+  `BROKER_ALLOWED_ORIGINS=http://box.lan:3001`.
 
 ---
 

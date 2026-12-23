@@ -89,6 +89,14 @@ export const SCRUBBED_VARS = [
   'SCNS_SEMANTIC_ROUTING',
   'SCNS_SUGGEST_AUTO_APPROVE_THRESHOLD',
   'SCNS_SUGGEST_DEDUP_WINDOW_DAYS',
+  // The browser-origin guard reads these straight from `process.env` when a
+  // test builds a broker without explicit options. An ambient
+  // `BROKER_BIND=0.0.0.0` switches the loopback Host allowlist off, and an
+  // ambient allowlist admits hosts/origins the guard tests expect refused.
+  // Each name was checked against PRESERVED_VARS; none is a sandbox knob.
+  'BROKER_ALLOWED_HOSTS',
+  'BROKER_ALLOWED_ORIGINS',
+  'BROKER_BIND',
 ] as const
 
 /** Variables that survive the scrub because an operator sets them on purpose. */
