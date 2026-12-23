@@ -80,6 +80,7 @@ describe('runDoctor — healthy machine', () => {
       'meta-registry',
       'meta-resolve-cwd',
       'extension-installed',
+      'claude-adapter-installed',
       'strict-mode',
       'unattended-actions',
       'unattended-target-repo',
@@ -305,6 +306,16 @@ describe('runDoctor — per-layer failures carry actionable hints', () => {
     expect(check(withToken, 'extension-installed').detail).toMatch(/token embedded/)
     const without = await run({ readFileSync: () => 'const BROKER_TOKEN = null;' })
     expect(check(without, 'extension-installed').detail).toMatch(/no token/)
+  })
+
+  it('names both clients in the hint when neither is installed', async () => {
+    const report = await run(clientFs({}))
+    const c = check(report, 'extension-installed')
+    expect(c.status).toBe('fail')
+    expect(c.hint).toMatch(/scns install-extension/)
+    expect(c.hint).toMatch(/scns install-claude-adapter/)
+    expect(check(report, 'claude-adapter-installed').status).toBe('info')
+    expect(report.ok).toBe(false)
   })
 
   it('reports strict-mode ON by default and warns on the =0 opt-out', async () => {
@@ -749,5 +760,149 @@ describe('runDoctor — meta-broker supervision (#61)', () => {
     )
     expect(c.status).toBe('info')
     expect(c.detail).toContain('not readable')
+  })
+})
+
+// ── Client integrations: Copilot extension and Claude Code adapter ────────
+// doctor used to know one client. On a machine that runs Claude Code only it
+// reported `[FAIL] extension-installed` forever, and said nothing about the
+// adapter that was actually carrying the sessions.
+
+const C_HOME = '/Users/j'
+const C_EXT = `${C_HOME}/.copilot/extensions/scns/extension.mjs`
+const C_SETTINGS = `${C_HOME}/.claude/settings.json`
+const C_SCRIPT = `${C_HOME}/.scns/claude-adapter/scns-claude-hook.mjs`
+const C_BUILT = '/opt/scns/dist/claude-adapter/scns-claude-hook.mjs'
+const C_EVENTS = [
+  'SessionStart',
+  'UserPromptSubmit',
+  'PostToolUse',
+  'PostToolUseFailure',
+  'SessionEnd',
+]
+const C_PATHS = [C_EXT, C_SETTINGS, C_SCRIPT, C_BUILT]
+
+function adapterSettings(events: readonly string[] = C_EVENTS, script: string = C_SCRIPT): string {
+  const hooks: Record<string, unknown> = {}
+  for (const e of events) {
+    hooks[e] = [{ hooks: [{ type: 'command', command: `"/usr/bin/node" "${script}" ${e}` }] }]
+  }
+  return JSON.stringify({ model: 'x', hooks })
+}
+
+/**
+ * Fake fs for the four client-integration paths only; every other path stays
+ * "present" so the rest of the ladder is healthy. Paths are compared with
+ * forward slashes so the fake holds on win32, where `join` emits backslashes.
+ */
+function clientFs(files: Record<string, string>): Partial<DoctorDeps> {
+  const norm = (p: string) => p.replace(/\\/g, '/')
+  return {
+    existsSync: (p: string) => (C_PATHS.includes(norm(p)) ? norm(p) in files : true),
+    readFileSync: (p: string) => {
+      const content = files[norm(p)]
+      if (content === undefined) {
+        if (C_PATHS.includes(norm(p))) throw new Error(`ENOENT: ${p}`)
+        return 'const BROKER_TOKEN = null;'
+      }
+      return content
+    },
+  }
+}
+
+describe('runDoctor — client integrations', () => {
+  it('a Claude-only machine is healthy: adapter passes, the missing extension is info', async () => {
+    const report = await run(
+      clientFs({
+        [C_SETTINGS]: adapterSettings(),
+        [C_SCRIPT]: '// hook build 7',
+        [C_BUILT]: '// hook build 7',
+      }),
+    )
+    const adapter = check(report, 'claude-adapter-installed')
+    expect(adapter.status).toBe('pass')
+    expect(adapter.detail).toContain(C_SCRIPT)
+    expect(adapter.detail).toContain('5 hook events')
+    const ext = check(report, 'extension-installed')
+    expect(ext.status).toBe('info')
+    expect(ext.detail).toMatch(/Claude Code adapter/)
+    expect(report.ok).toBe(true)
+  })
+
+  it('both clients installed: both pass', async () => {
+    const report = await run(
+      clientFs({
+        [C_EXT]: 'const BROKER_TOKEN = null;',
+        [C_SETTINGS]: adapterSettings(),
+        [C_SCRIPT]: '// hook',
+        [C_BUILT]: '// hook',
+      }),
+    )
+    expect(check(report, 'extension-installed').status).toBe('pass')
+    expect(check(report, 'claude-adapter-installed').status).toBe('pass')
+  })
+
+  it('a Copilot-only machine is unchanged: extension passes, the adapter is info', async () => {
+    const report = await run(clientFs({ [C_EXT]: 'const BROKER_TOKEN = null;' }))
+    expect(check(report, 'extension-installed').status).toBe('pass')
+    const adapter = check(report, 'claude-adapter-installed')
+    expect(adapter.status).toBe('info')
+    expect(adapter.detail).toMatch(/not installed/)
+    expect(report.ok).toBe(true)
+  })
+
+  it('fails when the hooks point at a script that is not there', async () => {
+    // Every hook invocation errors in this state; the sessions feed nothing.
+    const report = await run(clientFs({ [C_SETTINGS]: adapterSettings() }))
+    const adapter = check(report, 'claude-adapter-installed')
+    expect(adapter.status).toBe('fail')
+    expect(adapter.detail).toContain(C_SCRIPT)
+    expect(adapter.hint).toMatch(/scns install-claude-adapter/)
+    // One failure, not two: the adapter check carries it.
+    expect(check(report, 'extension-installed').status).toBe('info')
+    expect(report.ok).toBe(false)
+  })
+
+  it('warns when some hook events are missing', async () => {
+    const report = await run(
+      clientFs({
+        [C_SETTINGS]: adapterSettings(['SessionStart', 'UserPromptSubmit', 'PostToolUse']),
+        [C_SCRIPT]: '// hook',
+        [C_BUILT]: '// hook',
+      }),
+    )
+    const adapter = check(report, 'claude-adapter-installed')
+    expect(adapter.status).toBe('warn')
+    expect(adapter.detail).toContain('PostToolUseFailure')
+    expect(adapter.detail).toContain('SessionEnd')
+    expect(adapter.hint).toMatch(/scns install-claude-adapter/)
+  })
+
+  it('warns when the installed script differs from this build', async () => {
+    const report = await run(
+      clientFs({
+        [C_SETTINGS]: adapterSettings(),
+        [C_SCRIPT]: '// hook build 6',
+        [C_BUILT]: '// hook build 7',
+      }),
+    )
+    const adapter = check(report, 'claude-adapter-installed')
+    expect(adapter.status).toBe('warn')
+    expect(adapter.detail).toMatch(/differs from this build/)
+    expect(adapter.hint).toMatch(/scns install-claude-adapter/)
+  })
+
+  it('makes no staleness claim when this checkout has no built script to compare', async () => {
+    const report = await run(
+      clientFs({ [C_SETTINGS]: adapterSettings(), [C_SCRIPT]: '// hook build 6' }),
+    )
+    expect(check(report, 'claude-adapter-installed').status).toBe('pass')
+  })
+
+  it('warns, rather than guessing, when the Claude settings file is not JSON', async () => {
+    const report = await run(clientFs({ [C_SETTINGS]: '{ not json' }))
+    const adapter = check(report, 'claude-adapter-installed')
+    expect(adapter.status).toBe('warn')
+    expect(adapter.detail).toContain('settings.json')
   })
 })

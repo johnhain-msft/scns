@@ -107,6 +107,7 @@ describe('README stays true to the code', () => {
       'Fourteen',
       'Fifteen',
       'Sixteen',
+      'Seventeen',
     ]
     expect(readme).toContain(`${words[report.checks.length]} checks run`)
     for (const c of report.checks) {

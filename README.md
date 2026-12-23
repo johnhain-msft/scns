@@ -305,6 +305,37 @@ A single generated `extension.mjs` in `~/.copilot/extensions/scns/`. It does two
 It also forwards all six session hooks (start, end, prompt, pre/post tool use, error) to
 the broker, which is where the observation signal comes from.
 
+### The Claude Code adapter
+
+SCNS also runs under Claude Code, through hooks instead of an extension:
+
+```bash
+node dist/cli.js install-claude-adapter            # --remove takes it out again
+```
+
+It copies one self-contained hook script to `~/.scns/claude-adapter/` and adds five hook
+entries to `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PostToolUse`,
+`PostToolUseFailure`, `SessionEnd`). Every other key and hook in that file is left alone,
+and a timestamped backup is written first. Start the broker, register your repositories and
+install supervision exactly as for Copilot; only the client step differs.
+
+- **What it does.** Session lifecycle and tool outcomes are forwarded to the broker. On
+  each prompt the broker's memory briefing is injected as hidden context, and after a
+  failed tool call the situational recall for that tool. Injection needs no extra switch
+  here.
+- **Routing.** A session in a registered directory feeds that project's brain. A session
+  anywhere else gets read-only briefings from the global brain and writes nothing.
+- **No tools.** The adapter exposes none of the 21 extension tools; it is hooks only. Use
+  the CLI (`search`, `memory`, `ask`) or the HTTP API for anything explicit.
+- **`doctor`** reports it as `claude-adapter-installed`: hooks present, script present, and
+  whether the copied script still matches this build. On a machine with no Copilot
+  extension, `extension-installed` is informational rather than a failure.
+- **`update`** refreshes the copied hook script after a rebuild.
+- **Not yet on Claude:** the model-backed learning steps (the follow-up reader, the
+  clarifying question, the hourly settle sweep and the weekly promotion review) start
+  `copilot --acp`. Without Copilot they do nothing, so retrieval outcomes are recorded but
+  not labelled.
+
 ### The observation layer
 
 Optional background observers (file changes, git activity, terminal history, session
@@ -887,11 +918,15 @@ environment variables inside them.
 node dist\cli.js doctor
 ```
 
-Sixteen checks run in failure-localization order: `node-version`, `dist-build`,
+Seventeen checks run in failure-localization order: `node-version`, `dist-build`,
 `native-modules`, `embedding-cache`, `scns-home-writable`, `broker-reachable`,
-`broker-auth`, `meta-registry`, `meta-resolve-cwd`, `extension-installed`, `strict-mode`,
-`unattended-actions`, `unattended-target-repo`, `supervision-root`,
-`meta-broker-supervision`, `self-heal-arming`.
+`broker-auth`, `meta-registry`, `meta-resolve-cwd`, `extension-installed`,
+`claude-adapter-installed`, `strict-mode`, `unattended-actions`, `unattended-target-repo`,
+`supervision-root`, `meta-broker-supervision`, `self-heal-arming`.
+
+`extension-installed` and `claude-adapter-installed` are the two clients. A machine needs
+one of them: with the Claude Code adapter's hooks in place a missing Copilot extension is
+`[info]`, and with neither it is a `[FAIL]`.
 
 `unattended-target-repo` guards *where* the unattended writers would act: when any
 GitHub-writing unattended feature is enabled (or `SCNS_SELF_ISSUE_REPO` is set), the

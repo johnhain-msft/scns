@@ -6998,6 +6998,15 @@ program
   )
   .action(async (opts: { restart: boolean; rebuild: boolean; branch: string }) => {
     const { runUpdate } = await import('./cli/update.js')
+    // Loaded before the rebuild replaces dist/ under this process.
+    const { refreshInstalledAdapterScript, ADAPTER_SCRIPT_NAME } =
+      await import('./claude-adapter/install.js')
+    const { fileURLToPath: updateFileURLToPath } = await import('node:url')
+    const builtAdapterScript = join(
+      dirname(updateFileURLToPath(import.meta.url)),
+      'claude-adapter',
+      ADAPTER_SCRIPT_NAME,
+    )
     const { execFile: execFileCb } = await import('node:child_process')
     const { promisify: promisifyFn } = await import('node:util')
     const execFileP = promisifyFn(execFileCb)
@@ -7055,7 +7064,13 @@ program
         branch: opts.branch,
         restartTargets,
       },
-      { run },
+      {
+        run,
+        refreshClients: () =>
+          refreshInstalledAdapterScript({ scriptSourcePath: builtAdapterScript }).refreshed.map(
+            (p) => `refreshed the Claude Code hook script: ${p}`,
+          ),
+      },
     )
 
     console.log('update:')

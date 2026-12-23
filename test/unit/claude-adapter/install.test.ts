@@ -6,6 +6,8 @@ import {
   ADAPTER_SCRIPT_NAME,
   installClaudeAdapter,
   mergeAdapterHooks,
+  inspectAdapterHooks,
+  refreshInstalledAdapterScript,
 } from '../../../src/claude-adapter/install.js'
 
 const SCRIPT = '/opt/scns/claude-adapter/scns-claude-hook.mjs'
@@ -164,5 +166,125 @@ describe('installClaudeAdapter', () => {
     expect(result.removed).toBe(true)
     const settings = JSON.parse(readFileSync(settingsPath, 'utf8')) as Record<string, unknown>
     expect(settings['hooks']).toBeUndefined()
+  })
+})
+
+describe('inspectAdapterHooks', () => {
+  const ALL = [
+    'SessionStart',
+    'UserPromptSubmit',
+    'PostToolUse',
+    'PostToolUseFailure',
+    'SessionEnd',
+  ]
+
+  it('reports every event and the script path after an install', () => {
+    const status = inspectAdapterHooks(mergeAdapterHooks({}, SCRIPT, NODE))
+    expect(status.events).toEqual(ALL)
+    expect(status.missingEvents).toEqual([])
+    expect(status.scriptPaths).toEqual([SCRIPT])
+  })
+
+  it('reports nothing installed for settings without adapter entries', () => {
+    const foreignOnly = { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'x.sh' }] }] } }
+    for (const settings of [{}, { hooks: {} }, foreignOnly, null, 'nope', []]) {
+      const status = inspectAdapterHooks(settings)
+      expect(status.events).toEqual([])
+      expect(status.missingEvents).toEqual(ALL)
+      expect(status.scriptPaths).toEqual([])
+    }
+  })
+
+  it('names the events a partial install is missing', () => {
+    const merged = mergeAdapterHooks({}, SCRIPT, NODE) as { hooks: Record<string, unknown> }
+    delete merged.hooks['SessionEnd']
+    delete merged.hooks['PostToolUseFailure']
+    const status = inspectAdapterHooks(merged)
+    expect(status.events).toEqual(['SessionStart', 'UserPromptSubmit', 'PostToolUse'])
+    expect(status.missingEvents).toEqual(['PostToolUseFailure', 'SessionEnd'])
+  })
+
+  it('reads a script path that contains spaces', () => {
+    const spaced = '/Users/Jo Doe/.scns/claude-adapter/scns-claude-hook.mjs'
+    const status = inspectAdapterHooks(mergeAdapterHooks({}, spaced, '/opt/my node/bin/node'))
+    expect(status.scriptPaths).toEqual([spaced])
+  })
+})
+
+describe('refreshInstalledAdapterScript', () => {
+  let dir: string
+  let settingsPath: string
+  let installed: string
+  let built: string
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'scns-adapter-refresh-'))
+    settingsPath = join(dir, 'settings.json')
+    installed = join(dir, 'installed', ADAPTER_SCRIPT_NAME)
+    built = join(dir, 'dist', ADAPTER_SCRIPT_NAME)
+    mkdirSync(join(dir, 'installed'))
+    mkdirSync(join(dir, 'dist'))
+    writeFileSync(built, '// build 2\n')
+  })
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('copies the built script over a stale installed copy and leaves settings alone', () => {
+    writeFileSync(installed, '// build 1\n')
+    const settings = JSON.stringify(mergeAdapterHooks({ model: 'x' }, installed, NODE))
+    writeFileSync(settingsPath, settings)
+
+    const result = refreshInstalledAdapterScript({ settingsPath, scriptSourcePath: built })
+
+    expect(result.refreshed).toEqual([installed])
+    expect(readFileSync(installed, 'utf8')).toBe('// build 2\n')
+    expect(readFileSync(settingsPath, 'utf8')).toBe(settings)
+  })
+
+  it('does nothing when the installed copy is already current', () => {
+    writeFileSync(installed, '// build 2\n')
+    writeFileSync(settingsPath, JSON.stringify(mergeAdapterHooks({}, installed, NODE)))
+    const result = refreshInstalledAdapterScript({ settingsPath, scriptSourcePath: built })
+    expect(result.refreshed).toEqual([])
+  })
+
+  it('does nothing when the adapter is not installed', () => {
+    // No settings file at all.
+    expect(
+      refreshInstalledAdapterScript({ settingsPath, scriptSourcePath: built }).refreshed,
+    ).toEqual([])
+    // Settings without adapter entries.
+    writeFileSync(settingsPath, JSON.stringify({ model: 'x' }))
+    expect(
+      refreshInstalledAdapterScript({ settingsPath, scriptSourcePath: built }).refreshed,
+    ).toEqual([])
+    // Malformed settings: never throws, never writes.
+    writeFileSync(settingsPath, '{ not json')
+    expect(
+      refreshInstalledAdapterScript({ settingsPath, scriptSourcePath: built }).refreshed,
+    ).toEqual([])
+  })
+
+  it('never creates a script the hooks point at but that is not there', () => {
+    // Hooks reference a script that was deleted: that is a broken install for
+    // `doctor` to report and `install-claude-adapter` to repair, not something
+    // an update should paper over by writing into an arbitrary path.
+    writeFileSync(settingsPath, JSON.stringify(mergeAdapterHooks({}, installed, NODE)))
+    const result = refreshInstalledAdapterScript({ settingsPath, scriptSourcePath: built })
+    expect(result.refreshed).toEqual([])
+    expect(existsSync(installed)).toBe(false)
+  })
+
+  it('does nothing when the built script is missing', () => {
+    writeFileSync(installed, '// build 1\n')
+    writeFileSync(settingsPath, JSON.stringify(mergeAdapterHooks({}, installed, NODE)))
+    const result = refreshInstalledAdapterScript({
+      settingsPath,
+      scriptSourcePath: join(dir, 'dist', 'missing.mjs'),
+    })
+    expect(result.refreshed).toEqual([])
+    expect(readFileSync(installed, 'utf8')).toBe('// build 1\n')
   })
 })

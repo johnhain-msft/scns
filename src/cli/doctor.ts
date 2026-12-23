@@ -37,6 +37,7 @@ import {
   describeSupervision,
 } from '../broker/services/supervision.js'
 import { getServicePaths } from './service-generators.js'
+import { ADAPTER_SCRIPT_NAME, inspectAdapterHooks } from '../claude-adapter/install.js'
 import {
   countRegisteredProjects,
   metaBrokerPidfilePath,
@@ -491,7 +492,11 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
     })
   }
 
-  // 10. Copilot extension installed
+  // 10. Client integrations. SCNS has two: the Copilot CLI extension and the
+  // Claude Code adapter. A machine needs at least one and rarely has both, so
+  // a missing extension is a failure only when the adapter is absent too.
+  const claudeAdapter = claudeAdapterCheck(deps)
+  const adapterHooksPresent = claudeAdapter.hooksPresent
   const extensionPath = join(deps.homedir, '.copilot', 'extensions', 'scns', 'extension.mjs')
   if (deps.existsSync(extensionPath)) {
     let tokenNote = 'unknown token state'
@@ -506,14 +511,23 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
       // unreadable → keep unknown
     }
     add({ id: 'extension-installed', status: 'pass', detail: `${extensionPath} (${tokenNote})` })
+  } else if (adapterHooksPresent) {
+    add({
+      id: 'extension-installed',
+      status: 'info',
+      detail: `no Copilot extension at ${extensionPath} — this machine uses the Claude Code adapter`,
+    })
   } else {
     add({
       id: 'extension-installed',
       status: 'fail',
-      detail: `no extension at ${extensionPath}`,
-      hint: 'run `scns install-extension` (with BROKER_TOKEN set if the broker uses one)',
+      detail: `no extension at ${extensionPath}, and no Claude Code adapter hooks`,
+      hint:
+        'install a client: `scns install-extension` for Copilot CLI (with BROKER_TOKEN set ' +
+        'if the broker uses one), or `scns install-claude-adapter` for Claude Code',
     })
   }
+  add(claudeAdapter.check)
 
   // 11. Strict-mode flag — DEFAULT ON since the global-write-fallback fix;
   // =0 restores the legacy client behavior (the server still refuses).
@@ -842,6 +856,111 @@ function supervisionRootCheck(deps: DoctorDeps, port: number): DoctorCheck {
           `running for port ${port}. A dead broker stays dead.`,
         hint: 'run `scns install` to install the Startup-folder supervision root',
       }
+}
+
+/**
+ * The Claude Code adapter: hook entries in `~/.claude/settings.json` that run
+ * a copied hook script. Three things can be wrong that nothing else surfaces:
+ * the hooks point at a script that is gone (every hook invocation errors),
+ * some events were removed by hand, or the copied script is older than this
+ * build (an update rebuilt dist/ and the copy was not refreshed).
+ *
+ * `hooksPresent` tells the extension check whether this is a Claude Code
+ * machine; it is true for a broken install too, so one problem is one FAIL.
+ */
+function claudeAdapterCheck(deps: DoctorDeps): {
+  readonly check: DoctorCheck
+  readonly hooksPresent: boolean
+} {
+  const id = 'claude-adapter-installed'
+  const settingsPath = join(deps.homedir, '.claude', 'settings.json')
+  const notInstalled: DoctorCheck = {
+    id,
+    status: 'info',
+    detail: 'not installed (only needed for Claude Code: `scns install-claude-adapter`)',
+  }
+  if (!deps.existsSync(settingsPath)) return { check: notInstalled, hooksPresent: false }
+
+  let settings: unknown
+  try {
+    settings = JSON.parse(deps.readFileSync(settingsPath))
+  } catch {
+    return {
+      check: {
+        id,
+        status: 'warn',
+        detail: `${settingsPath} is not readable as JSON — cannot tell whether the adapter hooks are installed`,
+        hint: 'fix the file (Claude Code cannot load it either), then run `scns doctor` again',
+      },
+      hooksPresent: false,
+    }
+  }
+
+  const status = inspectAdapterHooks(settings)
+  if (status.events.length === 0) return { check: notInstalled, hooksPresent: false }
+
+  const rerun = 'run `scns install-claude-adapter` again (it replaces its own entries only)'
+  const missingScript = status.scriptPaths.find((p) => !deps.existsSync(p))
+  if (status.scriptPaths.length === 0 || missingScript !== undefined) {
+    return {
+      check: {
+        id,
+        status: 'fail',
+        detail:
+          missingScript !== undefined
+            ? `the hooks in ${settingsPath} run ${missingScript}, which does not exist — every hook invocation fails and sessions feed nothing`
+            : `the hooks in ${settingsPath} name no hook script`,
+        hint: rerun,
+      },
+      hooksPresent: true,
+    }
+  }
+  const scriptPath = status.scriptPaths[0]!
+
+  if (status.missingEvents.length > 0) {
+    return {
+      check: {
+        id,
+        status: 'warn',
+        detail: `${scriptPath} — no hook entry for ${status.missingEvents.join(', ')} in ${settingsPath}`,
+        hint: rerun,
+      },
+      hooksPresent: true,
+    }
+  }
+
+  // Staleness: compare the installed copy with this build's script, when
+  // this checkout has one (a source checkout without dist/ has nothing to
+  // compare, and that is not a finding).
+  const builtPath = join(deps.packageRoot, 'dist', 'claude-adapter', ADAPTER_SCRIPT_NAME)
+  let stale = false
+  if (deps.existsSync(builtPath)) {
+    try {
+      stale = status.scriptPaths.some((p) => deps.readFileSync(p) !== deps.readFileSync(builtPath))
+    } catch {
+      stale = false
+    }
+  }
+  if (stale) {
+    return {
+      check: {
+        id,
+        status: 'warn',
+        detail: `${scriptPath} differs from this build's hook script (${builtPath})`,
+        hint: `${rerun}; \`scns update\` refreshes it automatically`,
+      },
+      hooksPresent: true,
+    }
+  }
+
+  return {
+    check: {
+      id,
+      status: 'pass',
+      detail: `${scriptPath} (${status.events.length} hook events in ${settingsPath})`,
+    },
+    hooksPresent: true,
+  }
 }
 
 /**
