@@ -20,7 +20,7 @@
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 export const ADAPTER_SCRIPT_NAME = 'scns-claude-hook.mjs'
 
@@ -163,4 +163,104 @@ export function installClaudeAdapter(
   const merged = mergeAdapterHooks(settings, scriptPath, nodeBin, { remove: opts.remove ?? false })
   writeFileSync(settingsPath, JSON.stringify(merged, null, 2) + '\n')
   return { settingsPath, scriptPath, backupPath, removed: opts.remove ?? false }
+}
+
+// ── Inspection and refresh (doctor, update) ───────────────────────────
+
+export interface AdapterHookStatus {
+  /** Adapter events that have an entry, in the installer's order. */
+  readonly events: ReadonlyArray<string>
+  /** Adapter events with no entry. All of them when nothing is installed. */
+  readonly missingEvents: ReadonlyArray<string>
+  /** Distinct hook-script paths the entries invoke (normally exactly one). */
+  readonly scriptPaths: ReadonlyArray<string>
+}
+
+/** The script path inside an adapter hook command (`"<node>" "<script>" <Event>`). */
+function scriptPathFromCommand(command: string): string | null {
+  const quoted = /"([^"]*)"/g
+  for (let m = quoted.exec(command); m !== null; m = quoted.exec(command)) {
+    if (m[1]!.includes(COMMAND_MARKER)) return m[1]!
+  }
+  // A hand-edited, unquoted command.
+  return command.split(/\s+/).find((token) => token.includes(COMMAND_MARKER)) ?? null
+}
+
+/**
+ * Pure read of what the installer left in a Claude Code settings object.
+ * Accepts anything (a parsed file may be any JSON value) and never throws.
+ */
+export function inspectAdapterHooks(settings: unknown): AdapterHookStatus {
+  const hooks =
+    settings !== null && typeof settings === 'object' && !Array.isArray(settings)
+      ? (settings as { hooks?: unknown }).hooks
+      : undefined
+  const byEvent =
+    hooks !== null && typeof hooks === 'object' && !Array.isArray(hooks)
+      ? (hooks as Record<string, unknown>)
+      : {}
+  const events: string[] = []
+  const missingEvents: string[] = []
+  const scriptPaths = new Set<string>()
+  for (const { event } of ADAPTER_EVENTS) {
+    const entries = byEvent[event]
+    const own = Array.isArray(entries) ? entries.filter((e) => isAdapterEntry(e)) : []
+    if (own.length === 0) {
+      missingEvents.push(event)
+      continue
+    }
+    events.push(event)
+    for (const entry of own) {
+      for (const h of (entry as { hooks: ReadonlyArray<{ command?: unknown }> }).hooks) {
+        if (typeof h?.command !== 'string') continue
+        const scriptPath = scriptPathFromCommand(h.command)
+        if (scriptPath !== null) scriptPaths.add(scriptPath)
+      }
+    }
+  }
+  return { events, missingEvents, scriptPaths: [...scriptPaths] }
+}
+
+export interface RefreshAdapterScriptOptions {
+  /** Claude Code settings file; default `~/.claude/settings.json`. */
+  readonly settingsPath?: string
+  /** The freshly built script (dist location). */
+  readonly scriptSourcePath: string
+}
+
+/**
+ * Bring an INSTALLED hook script up to date with this build (`scns update`).
+ *
+ * The installer copies the script to a stable path, so a rebuild alone leaves
+ * the hooks running the old one. This rewrites only that copy: the settings
+ * file is not touched (the hook commands already point at the right path) and
+ * no backup is written.
+ *
+ * Quietly does nothing when the adapter is not installed, the settings are
+ * unreadable, or the built script is missing. Never creates a script that is
+ * not already there: hooks pointing at a missing script are a broken install
+ * for `doctor` to report and `install-claude-adapter` to repair. A failed
+ * copy throws, so the caller can say so.
+ */
+export function refreshInstalledAdapterScript(opts: RefreshAdapterScriptOptions): {
+  readonly refreshed: ReadonlyArray<string>
+} {
+  const settingsPath = opts.settingsPath ?? join(homedir(), '.claude', 'settings.json')
+  const refreshed: string[] = []
+  if (!existsSync(opts.scriptSourcePath) || !existsSync(settingsPath)) return { refreshed }
+  let settings: unknown
+  try {
+    settings = JSON.parse(readFileSync(settingsPath, 'utf8'))
+  } catch {
+    return { refreshed }
+  }
+  const source = readFileSync(opts.scriptSourcePath)
+  for (const scriptPath of inspectAdapterHooks(settings).scriptPaths) {
+    if (basename(scriptPath) !== ADAPTER_SCRIPT_NAME) continue
+    if (!existsSync(scriptPath)) continue
+    if (readFileSync(scriptPath).equals(source)) continue
+    copyFileSync(opts.scriptSourcePath, scriptPath)
+    refreshed.push(scriptPath)
+  }
+  return { refreshed }
 }

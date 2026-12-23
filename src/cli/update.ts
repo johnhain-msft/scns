@@ -58,6 +58,12 @@ export type UpdateRunner = (
 
 export interface UpdateDeps {
   readonly run: UpdateRunner
+  /**
+   * Refresh client integrations that keep a COPY of a built file (the Claude
+   * Code adapter's hook script). Runs after a successful build; returns step
+   * lines. A throw is reported as a step and never fails the update.
+   */
+  readonly refreshClients?: () => ReadonlyArray<string>
 }
 
 /** A supervision-root service the CLI layer found installed. */
@@ -295,6 +301,19 @@ export async function runUpdate(opts: UpdateOptions, deps: UpdateDeps): Promise<
   const build = await deps.run('npm', ['run', 'build'], { cwd: root })
   if (!build.ok) return refuse(`npm run build failed: ${firstLine(build.stderr)}`)
   steps.push('npm run build: ok')
+
+  // 9b. Installed copies of built files. Without this the Claude Code hooks
+  //     keep running the script from before the update.
+  if (deps.refreshClients) {
+    try {
+      for (const line of deps.refreshClients()) steps.push(line)
+    } catch (err) {
+      steps.push(
+        `client refresh failed: ${err instanceof Error ? err.message : String(err)} — ` +
+          'run `scns install-claude-adapter` to repair it',
+      )
+    }
+  }
 
   // 10. Restart via the installed supervision root. kickstart -k restarts in
   //     place without the bootout/bootstrap teardown race.

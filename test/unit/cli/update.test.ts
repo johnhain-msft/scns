@@ -339,6 +339,62 @@ describe('scns update (issue #65)', () => {
     expect(result.refusal).toMatch(/systemctl --user try-restart scns-meta-broker\.service/)
   })
 
+  // ── client integrations that keep a COPY of a built file ───────────────
+  // The Claude Code adapter's hook script is copied to a stable path at
+  // install time. Without a refresh, an update rebuilds dist/ and the hooks
+  // keep running the old script.
+  it('refreshes installed client copies after the build and before the restart', async () => {
+    const order: string[] = []
+    const calls: UpdateCall[] = []
+    const base = makeRunner(happyScript(), calls)
+    const result = await runUpdate(opts(), {
+      run: async (file, args, o) => {
+        order.push(`${file} ${args.join(' ')}`)
+        return base(file, args, o)
+      },
+      refreshClients: () => {
+        order.push('refreshClients')
+        return ['refreshed the Claude Code hook script: /h/.scns/claude-adapter/x.mjs']
+      },
+    })
+    expect(result.ok).toBe(true)
+    const at = order.indexOf('refreshClients')
+    expect(at).toBeGreaterThan(order.indexOf('npm run build'))
+    expect(at).toBeLessThan(order.indexOf('launchctl kickstart -k gui/501/com.scns.broker'))
+    expect(result.steps.join('\n')).toContain('refreshed the Claude Code hook script')
+  })
+
+  it('a failing client refresh is reported and does not fail the update', async () => {
+    const calls: UpdateCall[] = []
+    const result = await runUpdate(opts(), {
+      run: makeRunner(happyScript(), calls),
+      refreshClients: () => {
+        throw new Error('EACCES: permission denied')
+      },
+    })
+    expect(result.ok).toBe(true)
+    expect(result.steps.join('\n')).toMatch(/client refresh failed.*EACCES/)
+    expect(calls.some((c) => c.file === 'launchctl')).toBe(true)
+  })
+
+  it('skips the client refresh when nothing was rebuilt', async () => {
+    const script = happyScript()
+    script[`git -C ${ROOT} rev-parse upstream/main`] = [ok(`${OLD}\n`)]
+    script[`git -C ${ROOT} rev-list --count HEAD..upstream/main`] = [ok('0\n')]
+    let refreshed = 0
+    const calls: UpdateCall[] = []
+    const result = await runUpdate(opts(), {
+      run: makeRunner(script, calls),
+      refreshClients: () => {
+        refreshed++
+        return []
+      },
+    })
+    expect(result.ok).toBe(true)
+    expect(refreshed).toBe(0)
+    expect(calls.some((c) => c.file === 'npm')).toBe(false)
+  })
+
   // ── --branch <name>: the release-channel option ────────────────────────
   // The merge SOURCE becomes <source>/<name>; the local branch the merge
   // lands on is still main, and every posture rule applies unchanged.
