@@ -4,6 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   ADAPTER_SCRIPT_NAME,
+  ADAPTER_MCP_SCRIPT_NAME,
+  ADAPTER_MCP_SERVER_NAME,
+  claudeMcpArgs,
+  registerClaudeMcp,
+  windowsCommandLine,
   installClaudeAdapter,
   mergeAdapterHooks,
   inspectAdapterHooks,
@@ -286,5 +291,181 @@ describe('refreshInstalledAdapterScript', () => {
     })
     expect(result.refreshed).toEqual([])
     expect(readFileSync(installed, 'utf8')).toBe('// build 1\n')
+  })
+})
+
+// ── The memory tools (MCP server) ─────────────────────────────
+// Hooks alone let the broker watch a Claude Code session. The tools script is
+// what lets the session act on memory; the installer copies it beside the hook
+// script and asks the `claude` CLI to register it. The CLI owns the file MCP
+// servers are kept in, so the installer never edits that file itself.
+describe('memory tools: script copy', () => {
+  let dir: string
+  let hookSource: string
+  let mcpSource: string
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'scns-adapter-mcp-'))
+    hookSource = join(dir, 'built', ADAPTER_SCRIPT_NAME)
+    mcpSource = join(dir, 'built', ADAPTER_MCP_SCRIPT_NAME)
+    mkdirSync(join(dir, 'built'), { recursive: true })
+    writeFileSync(hookSource, '// hook v2\n')
+    writeFileSync(mcpSource, '// tools v2\n')
+  })
+  afterEach(() => rmSync(dir, { recursive: true, force: true }))
+
+  const install = (extra?: Record<string, unknown>) =>
+    installClaudeAdapter({
+      scriptSourcePath: hookSource,
+      settingsPath: join(dir, 'settings.json'),
+      targetDir: join(dir, 'target'),
+      nodeBin: NODE,
+      ...extra,
+    })
+
+  it('copies the tools script beside the hook script and reports its path', () => {
+    const result = install({ mcpScriptSourcePath: mcpSource })
+    expect(result.mcpScriptPath).toBe(join(dir, 'target', ADAPTER_MCP_SCRIPT_NAME))
+    expect(readFileSync(result.mcpScriptPath!, 'utf8')).toBe('// tools v2\n')
+  })
+
+  it('installs hooks only when no tools script is given', () => {
+    const result = install()
+    expect(result.mcpScriptPath).toBeNull()
+    expect(existsSync(join(dir, 'target', ADAPTER_MCP_SCRIPT_NAME))).toBe(false)
+  })
+
+  it('fails before touching settings when the tools script is missing', () => {
+    expect(() => install({ mcpScriptSourcePath: join(dir, 'built', 'absent.mjs') })).toThrow(
+      /tools script not found/,
+    )
+    expect(existsSync(join(dir, 'settings.json'))).toBe(false)
+  })
+
+  it('update refreshes a stale installed tools script, and never creates one', () => {
+    install({ mcpScriptSourcePath: mcpSource })
+    const installed = join(dir, 'target', ADAPTER_MCP_SCRIPT_NAME)
+    writeFileSync(installed, '// tools v1\n')
+    const first = refreshInstalledAdapterScript({
+      settingsPath: join(dir, 'settings.json'),
+      scriptSourcePath: hookSource,
+      mcpScriptSourcePath: mcpSource,
+    })
+    expect(first.refreshed).toEqual([installed])
+    expect(readFileSync(installed, 'utf8')).toBe('// tools v2\n')
+
+    // A hooks-only install has no tools script; a refresh must not add one,
+    // because nothing registered it with Claude Code.
+    rmSync(installed)
+    const second = refreshInstalledAdapterScript({
+      settingsPath: join(dir, 'settings.json'),
+      scriptSourcePath: hookSource,
+      mcpScriptSourcePath: mcpSource,
+    })
+    expect(second.refreshed).toEqual([])
+    expect(existsSync(installed)).toBe(false)
+  })
+})
+
+describe('memory tools: registration with the claude CLI', () => {
+  const MCP = '/home/u/.scns/claude-adapter/scns-claude-mcp.mjs'
+
+  it('builds the add and remove argument lists', () => {
+    expect(ADAPTER_MCP_SERVER_NAME).toBe('scns')
+    expect(claudeMcpArgs({ nodeBin: NODE, scriptPath: MCP })).toEqual([
+      'mcp',
+      'add',
+      '--scope',
+      'user',
+      'scns',
+      '--',
+      NODE,
+      MCP,
+    ])
+    expect(claudeMcpArgs({ remove: true })).toEqual(['mcp', 'remove', '--scope', 'user', 'scns'])
+  })
+
+  it('removes any earlier registration, then adds: re-running never fails on "already exists"', () => {
+    const calls: string[][] = []
+    const result = registerClaudeMcp({
+      nodeBin: NODE,
+      scriptPath: MCP,
+      run: (args) => {
+        calls.push([...args])
+        if (args[1] === 'remove') throw new Error('No MCP server found with name: scns')
+      },
+    })
+    expect(calls.map((c) => c[1])).toEqual(['remove', 'add'])
+    expect(result).toEqual({ ok: true, action: 'registered' })
+  })
+
+  it('reports the command to run by hand when the claude CLI is not there', () => {
+    const result = registerClaudeMcp({
+      nodeBin: '/opt/my node/bin/node',
+      scriptPath: MCP,
+      run: () => {
+        throw Object.assign(new Error('spawn claude ENOENT'), { code: 'ENOENT' })
+      },
+    })
+    expect(result.ok).toBe(false)
+    expect(result.action).toBe('registered')
+    expect(result.error).toMatch(/ENOENT/)
+    expect(result.manualCommand).toBe(
+      `claude mcp add --scope user scns -- "/opt/my node/bin/node" ${MCP}`,
+    )
+  })
+
+  it('remove is quiet about a registration that was never there', () => {
+    const result = registerClaudeMcp({
+      remove: true,
+      run: () => {
+        throw new Error('No MCP server found with name: scns')
+      },
+    })
+    expect(result).toEqual({ ok: true, action: 'removed' })
+  })
+
+  // Saying "removed" when the CLI could not be run leaves the tools registered and the person
+  // believing otherwise.
+  it('remove reports failure when the claude CLI is missing or fails for another reason', () => {
+    for (const failure of [
+      Object.assign(new Error('spawn claude ENOENT'), { code: 'ENOENT' }),
+      new Error('EACCES: permission denied, open config'),
+    ]) {
+      const result = registerClaudeMcp({
+        remove: true,
+        run: () => {
+          throw failure
+        },
+      })
+      expect(result.ok).toBe(false)
+      expect(result.action).toBe('removed')
+      expect(result.manualCommand).toBe('claude mcp remove --scope user scns')
+    }
+  })
+
+  it('a failed add after the old entry was removed says so and gives the command', () => {
+    const result = registerClaudeMcp({
+      nodeBin: NODE,
+      scriptPath: MCP,
+      run: (args) => {
+        if (args[1] === 'add') throw new Error('Invalid configuration')
+      },
+    })
+    expect(result.ok).toBe(false)
+    expect(result.error).toMatch(/Invalid configuration/)
+    expect(result.manualCommand).toContain('claude mcp add --scope user scns --')
+  })
+})
+
+describe('memory tools: the command line built for a Windows shell', () => {
+  it('quotes every argument, so & and spaces cannot split the command', () => {
+    expect(windowsCommandLine(['mcp', 'add', 'C:\\A&B\\node.exe', 'C:\\my dir\\s.mjs'])).toBe(
+      '"claude" "mcp" "add" "C:\\A&B\\node.exe" "C:\\my dir\\s.mjs"',
+    )
+  })
+
+  it('refuses an argument the shell would still rewrite inside quotes', () => {
+    expect(windowsCommandLine(['mcp', 'add', 'C:\\%TEMP%\\node.exe'])).toBeNull()
+    expect(windowsCommandLine(['mcp', 'add', 'C:\\a"b\\node.exe'])).toBeNull()
   })
 })

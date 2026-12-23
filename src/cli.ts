@@ -6298,35 +6298,70 @@ program
   .command('install-claude-adapter')
   .description(
     'Wire SCNS into Claude Code: hook script + ~/.claude/settings.json entries ' +
-      '(session lifecycle, tool outcomes, memory briefing, situational recall)',
+      '(session lifecycle, tool outcomes, memory briefing, situational recall), ' +
+      'and the memory tools (search, store, retire, feedback, status) as an MCP server',
   )
   .option('--settings <path>', 'Claude Code settings file (default: ~/.claude/settings.json)')
-  .option('--target <dir>', 'Directory to install the hook script into')
-  .option('--remove', 'Remove the adapter hook entries instead of installing', false)
-  .action(async (opts: { settings?: string; target?: string; remove: boolean }) => {
+  .option('--target <dir>', 'Directory to install the adapter scripts into')
+  .option('--remove', 'Remove the adapter hook entries and the memory tools', false)
+  .option('--no-tools', 'Hooks only: do not register the memory tools, and remove them if present')
+  .action(async (opts: { settings?: string; target?: string; remove: boolean; tools: boolean }) => {
     try {
-      const { installClaudeAdapter, ADAPTER_SCRIPT_NAME } =
-        await import('./claude-adapter/install.js')
-      const { fileURLToPath } = await import('node:url')
-      const scriptSourcePath = join(
-        dirname(fileURLToPath(import.meta.url)),
-        'claude-adapter',
+      const {
+        installClaudeAdapter,
+        registerClaudeMcp,
         ADAPTER_SCRIPT_NAME,
-      )
+        ADAPTER_MCP_SCRIPT_NAME,
+        ADAPTER_MCP_SERVER_NAME,
+      } = await import('./claude-adapter/install.js')
+      const { fileURLToPath } = await import('node:url')
+      const builtDir = join(dirname(fileURLToPath(import.meta.url)), 'claude-adapter')
       const result = installClaudeAdapter({
-        scriptSourcePath,
+        scriptSourcePath: join(builtDir, ADAPTER_SCRIPT_NAME),
+        ...(opts.tools && !opts.remove
+          ? { mcpScriptSourcePath: join(builtDir, ADAPTER_MCP_SCRIPT_NAME) }
+          : {}),
         ...(opts.settings ? { settingsPath: opts.settings } : {}),
         ...(opts.target ? { targetDir: opts.target } : {}),
         remove: opts.remove,
       })
+      const reportToolsRemoval = (): void => {
+        const removal = registerClaudeMcp({ remove: true })
+        if (removal.ok) {
+          console.log(
+            `SCNS memory tools are not registered with Claude Code (MCP server "${ADAPTER_MCP_SERVER_NAME}")`,
+          )
+        } else {
+          console.log(
+            `SCNS memory tools may STILL be registered: ${removal.error ?? 'unknown error'}`,
+          )
+          console.log(`  Run this yourself: ${removal.manualCommand ?? ''}`)
+        }
+      }
       if (result.removed) {
         console.log(`SCNS adapter hooks removed from ${result.settingsPath}`)
+        reportToolsRemoval()
       } else {
         console.log(`SCNS Claude Code adapter installed.`)
         console.log(`  Hook script:   ${result.scriptPath}`)
         console.log(`  Settings:      ${result.settingsPath}`)
       }
       if (result.backupPath) console.log(`  Settings backup: ${result.backupPath}`)
+      if (result.mcpScriptPath) {
+        console.log(`  Tools script:  ${result.mcpScriptPath}`)
+        const registration = registerClaudeMcp({ scriptPath: result.mcpScriptPath })
+        if (registration.ok) {
+          console.log(
+            `  Memory tools:  registered with Claude Code as MCP server "${ADAPTER_MCP_SERVER_NAME}" (user scope)`,
+          )
+        } else {
+          console.log(`  Memory tools:  NOT registered (${registration.error ?? 'unknown error'})`)
+          console.log(`                 Run this yourself: ${registration.manualCommand ?? ''}`)
+        }
+      } else if (!result.removed) {
+        // --no-tools means hooks only: an earlier registration is taken out, not left behind.
+        reportToolsRemoval()
+      }
       if (!result.removed) {
         console.log(
           '\nHooks fire on new Claude Code hook invocations (running sessions pick up ' +
@@ -6334,6 +6369,11 @@ program
             'with `scns meta-broker register` feed their project brain; unregistered ' +
             'directories get read-only briefings and write nothing, by design.',
         )
+        if (result.mcpScriptPath) {
+          console.log(
+            'The memory tools load when a Claude Code session starts, not into running ones.',
+          )
+        }
       }
     } catch (err) {
       console.error(`Failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -7059,14 +7099,12 @@ program
   .action(async (opts: { restart: boolean; rebuild: boolean; branch: string }) => {
     const { runUpdate, discoverRestartTargets } = await import('./cli/update.js')
     // Loaded before the rebuild replaces dist/ under this process.
-    const { refreshInstalledAdapterScript, ADAPTER_SCRIPT_NAME } =
+    const { refreshInstalledAdapterScript, ADAPTER_SCRIPT_NAME, ADAPTER_MCP_SCRIPT_NAME } =
       await import('./claude-adapter/install.js')
     const { fileURLToPath: updateFileURLToPath } = await import('node:url')
-    const builtAdapterScript = join(
-      dirname(updateFileURLToPath(import.meta.url)),
-      'claude-adapter',
-      ADAPTER_SCRIPT_NAME,
-    )
+    const builtAdapterDir = join(dirname(updateFileURLToPath(import.meta.url)), 'claude-adapter')
+    const builtAdapterScript = join(builtAdapterDir, ADAPTER_SCRIPT_NAME)
+    const builtAdapterMcpScript = join(builtAdapterDir, ADAPTER_MCP_SCRIPT_NAME)
     const { execFile: execFileCb } = await import('node:child_process')
     const { promisify: promisifyFn } = await import('node:util')
     const execFileP = promisifyFn(execFileCb)
@@ -7116,9 +7154,10 @@ program
       {
         run,
         refreshClients: () =>
-          refreshInstalledAdapterScript({ scriptSourcePath: builtAdapterScript }).refreshed.map(
-            (p) => `refreshed the Claude Code hook script: ${p}`,
-          ),
+          refreshInstalledAdapterScript({
+            scriptSourcePath: builtAdapterScript,
+            mcpScriptSourcePath: builtAdapterMcpScript,
+          }).refreshed.map((p) => `refreshed the Claude Code adapter script: ${p}`),
       },
     )
 

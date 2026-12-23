@@ -307,17 +307,22 @@ the broker, which is where the observation signal comes from.
 
 ### The Claude Code adapter
 
-SCNS also runs under Claude Code, through hooks instead of an extension:
+SCNS also runs under Claude Code, through hooks and a small tool server instead of an
+extension:
 
 ```bash
 node dist/cli.js install-claude-adapter            # --remove takes it out again
 ```
 
-It copies one self-contained hook script to `~/.scns/claude-adapter/` and adds five hook
-entries to `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PostToolUse`,
+It copies two self-contained scripts to `~/.scns/claude-adapter/`. The hook script gets five
+hook entries in `~/.claude/settings.json` (`SessionStart`, `UserPromptSubmit`, `PostToolUse`,
 `PostToolUseFailure`, `SessionEnd`). Every other key and hook in that file is left alone,
-and a timestamped backup is written first. Start the broker, register your repositories and
-install supervision exactly as for Copilot; only the client step differs.
+and a timestamped backup is written first. The tools script is registered with
+`claude mcp add --scope user scns`; if the `claude` command is not on `PATH` the installer
+prints that command for you to run. Pass `--no-tools` for hooks only (it also takes out a
+registration made earlier). Start the broker,
+register your repositories and install supervision exactly as for Copilot; only the client
+step differs.
 
 - **What it does.** Session lifecycle and tool outcomes are forwarded to the broker. On
   each prompt the broker's memory briefing is injected as hidden context, and after a
@@ -325,16 +330,28 @@ install supervision exactly as for Copilot; only the client step differs.
   here.
 - **Routing.** A session in a registered directory feeds that project's brain. A session
   anywhere else gets read-only briefings from the global brain and writes nothing.
-- **No tools.** The adapter exposes none of the 21 extension tools; it is hooks only. Use
-  the CLI (`search`, `memory`, `ask`) or the HTTP API for anything explicit.
+- **Tools.** Five of the extension's 21 tools, served over MCP (stdio) and shown in Claude
+  Code as `mcp__scns__<name>`: `scns_memory_search`, `scns_memory_store`,
+  `scns_memory_delete`, `scns_report_negative_feedback` and `scns_status`. They follow the
+  routing rule above: in an unregistered directory search still answers (from the shared
+  memory, and says so), and the three that write refuse with a message that says why.
+  `scns_memory_delete` previews unless `apply` is true and can only retire; an unrecoverable
+  delete stays with `scns memory delete --hard`. The broker decides what a tool may touch:
+  reserved keys, pinned memories and anything that is not a memory file are refused there.
+  The team, intent, state and task tools are not offered. New sessions pick the tools up; a
+  running session keeps the set it started with.
+- **Approving tool calls.** `apply` is not a person's confirmation: a model steered by text
+  it read can set it. The confirmation is Claude Code's own permission prompt. Leave
+  `mcp__scns__scns_memory_store` and `mcp__scns__scns_memory_delete` out of any allow list;
+  `mcp__scns__scns_memory_search` and `mcp__scns__scns_status` are read-only.
 - **`doctor`** reports it as `claude-adapter-installed`: hooks present, script present, and
   whether the copied script still matches this build. On a machine with no Copilot
   extension, `extension-installed` is informational rather than a failure.
-- **`update`** refreshes the copied hook script after a rebuild.
+- **`update`** refreshes both copied scripts after a rebuild.
 - **Not yet on Claude:** the model-backed learning steps (the follow-up reader, the
   clarifying question, the hourly settle sweep and the weekly promotion review) start
-  `copilot --acp`. Without Copilot they do nothing, so retrieval outcomes are recorded but
-  not labelled.
+  `copilot --acp`. Without Copilot they do nothing, so only the rule-based checks label
+  retrieval outcomes.
 
 ### The observation layer
 

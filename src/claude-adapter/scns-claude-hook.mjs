@@ -42,6 +42,13 @@ const BROKER_TOKEN = process.env.BROKER_TOKEN || ''
 const STATE_DIR = process.env.SCNS_ADAPTER_STATE_DIR || join(homedir(), '.scns', 'claude-adapter')
 const ROUTE_TTL_MS = 60_000
 const ROUTE_FAILURE_TTL_MS = 30_000
+/**
+ * How long a "registered, broker not up yet" answer is remembered. Asking is
+ * what wakes an idle project, so that answer goes stale within seconds; the
+ * next event has to ask again or the project looks unregistered for a minute.
+ */
+const ROUTE_WAKING_TTL_MS = 2_000
+const WAKING_REASONS = ['child-registered', 'child-starting', 'child-failing', 'child-idle']
 const FETCH_TIMEOUT_MS = 1_200
 // SessionEnd hooks share a 1.5s budget across ALL hooks — stay well under it.
 const SESSION_END_TIMEOUT_MS = 900
@@ -211,6 +218,10 @@ async function resolveRoute(cwd) {
           projectId: data.projectId ?? null,
           expiresAtMs: Date.now() + ROUTE_TTL_MS,
         }
+      } else if (data && WAKING_REASONS.includes(data.reason)) {
+        // Registered, and its broker is on the way up. This event falls back
+        // to the global broker like any unresolved one; the next asks again.
+        entry.expiresAtMs = Date.now() + ROUTE_WAKING_TTL_MS
       } else {
         // An unresolved cwd is a durable answer, not a failure: the global
         // broker serves reads; writes are skipped (the guard would refuse

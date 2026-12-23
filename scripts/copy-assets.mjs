@@ -24,6 +24,7 @@ const ASSETS = [
   ['src', 'meta-dashboard', 'ui', 'app.css'],
   ['src', 'meta-dashboard', 'ui', 'app.js'],
   ['src', 'claude-adapter', 'scns-claude-hook.mjs'],
+  ['src', 'claude-adapter', 'scns-claude-mcp.mjs'],
 ]
 
 for (const segments of ASSETS) {

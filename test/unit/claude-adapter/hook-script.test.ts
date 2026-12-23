@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { execFile } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
@@ -200,7 +200,7 @@ interface Recorded {
   readonly body: Record<string, unknown>
 }
 
-function startFakeBroker(opts: { resolved: boolean }): Promise<{
+function startFakeBroker(opts: { resolved: boolean; reason?: string }): Promise<{
   server: Server
   url: string
   requests: Recorded[]
@@ -229,7 +229,9 @@ function startFakeBroker(opts: { resolved: boolean }): Promise<{
           JSON.stringify(
             opts.resolved
               ? { resolved: true, projectId: 'proj-1', brokerUrl: `http://127.0.0.1:${port}` }
-              : { resolved: false, reason: 'no-project-for-path' },
+              : opts.reason
+                ? { resolved: false, reason: opts.reason, projectId: 'proj-1' }
+                : { resolved: false, reason: 'no-project-for-path' },
           ),
         )
         return
@@ -352,6 +354,52 @@ describe('scns-claude-hook.mjs end to end (fake broker)', () => {
       expect(out.hookSpecificOutput.additionalContext).toContain('Relevant SCNS memories')
       expect(broker.requests.some((r) => r.path === '/api/hooks/user-prompt')).toBe(false)
       expect(broker.requests.some((r) => r.path === '/api/extension/context')).toBe(true)
+    } finally {
+      broker.server.close()
+    }
+  })
+
+  // A project that has been idle has no broker running. The resolve that finds it that way
+  // also wakes it, so the answer is good for a few seconds at most. Remembering it for the
+  // full minute made a registered project look unregistered: its events were skipped and its
+  // briefings came from the shared memory until the cache ran out.
+  it.each(['child-idle', 'child-starting', 'child-failing', 'child-registered'])(
+    'remembers a %s answer only briefly, so the next event asks again',
+    async (reason) => {
+      const broker = await startFakeBroker({ resolved: false, reason })
+      try {
+        const before = Date.now()
+        await runScript(
+          'SessionStart',
+          { session_id: 's-wake', cwd: '/proj/dir', source: 'startup' },
+          { SCNS_BROKER_URL: broker.url, SCNS_ADAPTER_STATE_DIR: tempDir },
+        )
+        const cache = JSON.parse(readFileSync(join(tempDir, 'route-cache.json'), 'utf8')) as Record<
+          string,
+          { expiresAtMs: number; writesAllowed: boolean }
+        >
+        expect(cache['/proj/dir']!.writesAllowed).toBe(false)
+        expect(cache['/proj/dir']!.expiresAtMs - before).toBeLessThanOrEqual(5_000)
+      } finally {
+        broker.server.close()
+      }
+    },
+  )
+
+  it('CONTROL: a directory with no project is still remembered for the full minute', async () => {
+    const broker = await startFakeBroker({ resolved: false })
+    try {
+      const before = Date.now()
+      await runScript(
+        'SessionStart',
+        { session_id: 's-none', cwd: '/elsewhere', source: 'startup' },
+        { SCNS_BROKER_URL: broker.url, SCNS_ADAPTER_STATE_DIR: tempDir },
+      )
+      const cache = JSON.parse(readFileSync(join(tempDir, 'route-cache.json'), 'utf8')) as Record<
+        string,
+        { expiresAtMs: number }
+      >
+      expect(cache['/elsewhere']!.expiresAtMs - before).toBeGreaterThan(50_000)
     } finally {
       broker.server.close()
     }

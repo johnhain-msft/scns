@@ -8,6 +8,11 @@
  * marker in the command) and never touches anything else in the file. A
  * timestamped backup is written before the settings file is modified.
  *
+ * The memory tools are a second script (`scns-claude-mcp.mjs`, an MCP server
+ * over stdio) copied beside the hook script. Claude Code keeps its MCP servers
+ * in a file of its own that running sessions also write, so registration goes
+ * through the `claude mcp` command and that file is never edited here.
+ *
  * Event wiring, chosen deliberately:
  *  - SessionStart / PostToolUse run `async` — pure forwards, zero latency
  *    added to the session.
@@ -18,11 +23,16 @@
  *    SessionEnd hooks a shared 1.5s budget, so the script caps its one
  *    request at 900ms.
  */
+import { execFileSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 
 export const ADAPTER_SCRIPT_NAME = 'scns-claude-hook.mjs'
+/** The memory tools: an MCP server over stdio, installed beside the hook script. */
+export const ADAPTER_MCP_SCRIPT_NAME = 'scns-claude-mcp.mjs'
+/** The name the tools are registered under; tools appear as `mcp__scns__<tool>`. */
+export const ADAPTER_MCP_SERVER_NAME = 'scns'
 
 /** Marker used to recognize (and replace) this adapter's own hook entries. */
 const COMMAND_MARKER = ADAPTER_SCRIPT_NAME
@@ -116,6 +126,8 @@ export interface InstallClaudeAdapterOptions {
   readonly targetDir?: string
   /** The built script to copy (dist location); required. */
   readonly scriptSourcePath: string
+  /** The built memory-tools script to copy beside it. Omit for a hooks-only install. */
+  readonly mcpScriptSourcePath?: string
   /** Node binary baked into the hook command; default `process.execPath`. */
   readonly nodeBin?: string
   /** Strip the adapter's entries instead of installing. */
@@ -125,6 +137,8 @@ export interface InstallClaudeAdapterOptions {
 export interface InstallClaudeAdapterResult {
   readonly settingsPath: string
   readonly scriptPath: string
+  /** Where the memory-tools script was copied; null when none was installed. */
+  readonly mcpScriptPath: string | null
   readonly backupPath: string | null
   readonly removed: boolean
 }
@@ -136,13 +150,22 @@ export function installClaudeAdapter(
   const targetDir = opts.targetDir ?? join(homedir(), '.scns', 'claude-adapter')
   const nodeBin = opts.nodeBin ?? process.execPath
   const scriptPath = join(targetDir, ADAPTER_SCRIPT_NAME)
+  let mcpScriptPath: string | null = null
 
   if (!opts.remove) {
+    // Both sources are checked before anything is written.
     if (!existsSync(opts.scriptSourcePath)) {
       throw new Error(`installClaudeAdapter: hook script not found at ${opts.scriptSourcePath}`)
     }
+    if (opts.mcpScriptSourcePath !== undefined && !existsSync(opts.mcpScriptSourcePath)) {
+      throw new Error(`installClaudeAdapter: tools script not found at ${opts.mcpScriptSourcePath}`)
+    }
     mkdirSync(targetDir, { recursive: true })
     copyFileSync(opts.scriptSourcePath, scriptPath)
+    if (opts.mcpScriptSourcePath !== undefined) {
+      mcpScriptPath = join(targetDir, ADAPTER_MCP_SCRIPT_NAME)
+      copyFileSync(opts.mcpScriptSourcePath, mcpScriptPath)
+    }
   }
 
   let settings: Record<string, unknown> = {}
@@ -162,7 +185,154 @@ export function installClaudeAdapter(
 
   const merged = mergeAdapterHooks(settings, scriptPath, nodeBin, { remove: opts.remove ?? false })
   writeFileSync(settingsPath, JSON.stringify(merged, null, 2) + '\n')
-  return { settingsPath, scriptPath, backupPath, removed: opts.remove ?? false }
+  return { settingsPath, scriptPath, mcpScriptPath, backupPath, removed: opts.remove ?? false }
+}
+
+// ── Memory tools: registration with the `claude` CLI ───────────────
+
+export interface ClaudeMcpArgsOptions {
+  readonly nodeBin?: string
+  readonly scriptPath?: string
+  readonly remove?: boolean
+}
+
+/** Arguments for `claude` that add (or remove) the tools at user scope. */
+export function claudeMcpArgs(opts: ClaudeMcpArgsOptions): string[] {
+  if (opts.remove) return ['mcp', 'remove', '--scope', 'user', ADAPTER_MCP_SERVER_NAME]
+  return [
+    'mcp',
+    'add',
+    '--scope',
+    'user',
+    ADAPTER_MCP_SERVER_NAME,
+    '--',
+    opts.nodeBin ?? process.execPath,
+    opts.scriptPath ?? '',
+  ]
+}
+
+/** The CLI answers in well under a second; this only stops a hung one from hanging the installer. */
+const CLAUDE_CLI_TIMEOUT_MS = 30_000
+
+/** For a command shown to a person to paste into a POSIX shell. */
+const shellQuote = (arg: string): string => (/[^\w@%+=:,./-]/.test(arg) ? JSON.stringify(arg) : arg)
+
+/**
+ * The command line handed to a Windows shell, where the CLI is a `.cmd` shim
+ * that only a shell can start. Every argument is quoted, so `&`, `|`, spaces
+ * and the like cannot split the command. Two characters stay dangerous even
+ * inside quotes: `%` (variable expansion) and `"` itself. An argument holding
+ * either is refused (null) and the caller prints the command to run by hand.
+ */
+export function windowsCommandLine(args: ReadonlyArray<string>): string | null {
+  if (args.some((arg) => /[%"]/.test(arg))) return null
+  return ['claude', ...args].map((arg) => `"${arg}"`).join(' ')
+}
+
+function runClaude(args: ReadonlyArray<string>): void {
+  if (process.platform === 'win32') {
+    const commandLine = windowsCommandLine(args)
+    if (commandLine === null) {
+      throw new Error('a path contains % or ", which cannot be passed safely to the Windows shell')
+    }
+    execFileSync(commandLine, {
+      stdio: 'pipe',
+      shell: true,
+      windowsHide: true,
+      timeout: CLAUDE_CLI_TIMEOUT_MS,
+    })
+    return
+  }
+  execFileSync('claude', [...args], {
+    stdio: 'pipe',
+    windowsHide: true,
+    timeout: CLAUDE_CLI_TIMEOUT_MS,
+  })
+}
+
+export interface RegisterClaudeMcpOptions extends ClaudeMcpArgsOptions {
+  /** Runs `claude <args>` and throws on failure. Injected by tests. */
+  readonly run?: (args: ReadonlyArray<string>) => void
+}
+
+export interface RegisterClaudeMcpResult {
+  readonly ok: boolean
+  readonly action: 'registered' | 'removed'
+  /** Why it failed, when it did. */
+  readonly error?: string
+  /** The command a person can run instead, when it failed. */
+  readonly manualCommand?: string
+}
+
+/** Everything a failed CLI run said, for telling "nothing to remove" from a real failure. */
+function failureText(err: unknown): string {
+  const parts = [err instanceof Error ? err.message : String(err)]
+  for (const stream of ['stderr', 'stdout'] as const) {
+    const value = (err as Record<string, unknown> | null)?.[stream]
+    if (typeof value === 'string') parts.push(value)
+    else if (Buffer.isBuffer(value)) parts.push(value.toString('utf8'))
+  }
+  return parts.join('\n')
+}
+
+/** The CLI ran and said there is no such server: the wanted end state already holds. */
+const nothingToRemove = (err: unknown): boolean =>
+  (err as { code?: unknown } | null)?.code !== 'ENOENT' &&
+  /no mcp server|not found|does not exist/i.test(failureText(err))
+
+/**
+ * Register the memory tools with Claude Code, or remove them.
+ *
+ * Registering first removes any earlier entry of the same name, so a re-run
+ * (or a moved install) replaces it instead of failing on "already exists".
+ * Never throws: a missing or failing `claude` CLI comes back as `ok: false`
+ * with the command to run by hand, because the hooks half of the install is
+ * still good without the tools. A remove counts as done only when the CLI ran
+ * and either removed the entry or said there was none; any other failure is
+ * reported, so "removed" is never printed over a registration still in place.
+ */
+export function registerClaudeMcp(opts: RegisterClaudeMcpOptions): RegisterClaudeMcpResult {
+  const run = opts.run ?? runClaude
+  const removeArgs = claudeMcpArgs({ remove: true })
+  const manual = (args: ReadonlyArray<string>): string =>
+    ['claude', ...args].map(shellQuote).join(' ')
+  const message = (err: unknown): string => (err instanceof Error ? err.message : String(err))
+
+  if (opts.remove) {
+    try {
+      run(removeArgs)
+    } catch (err) {
+      if (!nothingToRemove(err)) {
+        return {
+          ok: false,
+          action: 'removed',
+          error: message(err),
+          manualCommand: manual(removeArgs),
+        }
+      }
+    }
+    return { ok: true, action: 'removed' }
+  }
+
+  const addArgs = claudeMcpArgs(opts)
+  try {
+    try {
+      run(removeArgs)
+    } catch (err) {
+      // "No such server" is the normal first-install answer. Anything else
+      // (no CLI, a config it cannot write) will fail the add too: stop here.
+      if (!nothingToRemove(err)) throw err
+    }
+    run(addArgs)
+    return { ok: true, action: 'registered' }
+  } catch (err) {
+    return {
+      ok: false,
+      action: 'registered',
+      error: message(err),
+      manualCommand: manual(addArgs),
+    }
+  }
 }
 
 // ── Inspection and refresh (doctor, update) ───────────────────────────
@@ -226,10 +396,12 @@ export interface RefreshAdapterScriptOptions {
   readonly settingsPath?: string
   /** The freshly built script (dist location). */
   readonly scriptSourcePath: string
+  /** The freshly built memory-tools script, refreshed where one is installed. */
+  readonly mcpScriptSourcePath?: string
 }
 
 /**
- * Bring an INSTALLED hook script up to date with this build (`scns update`).
+ * Bring the INSTALLED adapter scripts up to date with this build (`scns update`).
  *
  * The installer copies the script to a stable path, so a rebuild alone leaves
  * the hooks running the old one. This rewrites only that copy: the settings
@@ -255,12 +427,23 @@ export function refreshInstalledAdapterScript(opts: RefreshAdapterScriptOptions)
     return { refreshed }
   }
   const source = readFileSync(opts.scriptSourcePath)
+  const mcpSource =
+    opts.mcpScriptSourcePath !== undefined && existsSync(opts.mcpScriptSourcePath)
+      ? readFileSync(opts.mcpScriptSourcePath)
+      : null
   for (const scriptPath of inspectAdapterHooks(settings).scriptPaths) {
     if (basename(scriptPath) !== ADAPTER_SCRIPT_NAME) continue
-    if (!existsSync(scriptPath)) continue
-    if (readFileSync(scriptPath).equals(source)) continue
-    copyFileSync(opts.scriptSourcePath, scriptPath)
-    refreshed.push(scriptPath)
+    if (existsSync(scriptPath) && !readFileSync(scriptPath).equals(source)) {
+      copyFileSync(opts.scriptSourcePath, scriptPath)
+      refreshed.push(scriptPath)
+    }
+    // The tools script sits beside the hook script. Only an installed copy is
+    // refreshed: creating one would not register it with Claude Code.
+    const mcpPath = join(dirname(scriptPath), ADAPTER_MCP_SCRIPT_NAME)
+    if (mcpSource !== null && existsSync(mcpPath) && !readFileSync(mcpPath).equals(mcpSource)) {
+      copyFileSync(opts.mcpScriptSourcePath!, mcpPath)
+      refreshed.push(mcpPath)
+    }
   }
   return { refreshed }
 }
