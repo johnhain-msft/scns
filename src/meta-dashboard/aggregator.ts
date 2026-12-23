@@ -21,6 +21,7 @@ import DatabaseCtor from 'better-sqlite3'
 import { isProcessAlive, readBrokerPidfile } from '../broker/services/broker-pidfile.js'
 import { metaBrokerPidfilePath } from '../cli/meta-supervision.js'
 import { applyMetaSchema, listProjects, type ProjectRow } from '../meta-broker/registry.js'
+import { childDbPath, defaultProjectsDir, sampleChildFromDisk } from './disk-sample.js'
 import {
   createBrokerClient,
   type AuthedHealth,
@@ -70,6 +71,12 @@ export interface BrokerSample {
   readonly teams: ReadonlyArray<RawTeam> | null
   readonly messages: ReadonlyArray<RawMessage> | null
   readonly errors: ReadonlyArray<string>
+  /**
+   * Where the lists came from. `'disk'` = read from a parked child's database
+   * (#158): health is legitimately null, and the blip heuristic must not count
+   * it as a failed live probe. Absent = sampled over HTTP.
+   */
+  readonly source?: 'http' | 'disk'
 }
 
 export const EMPTY_SAMPLE: BrokerSample = {
@@ -359,7 +366,15 @@ export function buildChildNode(input: BuildChildInput): BrokerNode {
     sessions: buildSessions(registry.projectId, sample.sessions, nowMs),
     teams: buildTeams(registry.projectId, sample.teams),
     messages: buildMessages(registry.projectId, sample.messages, nowMs),
-    notes: [...derived.notes, ...sample.errors.filter((e) => !e.startsWith('health'))],
+    notes: [
+      ...derived.notes,
+      // Label disk-sourced data honestly: these lists are real, but the broker
+      // behind them is parked — nothing here is a live observation.
+      ...(sample.source === 'disk' && sample.sessions !== null
+        ? ['data read from the database on disk — broker parked, not live']
+        : []),
+      ...sample.errors.filter((e) => !e.startsWith('health')),
+    ],
     staleSince: null,
   }
 }
@@ -459,6 +474,14 @@ export interface CollectorOptions {
   readonly isProcessAlive?: (pid: number) => boolean
   /** Seam: replace the registry read (tests supply rows without a DB file). */
   readonly readRegistry?: (metaDbPath: string) => ReadonlyArray<ProjectRow>
+  /**
+   * Per-project child DB directory for parked-child disk sampling (#158).
+   * Default: `~/.session-broker/projects`, the same place the supervisor
+   * spawns children with.
+   */
+  readonly projectsDir?: string
+  /** Seam: replace the disk sampler (tests supply samples without DB files). */
+  readonly sampleFromDisk?: (dbPath: string, opts: SampleOptions) => BrokerSample
   /**
    * The snapshot before this one. When a broker's sample loses a list to a
    * transient failure, the previous list is carried forward (and annotated)
@@ -658,12 +681,19 @@ export async function collectOverview(opts: CollectorOptions): Promise<MetaOverv
     fetchImpl: opts.fetchImpl,
   })
 
+  const projectsDir = opts.projectsDir ?? defaultProjectsDir()
+  const sampleFromDisk = opts.sampleFromDisk ?? sampleChildFromDisk
   const [globalSample, ...childSamples] = await Promise.all([
     sampleBroker(globalClient, sampleOpts),
     ...rows.map((row) =>
-      row.boundPort === null
-        ? Promise.resolve(EMPTY_SAMPLE)
-        : sampleBroker(clientForPort(opts, row.boundPort), sampleOpts),
+      // A stopped child (idle-reaped or operator-stopped) has no process to
+      // answer HTTP, and waking it just to look at it would defeat the reaper —
+      // its database on disk is the source of truth instead (#158).
+      row.status === 'stopped'
+        ? Promise.resolve(sampleFromDisk(childDbPath(projectsDir, row.projectId), sampleOpts))
+        : row.boundPort === null
+          ? Promise.resolve(EMPTY_SAMPLE)
+          : sampleBroker(clientForPort(opts, row.boundPort), sampleOpts),
     ),
   ])
 
@@ -674,7 +704,12 @@ export async function collectOverview(opts: CollectorOptions): Promise<MetaOverv
   const previousGeneratedAtMs = opts.previous ? Date.parse(opts.previous.generatedAt) : undefined
   // A pass in which EVERY sampled broker failed its health calls is a
   // dashboard-side blip, not a coordinated outage of independent processes.
-  const sampled = [globalSample, ...childSamples.filter((_, i) => rows[i]?.boundPort !== null)]
+  const sampled = [
+    globalSample,
+    // Disk samples are expected to carry no health — only live HTTP probes
+    // can witness a "nothing answered at all" blip.
+    ...childSamples.filter((smp, i) => rows[i]?.boundPort !== null && smp.source !== 'disk'),
+  ]
   const assumeTransient =
     sampled.length >= 2 && sampled.every((smp) => smp.health === null && smp.authed === null)
   const carryOpts: CarryForwardOptions = {

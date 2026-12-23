@@ -6851,6 +6851,11 @@ metaDashboard
   )
   .option('--poll-ms <ms>', 'refresh interval for open pages', (v: string) => parseInt(v, 10), 5000)
   .option('--message-since <window>', 'message window per broker: 1h | 24h | 7d | all', '7d')
+  .option(
+    '--project-db-dir <dir>',
+    'per-project broker DB directory (parked children are read from disk)',
+    join(homedir(), '.session-broker', 'projects'),
+  )
   .option('--json', 'print one JSON line with the URL once listening (for embedding)')
   .option('--open', 'open the dashboard in the default browser')
   .option('--no-announce', 'do not write ~/.scns/run/meta-dashboard.json')
@@ -6868,6 +6873,7 @@ metaDashboard
       token?: string
       pollMs: number
       messageSince: string
+      projectDbDir: string
       json?: boolean
       open?: boolean
       announce: boolean
@@ -6885,6 +6891,7 @@ metaDashboard
         token: resolveBrokerToken({ explicit: opts.token ?? null }),
         pollMs: opts.pollMs,
         messageSince: opts.messageSince,
+        projectsDir: opts.projectDbDir,
         announcePath: opts.announce ? join(scnsHome, '.scns', 'run', 'meta-dashboard.json') : null,
         exitWhenPidGone: opts.exitWithPid ?? null,
       })
@@ -6937,8 +6944,19 @@ metaDashboard
   .option('--broker-url <url>', 'global broker URL', DEFAULT_GLOBAL_BROKER_URL)
   .option('--token <token>', 'broker bearer token (default: BROKER_TOKEN env, then internal token)')
   .option('--message-since <window>', 'message window per broker: 1h | 24h | 7d | all', '7d')
+  .option(
+    '--project-db-dir <dir>',
+    'per-project broker DB directory (parked children are read from disk)',
+    join(homedir(), '.session-broker', 'projects'),
+  )
   .action(
-    async (opts: { metaDb: string; brokerUrl: string; token?: string; messageSince: string }) => {
+    async (opts: {
+      metaDb: string
+      brokerUrl: string
+      token?: string
+      messageSince: string
+      projectDbDir: string
+    }) => {
       const { collectOverview, resolveBrokerToken } = await import('./meta-dashboard/index.js')
       const overview = await collectOverview({
         metaDbPath: opts.metaDb,
@@ -6946,6 +6964,7 @@ metaDashboard
         globalBrokerUrl: opts.brokerUrl,
         token: resolveBrokerToken({ explicit: opts.token ?? null }),
         messageSince: opts.messageSince,
+        projectsDir: opts.projectDbDir,
       })
       console.log(JSON.stringify(overview, null, 2))
     },
