@@ -85,6 +85,49 @@ describe('mapHookInput', () => {
     expect(mapped.body.metadata.resultType).toBe('failure')
   })
 
+  // Claude Code passes the failure text in `error` (hooks reference,
+  // PostToolUseFailure input: tool_name, tool_input, tool_use_id, error,
+  // is_interrupt, duration_ms). The script read `tool_error`, a field that
+  // does not exist, so every failure reached the broker with no message and
+  // no exit code — and the test above passed because it used the same name.
+  it('reads the failure text and exit code from `error`, the field Claude Code sends', () => {
+    const mapped = mapHookInput(
+      'PostToolUseFailure',
+      {
+        session_id: 's1',
+        cwd: '/p',
+        tool_name: 'Bash',
+        tool_use_id: 'toolu_01',
+        error: 'Exit code 127\nbash: line 1: nope: command not found',
+        is_interrupt: false,
+        duration_ms: 41,
+      },
+      NOW,
+    )
+    expect(mapped.event).toBe('post-tool-use')
+    expect(mapped.body.errorMessage).toContain('command not found')
+    expect(mapped.body.exitCode).toBe(127)
+    expect(mapped.body.metadata.resultType).toBe('failure')
+    expect(mapped.body.metadata.interrupted).toBeUndefined()
+  })
+
+  it('prefers `error` over a legacy `tool_error` and marks an interrupted call', () => {
+    const mapped = mapHookInput(
+      'PostToolUseFailure',
+      {
+        session_id: 's1',
+        cwd: '/p',
+        tool_name: 'Bash',
+        error: 'Exit code 3',
+        tool_error: 'exit code 9',
+        is_interrupt: true,
+      },
+      NOW,
+    )
+    expect(mapped.body.exitCode).toBe(3)
+    expect(mapped.body.metadata.interrupted).toBe(true)
+  })
+
   it('maps UserPromptSubmit to user-prompt with a capped prompt', () => {
     const mapped = mapHookInput(
       'UserPromptSubmit',
@@ -253,6 +296,43 @@ describe('scns-claude-hook.mjs end to end (fake broker)', () => {
       expect((hookPost!.body['metadata'] as Record<string, unknown>)['resultType']).toBe('failure')
       const recall = broker.requests.find((r) => r.path === '/api/affect/recall')
       expect(recall!.body).toMatchObject({ sessionId: 'sess-e2e', tool: 'Bash' })
+    } finally {
+      broker.server.close()
+    }
+  })
+
+  // A model-backed SCNS worker that runs on the `claude` CLI is itself a
+  // Claude Code session: without a guard its hooks would post the worker's
+  // own prompt back to the broker as if a person had typed it. The spawner
+  // sets SCNS_WORKER=1; the script must then do nothing at all.
+  it('does nothing when SCNS_WORKER=1: no request to the broker, no output', async () => {
+    const broker = await startFakeBroker({ resolved: true })
+    try {
+      for (const [event, input] of [
+        ['SessionStart', { session_id: 'w1', cwd: '/proj/dir', source: 'startup' }],
+        ['UserPromptSubmit', { session_id: 'w1', cwd: '/proj/dir', prompt: 'classify this pair' }],
+        [
+          'PostToolUseFailure',
+          { session_id: 'w1', cwd: '/proj/dir', tool_name: 'Bash', error: 'Exit code 1' },
+        ],
+        ['SessionEnd', { session_id: 'w1', cwd: '/proj/dir' }],
+      ] as const) {
+        const stdout = await runScript(event, input, {
+          SCNS_BROKER_URL: broker.url,
+          SCNS_ADAPTER_STATE_DIR: tempDir,
+          SCNS_WORKER: '1',
+        })
+        expect(stdout).toBe('')
+      }
+      expect(broker.requests).toEqual([])
+
+      // Control: the same prompt without the marker does reach the broker.
+      await runScript(
+        'UserPromptSubmit',
+        { session_id: 'u1', cwd: '/proj/dir', prompt: 'a real prompt' },
+        { SCNS_BROKER_URL: broker.url, SCNS_ADAPTER_STATE_DIR: tempDir },
+      )
+      expect(broker.requests.length).toBeGreaterThan(0)
     } finally {
       broker.server.close()
     }
