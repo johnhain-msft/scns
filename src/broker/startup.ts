@@ -36,6 +36,7 @@ import {
   RECOVERY_SNAPSHOT_MAX_AGE_HOURS,
 } from './services/session-recovery.js'
 import { listenWithRetry, parseListenFd, listenOnFd } from './listen-retry.js'
+import { isLoopbackBind } from './middleware/origin-guard.js'
 import { createHealthWatchdog, type HealthCheck } from './services/health-watchdog.js'
 import { consumeLastExitReason } from './services/self-heal.js'
 import { createSelfHealTrigger } from './services/self-heal-trigger.js'
@@ -474,8 +475,7 @@ export async function startBroker(config?: BrokerStartupConfig): Promise<BrokerH
     getDispatchDiffBytes: (sessionId, attribution) => {
       try {
         const row = db.prepare(`SELECT working_dir FROM sessions WHERE id = ?`).get(sessionId) as
-          | { working_dir?: string | null }
-          | undefined
+          { working_dir?: string | null } | undefined
         const cwd = row?.working_dir
         if (!cwd) return 0
         if (attribution) {
@@ -774,6 +774,7 @@ export async function startBroker(config?: BrokerStartupConfig): Promise<BrokerH
   // 8. Create broker server
   const shutdownManager = new ShutdownManager()
   const broker = createBrokerServer(db, eventLog, shutdownManager, dispatcher, {
+    bind: cfg.bind,
     handleSessionEvent,
     agentSpawner,
     orchestrator,
@@ -796,6 +797,13 @@ export async function startBroker(config?: BrokerStartupConfig): Promise<BrokerH
   //    the kernel queues connections across a `kickstart -k` restart. Otherwise
   //    bind the port with EADDRINUSE retry (dev / canary / tests).
   let server: Server
+  if (!isLoopbackBind(cfg.bind) && !cfg.brokerToken) {
+    log.warn(
+      { bind: cfg.bind },
+      'Broker is bound to a non-loopback interface with no BROKER_TOKEN: every route is ' +
+        'open to that network and the loopback Host allowlist is off. Set BROKER_TOKEN.',
+    )
+  }
   const listenFd = parseListenFd(process.env['SCNS_LISTEN_FD'])
   try {
     if (listenFd !== null) {
