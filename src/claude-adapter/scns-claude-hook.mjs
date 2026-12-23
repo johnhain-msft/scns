@@ -115,18 +115,24 @@ export function mapHookInput(eventName, input, nowIso) {
       }
     }
     case 'PostToolUseFailure': {
-      const exitCode = parseExitCode(input.tool_error)
+      // Claude Code sends the failure text in `error` ("Exit code N" on the
+      // first line for a command that ran). `tool_error` is kept only as a
+      // fallback: earlier builds of this script read that name, which the
+      // runtime never sent.
+      const errorText = typeof input.error === 'string' ? input.error : input.tool_error
+      const exitCode = parseExitCode(errorText)
       return {
         event: 'post-tool-use',
         body: {
           ...base,
           event: 'post-tool-use',
           tool: capped(input.tool_name, 256),
-          errorMessage: capped(input.tool_error, 4_096),
+          errorMessage: capped(errorText, 4_096),
           ...(exitCode !== undefined ? { exitCode } : {}),
           metadata: {
             ...base.metadata,
             resultType: 'failure',
+            ...(input.is_interrupt === true ? { interrupted: true } : {}),
             ...(input.agent_type ? { agentType: input.agent_type } : {}),
           },
         },
@@ -291,6 +297,12 @@ function emitContext(eventName, text) {
 // ── Main ─────────────────────────────────────────────────────────────────
 
 async function main() {
+  // A model-backed SCNS worker running on the `claude` CLI is itself a Claude
+  // Code session. Its hooks must not feed the worker's own prompt back to the
+  // broker as if a person had typed it. The spawner sets SCNS_WORKER=1 (hook
+  // commands inherit the session's environment); nothing is read, sent or
+  // printed then.
+  if (process.env.SCNS_WORKER === '1') return
   const eventName = process.argv[2] || ''
   let input = {}
   try {
