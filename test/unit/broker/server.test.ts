@@ -53,6 +53,53 @@ function request(
   })
 }
 
+describe('createBrokerServer — origin guard wiring', () => {
+  let db: Database.Database
+  let broker: BrokerServer
+  let server: Server
+
+  async function start(options: Parameters<typeof createBrokerServer>[4]): Promise<void> {
+    db = openDatabase(':memory:')
+    broker = createBrokerServer(db, createEventLog(db), undefined, undefined, options)
+    server = createServer(broker.app)
+    await new Promise<void>((resolve) => server.listen(0, resolve))
+  }
+
+  afterEach(async () => {
+    await broker.close()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    closeDatabase(db)
+  })
+
+  it('a deliberate LAN bind accepts the LAN Host but still refuses a cross-site Origin', async () => {
+    await start({ bind: '0.0.0.0' })
+    const lan = await request(server, 'GET', '/api/sessions', undefined, { Host: 'box.lan:3456' })
+    expect(lan.status).toBe(200)
+    const evil = await request(server, 'GET', '/api/sessions', undefined, {
+      Host: 'box.lan:3456',
+      Origin: 'https://evil.example',
+    })
+    expect(evil.status).toBe(403)
+  })
+
+  it('sits in front of the /api/hooks/* auth exemption', async () => {
+    await start({ authToken: 'secret-123' })
+    const evil = await request(
+      server,
+      'POST',
+      '/api/hooks/sessionStart',
+      {},
+      { Origin: 'https://evil.example' },
+    )
+    expect(evil.status).toBe(403)
+    expect(evil.body).toMatchObject({ error: 'origin_not_allowed' })
+    // Without an Origin the exemption still applies: no bearer token, no 401.
+    const hook = await request(server, 'POST', '/api/hooks/sessionStart', {})
+    expect(hook.status).not.toBe(401)
+    expect(hook.status).not.toBe(403)
+  })
+})
+
 describe('createBrokerServer', () => {
   let db: Database.Database
   let broker: BrokerServer

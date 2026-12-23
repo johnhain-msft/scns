@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, afterEach } from 'vitest'
 import type { Request, Response, NextFunction } from 'express'
 import {
   createOriginGuard,
@@ -242,6 +242,32 @@ describe('createOriginGuard — Host allowlist (DNS rebinding)', () => {
     const out = run({ host: 'box.lan:3456', origin: 'https://evil.example' }, lan)
     expect(out.passed).toBe(false)
     expect(out.status).toBe(403)
+  })
+})
+
+describe('createOriginGuard — allowlists from the environment', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  it('reads BROKER_ALLOWED_ORIGINS when no option is passed', () => {
+    vi.stubEnv('BROKER_ALLOWED_ORIGINS', 'https://dash.example.ts.net, http://box.lan:3001')
+    expect(run({ ...LOCAL, origin: 'http://box.lan:3001' }).passed).toBe(true)
+    expect(run({ ...LOCAL, origin: 'https://dash.example.ts.net' }).passed).toBe(true)
+    expect(run({ ...LOCAL, origin: 'https://evil.example' }).passed).toBe(false)
+  })
+
+  it('reads BROKER_ALLOWED_HOSTS when no option is passed', () => {
+    vi.stubEnv('BROKER_ALLOWED_HOSTS', 'box.example.ts.net')
+    expect(run({ host: 'box.example.ts.net:443' }).passed).toBe(true)
+    expect(run({ host: 'evil.example:443' }).passed).toBe(false)
+  })
+
+  it('lets an explicit option override the environment', () => {
+    vi.stubEnv('BROKER_ALLOWED_ORIGINS', 'http://box.lan:3001')
+    expect(run({ ...LOCAL, origin: 'http://box.lan:3001' }, { allowedOrigins: [] }).passed).toBe(
+      false,
+    )
   })
 })
 

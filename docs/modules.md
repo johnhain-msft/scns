@@ -69,8 +69,10 @@ clients use the machine's LAN name, so a rebound page can still read data with a
 GET unless `BROKER_TOKEN` is set; startup logs a warning for a non-loopback bind with no token.
 And a dashboard opened by LAN name is no longer a loopback origin: list it, e.g.
 `BROKER_ALLOWED_ORIGINS=http://box.lan:3001`. Limits worth knowing: any page served from
-loopback, on any port, is trusted; and a browser that sends neither `Origin` nor
-`Sec-Fetch-Site` (Safari before 16.4) can still issue blind cross-site GETs.
+loopback, on any port, is trusted, so untrusted content on a local server (a notebook, a dev app
+with an XSS hole) reaches the broker unless `BROKER_TOKEN` is set, and even then `/api/hooks/*`
+stays open to it; and a browser that sends neither `Origin` nor `Sec-Fetch-Site` (Safari before
+16.4) can still issue blind cross-site GETs.
 
 **Zero-downtime restart (launchd socket activation):** The daily blue/green restart (`scripts/broker-restart.sh`) uses `launchctl kickstart -k` to restart the broker process in place while launchd keeps the listening socket bound — so the kernel queues connections across the swap (0 dropped connections). It requires the socket-activated broker plist (a `Sockets → Listeners` key) produced by `scns service generate-broker-plist`; the native shim `native/scns-socket-launch` (built into `dist/native/` by `scripts/build-native.mjs`) retrieves the launchd-held fd and exports `SCNS_LISTEN_FD`, and `startup.ts` listens on that fd (`listen-retry.ts` `parseListenFd`/`listenOnFd`) when present, else falls back to port binding for dev/canary/tests. `scns service verify` checks installed `~/Library/LaunchAgents/com.scns.*.plist` for path drift.
 
