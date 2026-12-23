@@ -51,6 +51,27 @@ default file perms — acceptable for a single-user machine, not a shared one. O
 POSIX `0600` modes don't apply; the internal-token file relies on default NTFS ACLs
 (`%USERPROFILE%` is owner-scoped).
 
+**Browser-origin guard:** a loopback bind keeps other machines out, but not the operator's own
+browser: a page from any site can `fetch()` `http://127.0.0.1:<port>`. The broker therefore never
+answers with a wildcard CORS grant (`middleware/origin-guard.ts`). A request that carries `Origin`
+is served only when the origin is loopback (the dashboards, any port) or listed in
+`BROKER_ALLOWED_ORIGINS` (comma-separated, exact `scheme://host[:port]`), and the grant echoes
+that single origin; a request with no `Origin` but `Sec-Fetch-Site: cross-site` is refused too.
+On a loopback bind the `Host` header must also name loopback, which closes DNS rebinding;
+`BROKER_ALLOWED_HOSTS` (comma-separated host names) admits the public name of a reverse proxy
+placed in front of the broker. The guard is mounted ahead of every other middleware, so a
+refused request is never parsed, counted or treated as demand, and both checks run independently
+of auth: they also cover the tokenless default and the `/api/hooks/*` exemption. Non-browser
+clients (extension, hook scripts, CLI, supervisor) send neither header and are unaffected.
+
+On a non-loopback `BROKER_BIND` two things change. The Host allowlist is skipped, because
+clients use the machine's LAN name, so a rebound page can still read data with an Origin-less
+GET unless `BROKER_TOKEN` is set; startup logs a warning for a non-loopback bind with no token.
+And a dashboard opened by LAN name is no longer a loopback origin: list it, e.g.
+`BROKER_ALLOWED_ORIGINS=http://box.lan:3001`. Limits worth knowing: any page served from
+loopback, on any port, is trusted; and a browser that sends neither `Origin` nor
+`Sec-Fetch-Site` (Safari before 16.4) can still issue blind cross-site GETs.
+
 **Zero-downtime restart (launchd socket activation):** The daily blue/green restart (`scripts/broker-restart.sh`) uses `launchctl kickstart -k` to restart the broker process in place while launchd keeps the listening socket bound — so the kernel queues connections across the swap (0 dropped connections). It requires the socket-activated broker plist (a `Sockets → Listeners` key) produced by `scns service generate-broker-plist`; the native shim `native/scns-socket-launch` (built into `dist/native/` by `scripts/build-native.mjs`) retrieves the launchd-held fd and exports `SCNS_LISTEN_FD`, and `startup.ts` listens on that fd (`listen-retry.ts` `parseListenFd`/`listenOnFd`) when present, else falls back to port binding for dev/canary/tests. `scns service verify` checks installed `~/Library/LaunchAgents/com.scns.*.plist` for path drift.
 
 ---

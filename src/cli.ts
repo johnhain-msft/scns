@@ -5567,7 +5567,9 @@ program
           res.end('Not found')
         }
       })
-      server.listen(port, () => {
+      // Loopback only: this serves a dashboard for the operator's own
+      // browser. Without a host argument Node binds every interface.
+      server.listen(port, '127.0.0.1', () => {
         console.log(`Dashboard running at http://localhost:${port}`)
       })
     } else {

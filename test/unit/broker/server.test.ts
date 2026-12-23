@@ -10,6 +10,7 @@ function request(
   method: string,
   path: string,
   body?: unknown,
+  extraHeaders?: Record<string, string>,
 ): Promise<{ status: number; body: unknown; headers: Record<string, string> }> {
   return new Promise((resolve, reject) => {
     const url = new URL(path, 'http://localhost')
@@ -23,6 +24,7 @@ function request(
         headers: {
           'Content-Type': 'application/json',
           ...(data ? { 'Content-Length': Buffer.byteLength(data) } : {}),
+          ...extraHeaders,
         },
       },
       (res) => {
@@ -101,9 +103,74 @@ describe('createBrokerServer', () => {
     expect(broker.transports.size).toBe(0)
   })
 
-  it('CORS headers are set', async () => {
+  it('a request with no Origin gets no CORS grant', async () => {
     const res = await request(server, 'GET', '/health/live')
-    expect(res.headers['access-control-allow-origin']).toBe('*')
+    expect(res.status).toBe(200)
+    expect(res.headers['access-control-allow-origin']).toBeUndefined()
+    expect(res.headers['vary']).toContain('Origin')
+  })
+
+  it('a loopback page (the dashboard) is granted CORS for its own origin only', async () => {
+    const res = await request(server, 'GET', '/health/live', undefined, {
+      Origin: 'http://localhost:3001',
+    })
+    expect(res.status).toBe(200)
+    expect(res.headers['access-control-allow-origin']).toBe('http://localhost:3001')
+    expect(res.headers['vary']).toContain('Origin')
+  })
+
+  it('a loopback page can change broker state (the dashboard keeps working)', async () => {
+    const res = await request(
+      server,
+      'POST',
+      '/api/teams',
+      { name: 'made-from-the-dashboard' },
+      { Origin: 'http://localhost:3001' },
+    )
+    expect(res.status).toBe(201)
+  })
+
+  it('a cross-site page cannot read broker state', async () => {
+    const res = await request(server, 'GET', '/api/sessions', undefined, {
+      Origin: 'https://evil.example',
+    })
+    expect(res.status).toBe(403)
+    expect(res.headers['access-control-allow-origin']).toBeUndefined()
+    expect(res.body).toMatchObject({ error: 'origin_not_allowed' })
+  })
+
+  it('a cross-site page cannot get a preflight approved', async () => {
+    const res = await request(server, 'OPTIONS', '/api/spawn', undefined, {
+      Origin: 'https://evil.example',
+      'Access-Control-Request-Method': 'POST',
+      'Access-Control-Request-Headers': 'content-type',
+    })
+    expect(res.status).toBe(403)
+    expect(res.headers['access-control-allow-origin']).toBeUndefined()
+  })
+
+  it('a cross-site page cannot change broker state', async () => {
+    // POST /api/teams writes only to this test's in-memory database, so a
+    // regression in the guard fails here without touching the real ~/.scns.
+    const res = await request(
+      server,
+      'POST',
+      '/api/teams',
+      { name: 'planted-by-a-web-page' },
+      { Origin: 'https://evil.example' },
+    )
+    expect(res.status).toBe(403)
+    const teams = await request(server, 'GET', '/api/teams')
+    expect(teams.status).toBe(200)
+    expect(JSON.stringify(teams.body)).not.toContain('planted-by-a-web-page')
+  })
+
+  it('a rebound hostname pointing at loopback is refused', async () => {
+    const res = await request(server, 'GET', '/api/sessions', undefined, {
+      Host: 'evil.example:3456',
+    })
+    expect(res.status).toBe(403)
+    expect(res.body).toMatchObject({ error: 'host_not_allowed' })
   })
 
   it('/api/metrics/runtime returns rss, heap, event-loop, spawner stats', async () => {
