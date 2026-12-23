@@ -30,6 +30,13 @@ export interface MemoryStoreDeps {
   readonly vault: Vault
   /** The broker's configured sync indexer (carries its entity-index options). */
   readonly indexVaultSync: (db: Database.Database, vault: Vault) => unknown
+  /**
+   * Called with the number of chunk vectors written when the store-time
+   * backfill embedded something. The broker uses it as evidence that vectors
+   * exist and the model works, and turns vector search on without waiting
+   * for the next scheduled re-index. Observe-only: a throw is swallowed.
+   */
+  readonly onEmbedded?: (filled: number) => void
 }
 
 export function createMemoryStore(deps: MemoryStoreDeps): {
@@ -48,7 +55,14 @@ export function createMemoryStore(deps: MemoryStoreDeps): {
       // Re-index after store so search sees new content immediately
       deps.indexVaultSync(deps.db, deps.vault)
       try {
-        await backfillEmbeddingsForFile(deps.db, canonicalKey)
+        const filled = await backfillEmbeddingsForFile(deps.db, canonicalKey)
+        if (filled > 0 && deps.onEmbedded) {
+          try {
+            deps.onEmbedded(filled)
+          } catch {
+            /* observe-only — a broken observer never fails a store */
+          }
+        }
       } catch (err) {
         logger.warn(
           { err, key: canonicalKey },

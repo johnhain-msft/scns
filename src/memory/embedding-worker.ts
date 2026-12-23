@@ -16,6 +16,7 @@
 import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { type WorkerInbound, type WorkerOutbound } from './embedding-protocol.js'
+import { resolveModelCacheDir } from './model-cache.js'
 
 export interface WorkerLoopDeps {
   /** Embed a batch of texts -> one vector per text. */
@@ -101,27 +102,6 @@ function parseEnvInt(name: string, fallback: number): number {
 
 const MODEL_NAME = 'fast-bge-small-en-v1.5'
 const FASTEMBED_BATCH_SIZE = 32
-
-/**
- * Absolute on-disk location of the fastembed model cache.
- *
- * fastembed defaults `cacheDir` to the relative path `local_cache`, which
- * resolves against `process.cwd()`. That silently breaks any process started
- * from a different directory: the meta-broker runs children from `dist/`, so
- * they looked for `dist/local_cache`, missed the package-root cache, and
- * re-downloaded the model — a truncated download then left the cache without
- * `tokenizer.json`, permanently failing every embed with a non-zero exit.
- *
- * Resolving from `import.meta.url` instead makes the lookup CWD-independent
- * and lands on the same `<package-root>/local_cache` from both `src/memory`
- * (tests) and `dist/memory` (production). `SCNS_EMBED_CACHE_DIR` overrides it
- * for deployments with a non-standard layout.
- */
-function resolveModelCacheDir(): string {
-  const override = process.env.SCNS_EMBED_CACHE_DIR
-  if (override) return override
-  return fileURLToPath(new URL('../../local_cache', import.meta.url))
-}
 
 /**
  * Build the real fastembed-backed batcher. Isolated so the native module is

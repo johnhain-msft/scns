@@ -22,7 +22,9 @@ import {
 import {
   generateLaunchAgentPlist,
   generateSystemdUnit,
+  generateSystemdMetaBrokerUnit,
   getServicePaths,
+  getMetaBrokerServicePaths,
   detectPlatform,
   findPlistDrift,
   generateBrokerPlist,
@@ -856,9 +858,22 @@ program
               }
               embeddingsReady = finalState.status === 'ready'
             } else {
-              // Hybrid search degrades gracefully to keyword-only until the
-              // scheduled memory-reindex task fills in embeddings.
-              embeddingsReady = false
+              // No backfill here, but the vectors earlier runs wrote are still
+              // on disk. Use them now instead of answering keyword-only until
+              // the scheduled memory-reindex task runs (see vector-readiness.ts).
+              // Chunks with no vector yet stay reachable by keyword.
+              const { vectorSearchReadyFromDisk, countStoredEmbeddings, listModelCache } =
+                await import('./memory/vector-readiness.js')
+              embeddingsReady = vectorSearchReadyFromDisk({
+                countStoredEmbeddings: () => countStoredEmbeddings(embDb),
+                listModelCache,
+              })
+              logger.info(
+                { embeddingsReady },
+                embeddingsReady
+                  ? 'vector search ready from stored embeddings'
+                  : 'vector search off until the first embedding backfill (no stored vectors or no model cache)',
+              )
             }
           } catch (err) {
             logger.warn({ err }, 'Memory index failed — using keyword-only search')
@@ -1698,7 +1713,16 @@ program
         ? // #49 — awaits a file-scoped embedding backfill after the sync index,
           // so a stored memory is briefable immediately instead of after the
           // next scheduled re-index (up to ~20 min). See store-adapter.ts.
-          createMemoryStore({ db: memoryDb, vault, indexVaultSync })
+          createMemoryStore({
+            db: memoryDb,
+            vault,
+            indexVaultSync,
+            // A store that just wrote a vector proves vectors exist and the
+            // model works: stop answering keyword-only.
+            onEmbedded: () => {
+              embeddingsReady = true
+            },
+          })
         : {
             store: async (key: string, value: string) => {
               vault.write(key, value)
@@ -6013,11 +6037,25 @@ program
     } else {
       writeFileSync(installPath, generateSystemdUnit(config), 'utf-8')
       console.log(`Installed systemd user unit: ${installPath}`)
+      // The meta-broker supervisor gets its own unit. It is written on every
+      // install and stays inert until enabled, so a machine with no
+      // registered projects starts nothing it did not ask for.
+      const meta = getMetaBrokerServicePaths(platform)
+      if (meta) {
+        writeFileSync(meta.installPath, generateSystemdMetaBrokerUnit(config), 'utf-8')
+        console.log(`Installed systemd user unit: ${meta.installPath}`)
+      }
       console.log('\nTo enable and start:')
       console.log('  systemctl --user daemon-reload')
       console.log(`  systemctl --user enable --now ${serviceName}`)
+      if (meta) {
+        console.log('\nIf you register projects (`scns meta-broker register <dir>`), also:')
+        console.log(`  systemctl --user enable --now ${meta.serviceName}`)
+      }
       console.log('\nTo check status:')
       console.log(`  systemctl --user status ${serviceName}`)
+      console.log('\nUser units run while you are logged in. To keep them running after')
+      console.log('logout:  loginctl enable-linger "$USER"')
     }
   })
 
@@ -6027,15 +6065,23 @@ program
   .action(() => {
     const platform = detectPlatform()
     const { installPath, serviceName } = getServicePaths(platform)
+    const meta = getMetaBrokerServicePaths(platform)
+    const metaInstalled = meta !== null && existsSync(meta.installPath)
 
-    if (!existsSync(installPath)) {
+    if (!existsSync(installPath) && !metaInstalled) {
       console.log('SCNS service not found — nothing to uninstall.')
       return
     }
 
     try {
-      unlinkSync(installPath)
-      console.log(`Removed: ${installPath}`)
+      if (existsSync(installPath)) {
+        unlinkSync(installPath)
+        console.log(`Removed: ${installPath}`)
+      }
+      if (meta && metaInstalled) {
+        unlinkSync(meta.installPath)
+        console.log(`Removed: ${meta.installPath}`)
+      }
       console.log('SCNS service uninstalled.')
 
       if (platform === 'darwin') {
@@ -6047,6 +6093,9 @@ program
       } else {
         console.log('\nTo stop and clean up:')
         console.log(`  systemctl --user disable --now ${serviceName}`)
+        if (meta && metaInstalled) {
+          console.log(`  systemctl --user disable --now ${meta.serviceName}`)
+        }
         console.log('  systemctl --user daemon-reload')
       }
     } catch (err) {
@@ -6997,7 +7046,7 @@ program
     'main',
   )
   .action(async (opts: { restart: boolean; rebuild: boolean; branch: string }) => {
-    const { runUpdate } = await import('./cli/update.js')
+    const { runUpdate, discoverRestartTargets } = await import('./cli/update.js')
     // Loaded before the rebuild replaces dist/ under this process.
     const { refreshInstalledAdapterScript, ADAPTER_SCRIPT_NAME } =
       await import('./claude-adapter/install.js')
@@ -7036,25 +7085,14 @@ program
     // has; the module restarts exactly what it is handed. On win32 the
     // watchdog shim is the supervision root (#61) and relaunches on its own
     // probe cycle, so an empty list (→ skip + guidance) is correct there.
-    const restartTargets: Array<
-      { kind: 'launchctl'; label: string; uid: number } | { kind: 'systemctl'; unit: string }
-    > = []
-    if (process.platform === 'darwin') {
-      const uid = typeof process.getuid === 'function' ? process.getuid() : null
-      if (uid !== null) {
-        const agents = join(homedir(), 'Library', 'LaunchAgents')
-        for (const label of ['com.scns.broker', 'com.scns.meta-broker']) {
-          if (existsSync(join(agents, `${label}.plist`))) {
-            restartTargets.push({ kind: 'launchctl', label, uid })
-          }
-        }
-      }
-    } else if (process.platform === 'linux') {
-      const paths = getServicePaths('linux')
-      if (existsSync(paths.installPath)) {
-        restartTargets.push({ kind: 'systemctl', unit: `${paths.serviceName}.service` })
-      }
-    }
+    const restartTargets = discoverRestartTargets({
+      platform: process.platform,
+      uid: typeof process.getuid === 'function' ? process.getuid() : null,
+      linuxBrokerUnitPath: getServicePaths('linux').installPath,
+      linuxMetaBrokerUnitPath: getMetaBrokerServicePaths('linux')!.installPath,
+      launchAgentsDir: join(homedir(), 'Library', 'LaunchAgents'),
+      existsSync,
+    })
 
     const result = await runUpdate(
       {

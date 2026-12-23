@@ -36,7 +36,7 @@ import {
   decideSelfHealArming,
   describeSupervision,
 } from '../broker/services/supervision.js'
-import { getServicePaths } from './service-generators.js'
+import { getMetaBrokerServicePaths, getServicePaths } from './service-generators.js'
 import { ADAPTER_SCRIPT_NAME, inspectAdapterHooks } from '../claude-adapter/install.js'
 import {
   countRegisteredProjects,
@@ -991,6 +991,7 @@ function metaBrokerSupervisionCheck(deps: DoctorDeps, registryPath: string): Doc
   const pidfile = metaBrokerPidfilePath(deps.scnsHome)
   const readLive = deps.readLivePid ?? ((p: string) => readLiveBrokerPid(p))
   const pid = readLive(pidfile)
+  const linuxUnit = getMetaBrokerServicePaths(deps.platform)?.serviceName ?? null
 
   return pid !== null
     ? {
@@ -1005,8 +1006,12 @@ function metaBrokerSupervisionCheck(deps: DoctorDeps, registryPath: string): Doc
           `${count} project(s) are registered but no meta-broker is running — every session ` +
           'in those repos resolves to global:fallback and writes to the shared brain',
         hint:
-          'start the supervision root (`scns watchdog run --supervise-meta on`), or run ' +
-          '`scns meta-broker run` directly',
+          linuxUnit !== null
+            ? `enable the meta-broker unit: \`systemctl --user enable --now ${linuxUnit}\` ` +
+              '(`scns install` writes it; run that first on an install that predates it), ' +
+              'or run `scns meta-broker run` directly'
+            : 'start the supervision root (`scns watchdog run --supervise-meta on`), or run ' +
+              '`scns meta-broker run` directly',
       }
 }
 
