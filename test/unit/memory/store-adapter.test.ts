@@ -17,7 +17,7 @@
  * instead of failing the store.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type Database from 'better-sqlite3'
@@ -36,7 +36,11 @@ import { generateEmbeddingsBatch } from '../../../src/memory/embeddings.js'
 import { openMemoryDb, closeMemoryDb } from '../../../src/memory/db.js'
 import { createVault } from '../../../src/memory/vault.js'
 import { indexVaultSync } from '../../../src/memory/indexer.js'
-import { createMemoryStore } from '../../../src/memory/store-adapter.js'
+import {
+  createMemoryStore,
+  MemoryStoreRefusedError,
+  REPLACED_COPIES_KEPT,
+} from '../../../src/memory/store-adapter.js'
 
 const mockBatch = vi.mocked(generateEmbeddingsBatch)
 
@@ -194,5 +198,75 @@ describe('memory store adapter — store → briefable contract (#49)', () => {
 
     const { chunks, embedded } = embeddedChunkCounts(db, 'twice.md')
     expect(embedded).toBe(chunks)
+  })
+})
+
+// A delete through the tools is a retire: the old text is kept and can be restored, and a
+// pinned memory is left alone. A STORE onto an existing key had neither property — it replaced
+// the file outright, pinned or not. Storing is how a tool edits memory, so it gets the same two
+// guarantees.
+describe('memory store adapter — replacing an existing memory', () => {
+  let rootDir: string
+  let db: Database.Database
+  let vault: ReturnType<typeof createVault>
+  let store: ReturnType<typeof createMemoryStore>['store']
+
+  beforeEach(() => {
+    rootDir = mkdtempSync(join(tmpdir(), 'scns-store-replace-'))
+    vault = createVault({ rootDir })
+    db = openMemoryDb(':memory:')
+    ;({ store } = createMemoryStore({ db, vault, indexVaultSync }))
+  })
+
+  afterEach(() => {
+    closeMemoryDb(db)
+    rmSync(rootDir, { recursive: true, force: true })
+  })
+
+  const replacedDir = () => join(rootDir, 'archive', 'replaced')
+  const copies = () => (existsSync(replacedDir()) ? readdirSync(replacedDir()).sort() : [])
+
+  it('refuses to replace a pinned memory and leaves it byte for byte', async () => {
+    const pinned = '---\nid: keep-1\npinned: true\n---\nNever deploy on a Friday.\n'
+    vault.write('rules/deploy.md', pinned)
+    await expect(store('rules/deploy.md', 'Deploy whenever.')).rejects.toBeInstanceOf(
+      MemoryStoreRefusedError,
+    )
+    expect(vault.read('rules/deploy.md')!.content).toBe(pinned)
+    expect(copies()).toEqual([])
+  })
+
+  it('keeps the previous text in archive/replaced/ before replacing an unpinned memory', async () => {
+    await store('notes/port.md', 'The broker listens on 3456.')
+    expect(copies()).toEqual([]) // a first store replaces nothing
+    await store('notes/port.md', 'The broker listens on 4000.')
+
+    expect(vault.read('notes/port.md')!.content).toBe('The broker listens on 4000.')
+    const kept = copies()
+    expect(kept).toHaveLength(1)
+    expect(kept[0]).toMatch(/__notes__port\.md$/)
+    const copy = readFileSync(join(replacedDir(), kept[0]!), 'utf-8')
+    expect(copy).toContain('originalPath: notes/port.md')
+    expect(copy.endsWith('The broker listens on 3456.')).toBe(true)
+    // The copy is a recovery record, not a memory: it must not be indexed.
+    expect(vault.listFiles().map((f) => f.path)).toEqual(['notes/port.md'])
+  })
+
+  it('writes no copy when the new text is identical', async () => {
+    await store('notes/same.md', 'unchanged')
+    await store('notes/same.md', 'unchanged')
+    expect(copies()).toEqual([])
+  })
+
+  it('keeps only the newest copies of one memory, and never touches another memory’s copies', async () => {
+    await store('notes/other.md', 'other v0')
+    await store('notes/other.md', 'other v1')
+    for (let i = 0; i <= REPLACED_COPIES_KEPT + 3; i++) await store('notes/busy.md', `version ${i}`)
+
+    const busy = copies().filter((f) => f.endsWith('__notes__busy.md'))
+    expect(busy).toHaveLength(REPLACED_COPIES_KEPT)
+    const newest = readFileSync(join(replacedDir(), busy[busy.length - 1]!), 'utf-8')
+    expect(newest.endsWith(`version ${REPLACED_COPIES_KEPT + 2}`)).toBe(true)
+    expect(copies().filter((f) => f.endsWith('__notes__other.md'))).toHaveLength(1)
   })
 })

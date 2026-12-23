@@ -223,6 +223,42 @@ ${body ?? rule}
     ).toThrow(/traversal|outside/i)
   })
 
+  // The vault directory also holds files that are NOT memories: the index database and the
+  // experience database live beside the notes. The only check on a deletion target was "inside
+  // the vault", so `vault.db` was a valid target: a retire unlinked it and wrote a "recovery
+  // copy" of binary bytes read as UTF-8, which cannot be restored. A memory is a .md file.
+  it('refuses a target that is not a .md memory file, and leaves it on disk', () => {
+    const dbFile = join(vaultRoot, 'vault.db')
+    writeFileSync(dbFile, Buffer.from([0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x00, 0xff, 0xfe]))
+    for (const mode of ['retire', 'hard-delete'] as const) {
+      for (const path of [
+        'vault.db',
+        'experience.db',
+        'notes/readme.txt',
+        'vault.db-wal',
+        'x.MD.bak',
+      ]) {
+        expect(() =>
+          previewMemoryDeletion({ vault, db, identity: identity(), targets: [{ path }], mode }),
+        ).toThrow(/not a memory file/i)
+      }
+    }
+    expect(existsSync(dbFile)).toBe(true)
+    expect(readFileSync(dbFile).length).toBe(9)
+  })
+
+  it('still accepts a .md target whatever the case of its extension', () => {
+    vault.write('notes/Upper.MD', 'a note')
+    const plan = previewMemoryDeletion({
+      vault,
+      db,
+      identity: identity(),
+      targets: [{ path: 'notes/Upper.MD' }],
+      mode: 'retire',
+    })
+    expect(plan.items).toHaveLength(1)
+  })
+
   it('marks an absent path as a no-op rather than failing', () => {
     const plan = previewMemoryDeletion({
       vault,
