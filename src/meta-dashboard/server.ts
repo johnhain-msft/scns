@@ -70,6 +70,8 @@ export interface MetaDashboardServerOptions {
   readonly pollMs?: number
   readonly messageLimit?: number
   readonly messageSince?: string
+  /** Per-project child DB directory for parked-child disk sampling (#158). */
+  readonly projectsDir?: string
   /** Directory holding `index.html`, `app.js`, `app.css`. Default: `./ui` beside this module. */
   readonly uiDir?: string
   /** When set, `{ url, port, pid, startedAt }` is written here on listen and removed on close. */
@@ -208,6 +210,7 @@ export async function startMetaDashboardServer(
     ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
     ...(opts.isProcessAlive ? { isProcessAlive: opts.isProcessAlive } : {}),
     ...(opts.readRegistry ? { readRegistry: opts.readRegistry } : {}),
+    ...(opts.projectsDir ? { projectsDir: opts.projectsDir } : {}),
   })
   const actionDeps: RegistryActionDeps = { metaDbPath: opts.metaDbPath, ...opts.actionDeps }
   const clientFor =

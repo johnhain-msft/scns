@@ -74,3 +74,5 @@ export {
   type MetaDashboardServer,
   type MetaDashboardServerOptions,
 } from './server.js'
+
+export { childDbPath, defaultProjectsDir, sampleChildFromDisk } from './disk-sample.js'
