@@ -127,11 +127,9 @@ const THINK_ONLY: Record<string, () => Promise<unknown>> = {
         snapshot: SNAPSHOT,
       } as never),
   'causal provider': async () =>
-    (await import('../../../../src/memory/causal-runner.js'))
-      .createAcpCausalProvider(CWD)
-      .infer({
-        candidates: [{ causeKey: 'a', effectKey: 'b', causeContent: 'x', effectContent: 'y' }],
-      } as never),
+    (await import('../../../../src/memory/causal-runner.js')).createAcpCausalProvider(CWD).infer({
+      candidates: [{ causeKey: 'a', effectKey: 'b', causeContent: 'x', effectContent: 'y' }],
+    } as never),
   'overlap checker': async () =>
     (await import('../../../../src/suggest/proposal-triage-acp.js')).createAcpOverlapChecker(CWD)(
       'question',

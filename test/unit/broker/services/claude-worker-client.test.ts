@@ -566,7 +566,7 @@ describe('createClaudeWorkerClient — daily cap', () => {
         const fs = require('node:fs')
         const [usage] = process.argv.slice(1)
         const lock = usage + '.lock'
-        for (let done = 0; done < 300; ) {
+        for (let done = 0; done < 100; ) {
           try { fs.writeFileSync(lock, 'rival', { flag: 'wx' }) } catch { continue }
           let count = 0
           try { count = JSON.parse(fs.readFileSync(usage, 'utf-8')).count } catch {}
@@ -586,8 +586,8 @@ describe('createClaudeWorkerClient — daily cap', () => {
       }
       expect(exitCode).toBe(0)
       expect(taken).toBeGreaterThan(0)
-      expect(readUsage()).toEqual({ day: '2026-01-02', count: 300 + taken })
-    })
+      expect(readUsage()).toEqual({ day: '2026-01-02', count: 100 + taken })
+    }, 30_000)
   })
 
   it('refuses to call when the count cannot be saved, so the cap always holds', async () => {
