@@ -468,4 +468,11 @@ describe('memory tools: the command line built for a Windows shell', () => {
     expect(windowsCommandLine(['mcp', 'add', 'C:\\%TEMP%\\node.exe'])).toBeNull()
     expect(windowsCommandLine(['mcp', 'add', 'C:\\a"b\\node.exe'])).toBeNull()
   })
+
+  it('takes another binary, under the same rules', () => {
+    expect(windowsCommandLine(['-p', ''], 'C:\\my dir\\claude.cmd')).toBe(
+      '"C:\\my dir\\claude.cmd" "-p" ""',
+    )
+    expect(windowsCommandLine(['-p'], '%APPDATA%\\claude.cmd')).toBeNull()
+  })
 })
