@@ -106,6 +106,14 @@ describe('runDoctor — worker backend', () => {
     expect(c.detail).toMatch(/^claude \(model opus, at most 20 calls per UTC day/)
   })
 
+  it('warns that an invalid cap allows no calls', async () => {
+    const env = { SCNS_WORKER_BACKEND: 'claude', SCNS_CLAUDE_WORKER_DAILY_CAP: '10/day' }
+    const c = check(await run({ env }), 'worker-backend')
+    expect(c.status).toBe('warn')
+    expect(c.detail).toMatch(/SCNS_CLAUDE_WORKER_DAILY_CAP="10\/day" is invalid.*no calls/)
+    expect(c.hint).toMatch(/whole number/)
+  })
+
   it('says when an unknown value fell back to copilot', async () => {
     const c = check(await run({ env: { SCNS_WORKER_BACKEND: 'cluade' } }), 'worker-backend')
     expect(c.status).toBe('info')

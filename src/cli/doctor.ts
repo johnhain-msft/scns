@@ -969,12 +969,23 @@ function claudeAdapterCheck(deps: DoctorDeps): {
 }
 
 /**
- * Which backend the model-backed learning steps use. Informational: it reads
- * this shell's environment, and the broker service has its own.
+ * Which backend the model-backed learning steps use. Informational, except for
+ * a cap that switches the calls off by mistake. It reads this shell's
+ * environment, and the broker service has its own.
  */
 function workerBackendCheck(deps: DoctorDeps): DoctorCheck {
   const { backend, unknownValue } = resolveWorkerBackend(deps.env)
-  const { model, dailyCap } = resolveClaudeWorkerSettings(deps.env)
+  const { model, dailyCap, dailyCapInvalid } = resolveClaudeWorkerSettings(deps.env)
+  const source = "from this shell's environment; the broker service reads its own"
+  if (backend === 'claude' && dailyCapInvalid) {
+    const value = deps.env['SCNS_CLAUDE_WORKER_DAILY_CAP']
+    return {
+      id: 'worker-backend',
+      status: 'warn',
+      detail: `claude (model ${model}), but SCNS_CLAUDE_WORKER_DAILY_CAP="${value}" is invalid, so no calls are allowed - ${source}`,
+      hint: 'set SCNS_CLAUDE_WORKER_DAILY_CAP to a whole number (0 allows no calls), or unset it for the default',
+    }
+  }
   const chosen =
     backend === 'claude'
       ? `claude (model ${model}, at most ${dailyCap} calls per UTC day per broker)`
@@ -984,7 +995,7 @@ function workerBackendCheck(deps: DoctorDeps): DoctorCheck {
   return {
     id: 'worker-backend',
     status: 'info',
-    detail: `${chosen} - from this shell's environment; the broker service reads its own`,
+    detail: `${chosen} - ${source}`,
   }
 }
 

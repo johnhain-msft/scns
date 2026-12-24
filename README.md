@@ -364,7 +364,7 @@ never chosen automatically. Agents that act (teams, dispatched tasks) still need
 | --- | --- | --- |
 | `SCNS_WORKER_BACKEND` | `copilot` | `copilot` or `claude`; anything else logs a warning and uses `copilot` |
 | `SCNS_CLAUDE_WORKER_MODEL` | `opus` | the model passed to `claude --model`; Copilot model names set elsewhere are ignored |
-| `SCNS_CLAUDE_WORKER_DAILY_CAP` | `100` | calls allowed per UTC day, failed ones included; `0` allows none |
+| `SCNS_CLAUDE_WORKER_DAILY_CAP` | `100` | calls allowed per UTC day, failed ones included; `0` allows none, and so does a value that is not a whole number (`doctor` warns about it) |
 | `SCNS_CLAUDE_BIN` | `claude` | the command to run, or its full path |
 
 - **Cost.** The calls use the login of the user the broker runs as, so with a Claude

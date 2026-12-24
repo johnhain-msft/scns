@@ -1,9 +1,20 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { EventEmitter, PassThrough, Writable } from 'node:stream'
+import { spawn as realSpawn } from 'node:child_process'
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { inspect } from 'node:util'
 import {
   claudeWorkerUsagePath,
   createClaudeWorkerClient,
@@ -20,6 +31,20 @@ import {
   type AcpClient,
   type AcpClientOptions,
 } from '../../../../src/broker/services/acp-client.js'
+
+const { logged } = vi.hoisted(() => ({ logged: [] as { level: string; args: unknown[] }[] }))
+
+vi.mock('../../../../src/shared/logger.js', () => {
+  const at =
+    (level: string) =>
+    (...args: unknown[]) =>
+      void logged.push({ level, args })
+  const child = { debug: at('debug'), info: at('info'), warn: at('warn'), error: at('error') }
+  return { logger: { ...child, child: () => child } }
+})
+
+const warnings = (): string[] =>
+  logged.filter((l) => l.level === 'warn').map((l) => inspect(l.args, { depth: 10 }))
 
 // One `claude -p` process per prompt. Every test injects `spawnFn`: no real CLI is ever started.
 
@@ -76,6 +101,7 @@ let cwd: string
 let usagePath: string
 
 beforeEach(() => {
+  logged.length = 0
   home = mkdtempSync(join(tmpdir(), 'scns-claude-worker-'))
   cwd = join(home, 'isolated')
   mkdirSync(cwd)
@@ -204,6 +230,21 @@ describe('createClaudeWorkerClient — the call', () => {
       await ask(env)
       expect(env.spawnFn.mock.calls[0]![2].env).toMatchObject(all('1'))
     }
+  })
+
+  it('waits for close, not exit: stdout may still arrive after the process has exited', async () => {
+    const { client, children } = setup()
+    const pending = client.sendPrompt(await open(client), PROMPT)
+    pending.catch(() => {})
+    const proc = children[0]!.process
+    const text = reply()
+    ;(proc.stdout as PassThrough).write(text.slice(0, 10))
+    ;(proc as unknown as EventEmitter).emit('exit', 0, null)
+    await new Promise((r) => setImmediate(r))
+    ;(proc.stdout as PassThrough).end(text.slice(10))
+    await new Promise((r) => setImmediate(r))
+    ;(proc as unknown as EventEmitter).emit('close', 0, null)
+    await expect(pending).resolves.toEqual({ stopReason: 'end_turn', output: 'the answer' })
   })
 
   it('takes model and binary from the environment, ignoring the Copilot model name', async () => {
@@ -342,6 +383,19 @@ describe('createClaudeWorkerClient — failures', () => {
     expect(children[0]!.kill).toHaveBeenCalledWith('SIGTERM')
   })
 
+  it.each([{ exitCode: 0 }, { signalCode: 'SIGTERM' }])(
+    'does not signal a child that has already exited (%j): its pid may be reused',
+    async (exited) => {
+      const killProcessTree = vi.fn()
+      const { client, children } = setup({ promptTimeoutMs: 20, killProcessTree })
+      const pending = failure(client.sendPrompt(await open(client), PROMPT))
+      Object.assign(children[0]!.process, exited)
+      expect(await pending).toBeInstanceOf(AcpTimeoutError)
+      expect(killProcessTree).not.toHaveBeenCalled()
+      expect(children[0]!.kill).not.toHaveBeenCalled()
+    },
+  )
+
   it('a child that ignores SIGTERM gets SIGKILL; one that exits does not', async () => {
     vi.useFakeTimers()
     const { client, children } = setup({ promptTimeoutMs: 20 })
@@ -444,10 +498,96 @@ describe('createClaudeWorkerClient — daily cap', () => {
     '[]',
     '{"day":"2026-01-02","count":"9"}',
     '{"day":"2026-01-02","count":-4}',
-  ])('treats a corrupt state file (%j) as zero and rewrites it', async (text) => {
+    '{"count":3}',
+  ])('warns about a corrupt state file (%j), counts it as zero and rewrites it', async (text) => {
     writeUsage(text)
     await ask(capped('1'))
+    expect(warnings()).toHaveLength(1)
+    expect(warnings()[0]).toMatch(/corrupt/)
     expect(readUsage()).toEqual({ day: '2026-01-02', count: 1 })
+  })
+
+  it('a missing file or one from another day is zero without a warning', async () => {
+    await ask(capped('1'))
+    await ask(capped('1', at('2026-01-03T00:00:00Z')))
+    expect(warnings()).toEqual([])
+  })
+
+  it('refuses to call when the count exists but cannot be read', async () => {
+    mkdirSync(usagePath, { recursive: true }) // reading a directory fails, and not with ENOENT
+    const env = capped('5')
+    expect((await failure(ask(env))).message).toMatch(/could not be recorded/)
+    expect(env.spawnFn).not.toHaveBeenCalled()
+  })
+
+  describe('shared with another process', () => {
+    const lock = (): string => `${usagePath}.lock`
+    const holdLock = (ageMs = 0): void => {
+      mkdirSync(dirname(usagePath), { recursive: true })
+      writeFileSync(lock(), 'someone else')
+      const then = new Date(Date.now() - ageMs)
+      utimesSync(lock(), then, then)
+    }
+
+    it('refuses the call while the lock stays held, within a short wait', async () => {
+      holdLock()
+      const env = capped('5')
+      const started = Date.now()
+      const err = await failure(ask(env))
+      expect(err).toBeInstanceOf(AcpError)
+      expect(err.message).toMatch(/locked/)
+      expect(Date.now() - started).toBeLessThan(3_000)
+      expect(env.spawnFn).not.toHaveBeenCalled()
+      expect(existsSync(usagePath)).toBe(false)
+      expect(readFileSync(lock(), 'utf-8')).toBe('someone else')
+    })
+
+    it('breaks a lock its owner left behind', async () => {
+      holdLock(60_000)
+      await ask(capped('5'))
+      expect(readUsage()).toEqual({ day: '2026-01-02', count: 1 })
+    })
+
+    it('leaves nothing but the count behind, after a success, a refusal and a failure', async () => {
+      const left = (): string[] => readdirSync(dirname(usagePath))
+      await ask(capped('1'))
+      expect(left()).toEqual(['usage.json'])
+      await failure(ask(capped('1')))
+      expect(left()).toEqual(['usage.json'])
+      rmSync(usagePath)
+      mkdirSync(usagePath)
+      await failure(ask(capped('1')))
+      expect(left()).toEqual(['usage.json'])
+    })
+
+    it('loses no count when another process competes', async () => {
+      // The rival follows the lock protocol (create with wx, remove when done) in plain JS.
+      const rival = `
+        const fs = require('node:fs')
+        const [usage] = process.argv.slice(1)
+        const lock = usage + '.lock'
+        for (let done = 0; done < 300; ) {
+          try { fs.writeFileSync(lock, 'rival', { flag: 'wx' }) } catch { continue }
+          let count = 0
+          try { count = JSON.parse(fs.readFileSync(usage, 'utf-8')).count } catch {}
+          fs.writeFileSync(usage, JSON.stringify({ day: '2026-01-02', count: count + 1 }))
+          fs.rmSync(lock)
+          done++
+        }`
+      mkdirSync(dirname(usagePath), { recursive: true })
+      const child = realSpawn(process.execPath, ['-e', rival, usagePath], { stdio: 'ignore' })
+      let exitCode: number | null | undefined
+      child.once('exit', (code) => (exitCode = code))
+      let taken = 0
+      while (exitCode === undefined) {
+        const outcome = await ask(capped('1000000')).catch((err: Error) => err)
+        if (outcome instanceof Error) expect(outcome.message).toMatch(/locked/)
+        else taken++
+      }
+      expect(exitCode).toBe(0)
+      expect(taken).toBeGreaterThan(0)
+      expect(readUsage()).toEqual({ day: '2026-01-02', count: 300 + taken })
+    })
   })
 
   it('refuses to call when the count cannot be saved, so the cap always holds', async () => {
@@ -467,7 +607,12 @@ describe('createClaudeWorkerClient — daily cap', () => {
 
 describe('resolveClaudeWorkerSettings', () => {
   it('has defaults, and blank values mean unset', () => {
-    const defaults = { bin: 'claude', model: 'opus', dailyCap: DEFAULT_CLAUDE_WORKER_DAILY_CAP }
+    const defaults = {
+      bin: 'claude',
+      model: 'opus',
+      dailyCap: DEFAULT_CLAUDE_WORKER_DAILY_CAP,
+      dailyCapInvalid: false,
+    }
     expect(defaults.dailyCap).toBe(100)
     expect(resolveClaudeWorkerSettings({})).toEqual(defaults)
     expect(
@@ -482,12 +627,73 @@ describe('resolveClaudeWorkerSettings', () => {
   it.each([
     ['0', 0],
     [' 7 ', 7],
-    ['-1', 100],
-    ['1.5', 100],
-    ['lots', 100],
   ])('daily cap %j resolves to %d', (value, expected) => {
-    expect(resolveClaudeWorkerSettings({ SCNS_CLAUDE_WORKER_DAILY_CAP: value }).dailyCap).toBe(
-      expected,
-    )
+    const settings = resolveClaudeWorkerSettings({ SCNS_CLAUDE_WORKER_DAILY_CAP: value })
+    expect(settings.dailyCap).toBe(expected)
+    expect(settings.dailyCapInvalid).toBe(false)
+  })
+
+  it.each(['-1', '1.5', 'none', '10/day', '1e3', '99999999999999999999'])(
+    'an invalid daily cap (%j) allows no calls',
+    (value) => {
+      const settings = resolveClaudeWorkerSettings({ SCNS_CLAUDE_WORKER_DAILY_CAP: value })
+      expect(settings).toMatchObject({ dailyCap: 0, dailyCapInvalid: true })
+    },
+  )
+
+  it('an invalid cap refuses calls, says why, and warns once', async () => {
+    const invalid = () => setup({}, { env: { SCNS_CLAUDE_WORKER_DAILY_CAP: 'none' } })
+    const env = invalid()
+    const err = await failure(ask(env))
+    expect(err).toBeInstanceOf(AcpError)
+    expect(err.message).toMatch(/SCNS_CLAUDE_WORKER_DAILY_CAP is not a whole number/)
+    await failure(ask(invalid()))
+    expect(env.spawnFn).not.toHaveBeenCalled()
+    expect(warnings()).toHaveLength(1)
+  })
+})
+
+describe('createClaudeWorkerClient — what reaches the log', () => {
+  const REPLY = 'SECRET-REPLY-TEXT'
+  const STDERR = 'SECRET-STDERR-TEXT'
+
+  it.each([
+    ['success', { stdout: reply({ result: REPLY }), stderr: STDERR }],
+    ['is_error', { stdout: reply({ is_error: true, result: REPLY }), stderr: STDERR }],
+    ['non-zero exit', { stdout: reply({ result: REPLY }), stderr: STDERR, code: 1 }],
+    ['garbage stdout', { stdout: `${REPLY} not json`, stderr: STDERR }],
+    ['empty result', { stdout: reply({ result: '', extra: REPLY }), stderr: STDERR }],
+  ])('%s: no prompt, reply or stderr', async (_name, finish) => {
+    await ask(setup(), finish).catch((err: Error) => expect(err.message).not.toMatch(/SECRET/))
+    expect(inspect(logged, { depth: 10 })).not.toMatch(/SECRET/)
+  })
+
+  it('timeout, close, a broken stdin, a failed spawn and a failing kill: the same', async () => {
+    const chatty = (child: FakeChild): void => {
+      ;(child.process.stdout as PassThrough).write(REPLY)
+      ;(child.process.stderr as PassThrough).write(STDERR)
+    }
+    const killProcessTree = () => {
+      throw new Error('taskkill failed')
+    }
+    const timedOut = setup({ promptTimeoutMs: 20, killProcessTree })
+    const first = failure(timedOut.client.sendPrompt(await open(timedOut.client), PROMPT))
+    chatty(timedOut.children[0]!)
+    timedOut.children[0]!.process.stdin!.emit('error', new Error('write EPIPE'))
+    await first
+
+    const closed = setup()
+    const second = failure(closed.client.sendPrompt(await open(closed.client), PROMPT))
+    chatty(closed.children[0]!)
+    await closed.client.close()
+    await second
+
+    const missing = setup()
+    const third = failure(missing.client.sendPrompt(await open(missing.client), PROMPT))
+    ;(missing.children[0]!.process as unknown as EventEmitter).emit('error', new Error('ENOENT'))
+    await third
+
+    expect(logged.length).toBeGreaterThan(0) // the capture works: these paths do log
+    expect(inspect(logged, { depth: 10 })).not.toMatch(/SECRET/)
   })
 })

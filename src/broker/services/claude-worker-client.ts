@@ -22,7 +22,7 @@
 import { ChildProcess, spawn as nodeSpawn } from 'node:child_process'
 import type { SpawnOptions } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { windowsCommandLine } from '../../claude-adapter/install.js'
 import { logger } from '../../shared/logger.js'
@@ -44,6 +44,11 @@ export const DEFAULT_CLAUDE_WORKER_DAILY_CAP = 100
 const DEFAULT_PROMPT_TIMEOUT_MS = 300_000
 /** How long a child may take to act on SIGTERM before it gets SIGKILL. */
 const KILL_GRACE_MS = 2_000
+/** The usage lock is held for a few file operations, so an old one was left by a dead process. */
+const LOCK_STALE_MS = 10_000
+/** The wait blocks the broker's event loop: keep the total (attempts x wait) well under a second. */
+const LOCK_ATTEMPTS = 20
+const LOCK_WAIT_MS = 20
 /** Only the end of stderr is kept, and only to recognize a known setup problem. */
 const STDERR_TAIL_CHARS = 4_096
 
@@ -67,14 +72,18 @@ export interface ClaudeWorkerSettings {
   readonly model: string
   /** Calls allowed per UTC day; 0 allows none. */
   readonly dailyCap: number
+  /** The cap that was set is not a whole number. `dailyCap` is then 0: a typo must not spend. */
+  readonly dailyCapInvalid: boolean
 }
 
 export function resolveClaudeWorkerSettings(env: Env = process.env): ClaudeWorkerSettings {
   const cap = env['SCNS_CLAUDE_WORKER_DAILY_CAP']?.trim() ?? ''
+  const valid = cap === '' || (/^\d+$/.test(cap) && Number.isSafeInteger(Number(cap)))
   return {
     bin: env['SCNS_CLAUDE_BIN']?.trim() || 'claude',
     model: env['SCNS_CLAUDE_WORKER_MODEL']?.trim() || 'opus',
-    dailyCap: /^\d+$/.test(cap) ? Number(cap) : DEFAULT_CLAUDE_WORKER_DAILY_CAP,
+    dailyCap: !valid ? 0 : cap === '' ? DEFAULT_CLAUDE_WORKER_DAILY_CAP : Number(cap),
+    dailyCapInvalid: !valid,
   }
 }
 
@@ -83,39 +92,103 @@ export function claudeWorkerUsagePath(): string {
   return join(resolveScnsHome(), '.scns', 'state', 'claude-worker-usage.json')
 }
 
-/** Calls already made on `day`. A missing or corrupt file, or one from another day, is zero. */
+const errorCode = (err: unknown): string | undefined => (err as NodeJS.ErrnoException).code
+
+/** Calls already made on `day`. Throws when the file exists but cannot be read. */
 function readUsage(path: string, day: string): number {
+  let text: string
   try {
-    const saved = JSON.parse(readFileSync(path, 'utf-8')) as { day?: unknown; count?: unknown }
-    const { count } = saved
-    return saved.day === day && Number.isSafeInteger(count) && (count as number) > 0
-      ? (count as number)
-      : 0
+    text = readFileSync(path, 'utf-8')
+  } catch (err) {
+    if (errorCode(err) === 'ENOENT') return 0
+    throw err
+  }
+  try {
+    const saved = JSON.parse(text) as { day?: unknown; count?: unknown }
+    if (
+      typeof saved.day === 'string' &&
+      Number.isSafeInteger(saved.count) &&
+      (saved.count as number) >= 0
+    ) {
+      return saved.day === day ? (saved.count as number) : 0
+    }
   } catch {
-    return 0
+    // not JSON: corrupt, as below
+  }
+  // Deliberately zero, not a refusal: the caller rewrites the file, so one damaged write costs at
+  // most one extra day's allowance instead of stopping the worker until someone repairs it.
+  log.warn({ path }, 'the Claude worker call count is corrupt; counting from zero')
+  return 0
+}
+
+const sleepSync = (ms: number): void => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+/** Remove a lock whose owner died. Two processes doing so at once may lose one count. */
+function breakStaleLock(lock: string): void {
+  try {
+    // An absolute difference, so a lock from before a clock change expires too.
+    if (Math.abs(Date.now() - statSync(lock).mtimeMs) > LOCK_STALE_MS) rmSync(lock, { force: true })
+  } catch {
+    // gone already, or not removable: the next attempt finds out
+  }
+}
+
+/**
+ * Run `work` holding `<path>.lock`: a CLI command and a broker can share one scns home. Waits
+ * briefly for another holder, then throws an {@link AcpError}.
+ */
+function withUsageLock<T>(path: string, work: () => T): T {
+  const lock = `${path}.lock`
+  for (let attempt = 1; ; attempt++) {
+    try {
+      writeFileSync(lock, String(process.pid), { flag: 'wx' })
+      break
+    } catch (err) {
+      // Windows answers EPERM or EACCES while a deleted lock is still open somewhere.
+      if (!['EEXIST', 'EPERM', 'EACCES'].includes(errorCode(err) ?? '')) throw err
+      if (attempt === LOCK_ATTEMPTS) {
+        throw new AcpError(`Claude worker call refused: its daily count is locked (${lock})`)
+      }
+      breakStaleLock(lock)
+      sleepSync(LOCK_WAIT_MS)
+    }
+  }
+  try {
+    return work()
+  } finally {
+    try {
+      rmSync(lock, { force: true })
+    } catch (err) {
+      log.warn({ err, lock }, 'cannot remove the Claude worker usage lock')
+    }
   }
 }
 
 /**
  * Take one call from today's allowance, or throw. Counted before the process starts, so a call
- * that fails still counts. Synchronous, so calls within one broker cannot race each other.
+ * that fails still counts. Whenever the count cannot be read or saved the call is refused:
+ * otherwise the cap would silently stop applying.
  */
 function reserveCall(path: string, cap: number, now: Date): void {
   const day = now.toISOString().slice(0, 10)
-  const used = readUsage(path, day)
-  if (used >= cap) {
-    throw new AcpError(
-      `Claude worker daily cap reached (${cap} calls per UTC day, SCNS_CLAUDE_WORKER_DAILY_CAP)`,
-    )
-  }
   try {
     mkdirSync(dirname(path), { recursive: true })
-    const tmp = `${path}.${process.pid}.tmp`
-    writeFileSync(tmp, JSON.stringify({ day, count: used + 1 }))
-    renameSync(tmp, path)
+    withUsageLock(path, () => {
+      const used = readUsage(path, day)
+      if (used >= cap) {
+        throw new AcpError(
+          `Claude worker daily cap reached (${cap} calls per UTC day, SCNS_CLAUDE_WORKER_DAILY_CAP)`,
+        )
+      }
+      const tmp = `${path}.${process.pid}.tmp`
+      writeFileSync(tmp, JSON.stringify({ day, count: used + 1 }))
+      renameSync(tmp, path)
+    })
   } catch (err) {
-    // Without a saved count the cap would silently stop applying.
-    log.warn({ err, path }, 'cannot save the Claude worker call count')
+    if (err instanceof AcpError) throw err
+    log.warn({ err, path }, 'cannot update the Claude worker call count')
     throw new AcpError('Claude worker call refused: its daily count could not be recorded')
   }
 }
@@ -168,6 +241,8 @@ export interface ClaudeWorkerDeps {
   readonly usagePath?: string
 }
 
+let warnedInvalidCap = false
+
 interface RunningCall {
   readonly sessionId: string
   readonly child: ChildProcess
@@ -187,6 +262,10 @@ export function createClaudeWorkerClient(
   const platform = deps.platform ?? process.platform
   const now = deps.now ?? (() => new Date())
   const settings = resolveClaudeWorkerSettings(parentEnv)
+  if (settings.dailyCapInvalid && !warnedInvalidCap) {
+    warnedInvalidCap = true
+    log.warn('SCNS_CLAUDE_WORKER_DAILY_CAP is not a whole number; no worker calls will be made')
+  }
   const spawnFn = options.spawnFn ?? nodeSpawn
   const promptTimeoutMs = options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
 
@@ -354,6 +433,11 @@ export function createClaudeWorkerClient(
       if (state !== 'ready') throw new AcpNotReadyError()
       const cwd = sessions.get(sessionId)
       if (cwd === undefined) throw new AcpError(`Unknown Claude worker session ${sessionId}`)
+      if (settings.dailyCapInvalid) {
+        throw new AcpError(
+          'Claude worker call refused: SCNS_CLAUDE_WORKER_DAILY_CAP is not a whole number',
+        )
+      }
       reserveCall(deps.usagePath ?? claudeWorkerUsagePath(), settings.dailyCap, now())
 
       state = 'prompting'
