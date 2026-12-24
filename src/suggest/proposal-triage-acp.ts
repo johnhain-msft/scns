@@ -14,7 +14,8 @@
  * outage must never auto-reject a proposal or invent a novelty claim.
  */
 
-import { createAcpClient, createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createWorkerClient } from '../broker/services/worker-client.js'
 import type {
   AcpClient,
   AcpClientOptions,
@@ -37,13 +38,13 @@ export interface AcpTriageOptions {
   readonly initTimeoutMs?: number
   readonly promptTimeoutMs?: number
   readonly attemptTimeoutMs?: number
-  /** Injectable client factory (CI-safe). Default {@link createAcpClient}. */
+  /** Injectable client factory (CI-safe). Default {@link createWorkerClient}. */
   readonly createClient?: (opts: AcpClientOptions) => AcpClient
   readonly permissionPolicy?: AcpPermissionPolicy
 }
 
 async function askOnce(opts: AcpTriageOptions, prompt: string, label: string): Promise<string> {
-  const createClient = opts.createClient ?? createAcpClient
+  const createClient = opts.createClient ?? createWorkerClient
   const permissionPolicy = opts.permissionPolicy ?? createDenyAllPermissionPolicy()
   const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_TRIAGE_TIMEOUT_MS
   const clientOpts: AcpClientOptions = {

@@ -40,7 +40,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type Database from 'better-sqlite3'
-import { createAcpClient, createDenyAllPermissionPolicy } from './acp-client.js'
+import { createDenyAllPermissionPolicy } from './acp-client.js'
+import { createWorkerClient } from './worker-client.js'
 import type { AcpClient, AcpClientOptions } from './acp-client.js'
 import { logger } from '../../shared/logger.js'
 import { AcpReplayBackend, createDetachedWorktree } from '../../selfopt/index.js'
@@ -185,7 +186,7 @@ export function defaultMakeBoundedBackend(
   injectedMemory: InjectedMemoryProvider,
   deps: BoundedBackendDeps = {},
 ): BackendWithPid {
-  const createAcp = deps.createClientFn ?? createAcpClient
+  const createAcp = deps.createClientFn ?? createWorkerClient
   const makeReplayBackend = deps.makeReplayBackend ?? ((opts) => new AcpReplayBackend(opts))
   let pid: number | null = null
   const spawnFn = ((command: string, args: readonly string[], options: unknown) => {

@@ -23,3 +23,5 @@ export type {
   AcpSessionUpdate,
   AcpMcpServer,
 } from './acp-client.js'
+
+export { createWorkerClient } from './worker-client.js'

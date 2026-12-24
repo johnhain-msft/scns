@@ -34,7 +34,8 @@ import { spawn as nodeSpawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { createAcpClient, createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createWorkerClient } from '../broker/services/worker-client.js'
 import type { AcpClient, AcpClientOptions } from '../broker/services/acp-client.js'
 import { logger } from '../shared/logger.js'
 import {
@@ -196,7 +197,7 @@ export interface DefaultBackendDeps {
  * and the backend is capped at {@link GATED_ACP_ATTEMPT_TIMEOUT_MS}.
  */
 export function defaultMakeBackend(cwd: string, deps: DefaultBackendDeps = {}): BackendWithPid {
-  const createAcp = deps.createClientFn ?? createAcpClient
+  const createAcp = deps.createClientFn ?? createWorkerClient
   const makeReplayBackend = deps.makeReplayBackend ?? ((opts) => new AcpReplayBackend(opts))
   let pid: number | null = null
   const spawnFn = ((command: string, args: readonly string[], options: unknown) => {

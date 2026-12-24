@@ -348,10 +348,37 @@ step differs.
   whether the copied script still matches this build. On a machine with no Copilot
   extension, `extension-installed` is informational rather than a failure.
 - **`update`** refreshes both copied scripts after a rebuild.
-- **Not yet on Claude:** the model-backed learning steps (the follow-up reader, the
-  clarifying question, the hourly settle sweep and the weekly promotion review) start
-  `copilot --acp`. Without Copilot they do nothing, so only the rule-based checks label
-  retrieval outcomes.
+- **Model-backed learning steps** (the follow-up reader, the clarifying question, the hourly
+  settle sweep, the weekly promotion review) start `copilot --acp` unless you choose the
+  Claude Code worker backend below. With neither they do nothing, so only the rule-based
+  checks label retrieval outcomes.
+
+#### The Claude Code worker backend
+
+`SCNS_WORKER_BACKEND=claude` runs each of those think-only steps as one `claude -p` call: no
+tools, no MCP servers, no user settings or hooks, no saved session. No files from the
+working directory are read into the prompt: `@path` mentions stay plain text. The backend is
+never chosen automatically. Agents that act (teams, dispatched tasks) still need Copilot.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SCNS_WORKER_BACKEND` | `copilot` | `copilot` or `claude`; anything else logs a warning and uses `copilot` |
+| `SCNS_CLAUDE_WORKER_MODEL` | `opus` | the model passed to `claude --model`; Copilot model names set elsewhere are ignored |
+| `SCNS_CLAUDE_WORKER_DAILY_CAP` | `100` | calls allowed per UTC day, failed ones included; `0` allows none, and so does a value that is not a whole number (`doctor` warns about it) |
+| `SCNS_CLAUDE_BIN` | `claude` | the command to run, or its full path |
+
+- **Cost.** The calls use the login of the user the broker runs as, so with a Claude
+  subscription they count against its limits. The cap applies to each broker separately: the
+  global broker and every project broker keep their own count, in
+  `.scns/state/claude-worker-usage.json` under their own scns home.
+- **Version.** It needs a Claude Code that has the `--restricted` flag. An older one fails
+  every call, and the broker log says to update.
+- **Services.** A broker started by systemd or launchd does not see your shell's variables.
+  Set them in the unit (`Environment=SCNS_WORKER_BACKEND=claude`) or the plist's
+  `EnvironmentVariables`, and restart it. Project brokers inherit them from the meta-broker,
+  so set them there too. If `claude` is not on the service's `PATH`, set `SCNS_CLAUDE_BIN`
+  to its full path.
+- **`doctor`** shows the choice as `worker-backend`, read from the shell you run it in.
 
 ### The observation layer
 
@@ -951,11 +978,11 @@ environment variables inside them.
 node dist\cli.js doctor
 ```
 
-Seventeen checks run in failure-localization order: `node-version`, `dist-build`,
+Eighteen checks run in failure-localization order: `node-version`, `dist-build`,
 `native-modules`, `embedding-cache`, `scns-home-writable`, `broker-reachable`,
 `broker-auth`, `meta-registry`, `meta-resolve-cwd`, `extension-installed`,
-`claude-adapter-installed`, `strict-mode`, `unattended-actions`, `unattended-target-repo`,
-`supervision-root`, `meta-broker-supervision`, `self-heal-arming`.
+`claude-adapter-installed`, `worker-backend`, `strict-mode`, `unattended-actions`,
+`unattended-target-repo`, `supervision-root`, `meta-broker-supervision`, `self-heal-arming`.
 
 `extension-installed` and `claude-adapter-installed` are the two clients. A machine needs
 one of them: with the Claude Code adapter's hooks in place a missing Copilot extension is

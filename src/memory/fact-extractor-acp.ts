@@ -18,7 +18,8 @@
  * so only when `SCNS_EXTRACT_FACTS` is truthy AND it owns the spawn).
  */
 
-import { createAcpClient, createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createWorkerClient } from '../broker/services/worker-client.js'
 import type {
   AcpClient,
   AcpClientOptions,
@@ -48,7 +49,9 @@ export const FACT_EXTRACT_ENV = 'SCNS_EXTRACT_FACTS'
  */
 export const DEFAULT_FACT_ATTEMPT_TIMEOUT_MS = 240_000
 
-export function isFactExtractEnabled(env: Record<string, string | undefined> = process.env): boolean {
+export function isFactExtractEnabled(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
   const v = env[FACT_EXTRACT_ENV]
   if (v === undefined) return false
   const s = v.trim().toLowerCase()
@@ -64,7 +67,7 @@ export interface AcpFactExtractorOptions {
   readonly promptTimeoutMs?: number
   /** Overall wall-clock guard. Default {@link DEFAULT_FACT_ATTEMPT_TIMEOUT_MS}. */
   readonly attemptTimeoutMs?: number
-  /** Injectable client factory (CI-safe). Default {@link createAcpClient}. */
+  /** Injectable client factory (CI-safe). Default {@link createWorkerClient}. */
   readonly createClient?: (opts: AcpClientOptions) => AcpClient
   /** Override the deny-all policy (extraction keeps deny-all — think only). */
   readonly permissionPolicy?: AcpPermissionPolicy
@@ -79,7 +82,7 @@ export function createAcpFactExtractor(opts: AcpFactExtractorOptions): LlmFactEx
   if (!opts.cwd || opts.cwd.trim() === '') {
     throw new Error('createAcpFactExtractor requires an isolated cwd (never the live checkout)')
   }
-  const createClient = opts.createClient ?? createAcpClient
+  const createClient = opts.createClient ?? createWorkerClient
   const permissionPolicy = opts.permissionPolicy ?? createDenyAllPermissionPolicy()
   const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_FACT_ATTEMPT_TIMEOUT_MS
 

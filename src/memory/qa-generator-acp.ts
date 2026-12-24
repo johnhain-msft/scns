@@ -19,7 +19,8 @@
  * a caller constructs the provider (the harness does so only when `SCNS_QA_GENERATOR` is truthy).
  */
 
-import { createAcpClient, createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createWorkerClient } from '../broker/services/worker-client.js'
 import type {
   AcpClient,
   AcpClientOptions,
@@ -45,7 +46,9 @@ export const GEN_MODEL_ENV = 'SCNS_QA_MODEL'
 /** Default wall-clock budget for one answer. Bounded like the judge; absorbs cold-start + latency variance. */
 export const DEFAULT_GEN_ATTEMPT_TIMEOUT_MS = 120_000
 
-export function isQaGeneratorEnabled(env: Record<string, string | undefined> = process.env): boolean {
+export function isQaGeneratorEnabled(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
   const v = env[GEN_ENV]
   if (v === undefined) return false
   const s = v.trim().toLowerCase()
@@ -62,7 +65,7 @@ export interface AcpQaGeneratorOptions {
   readonly promptTimeoutMs?: number
   /** Overall wall-clock guard. Default {@link DEFAULT_GEN_ATTEMPT_TIMEOUT_MS}. */
   readonly attemptTimeoutMs?: number
-  /** Injectable client factory (CI-safe). Default {@link createAcpClient}. */
+  /** Injectable client factory (CI-safe). Default {@link createWorkerClient}. */
   readonly createClient?: (opts: AcpClientOptions) => AcpClient
   /** Override the deny-all policy (the generator keeps deny-all — think only). */
   readonly permissionPolicy?: AcpPermissionPolicy
@@ -77,7 +80,7 @@ export function createAcpQaGenerator(opts: AcpQaGeneratorOptions): QaGenerator {
   if (!opts.cwd || opts.cwd.trim() === '') {
     throw new Error('createAcpQaGenerator requires an isolated cwd (never the live checkout)')
   }
-  const createClient = opts.createClient ?? createAcpClient
+  const createClient = opts.createClient ?? createWorkerClient
   const permissionPolicy = opts.permissionPolicy ?? createDenyAllPermissionPolicy()
   const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_GEN_ATTEMPT_TIMEOUT_MS
 
@@ -111,7 +114,10 @@ export function createAcpQaGenerator(opts: AcpQaGeneratorOptions): QaGenerator {
         const raw = await Promise.race([run, timeout])
         return parseQaResponse(raw)
       } catch (err) {
-        log.warn({ err: String(err) }, 'qa generator threw; error result (do no harm — dropped from aggregation)')
+        log.warn(
+          { err: String(err) },
+          'qa generator threw; error result (do no harm — dropped from aggregation)',
+        )
         return { answer: '', notFound: true, error: true }
       } finally {
         if (timer) clearTimeout(timer)

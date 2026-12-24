@@ -15,7 +15,8 @@
  * because an ACP spawn takes seconds and the extension /context budget is ~1.5s.
  */
 
-import { createAcpClient, createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createWorkerClient } from '../broker/services/worker-client.js'
 import type {
   AcpClient,
   AcpClientOptions,
@@ -48,7 +49,7 @@ export interface AcpGateQuestionOptions {
   readonly promptTimeoutMs?: number
   /** Overall wall-clock guard. Default {@link DEFAULT_GATE_QUESTION_TIMEOUT_MS}. */
   readonly attemptTimeoutMs?: number
-  /** Injectable client factory (CI-safe). Default {@link createAcpClient}. */
+  /** Injectable client factory (CI-safe). Default {@link createWorkerClient}. */
   readonly createClient?: (opts: AcpClientOptions) => AcpClient
   /** Override the deny-all policy (elicitation keeps deny-all — think only, never act). */
   readonly permissionPolicy?: AcpPermissionPolicy
@@ -61,9 +62,11 @@ export interface AcpGateQuestionOptions {
  */
 export function createAcpGateQuestionProvider(opts: AcpGateQuestionOptions): GateQuestionProvider {
   if (!opts.cwd || opts.cwd.trim() === '') {
-    throw new Error('createAcpGateQuestionProvider requires an isolated cwd (never the live checkout)')
+    throw new Error(
+      'createAcpGateQuestionProvider requires an isolated cwd (never the live checkout)',
+    )
   }
-  const createClient = opts.createClient ?? createAcpClient
+  const createClient = opts.createClient ?? createWorkerClient
   const permissionPolicy = opts.permissionPolicy ?? createDenyAllPermissionPolicy()
   const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_GATE_QUESTION_TIMEOUT_MS
 

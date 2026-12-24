@@ -18,7 +18,8 @@
  * harness does so only when `SCNS_CONVERSATION_EVENTS` is truthy AND it owns the spawn).
  */
 
-import { createAcpClient, createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createWorkerClient } from '../broker/services/worker-client.js'
 import type {
   AcpClient,
   AcpClientOptions,
@@ -60,7 +61,7 @@ export interface AcpConversationEventExtractorOptions {
   readonly promptTimeoutMs?: number
   /** Overall wall-clock guard. Default {@link DEFAULT_CONVERSATION_EVENT_ATTEMPT_TIMEOUT_MS}. */
   readonly attemptTimeoutMs?: number
-  /** Injectable client factory (CI-safe). Default {@link createAcpClient}. */
+  /** Injectable client factory (CI-safe). Default {@link createWorkerClient}. */
   readonly createClient?: (opts: AcpClientOptions) => AcpClient
   /** Override the deny-all policy (extraction keeps deny-all — think only). */
   readonly permissionPolicy?: AcpPermissionPolicy
@@ -78,12 +79,14 @@ export function createAcpConversationEventExtractor(
       'createAcpConversationEventExtractor requires an isolated cwd (never the live checkout)',
     )
   }
-  const createClient = opts.createClient ?? createAcpClient
+  const createClient = opts.createClient ?? createWorkerClient
   const permissionPolicy = opts.permissionPolicy ?? createDenyAllPermissionPolicy()
   const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_CONVERSATION_EVENT_ATTEMPT_TIMEOUT_MS
 
   return {
-    async extract(episode: ConversationEpisodeInput): Promise<readonly ExtractedConversationEvent[]> {
+    async extract(
+      episode: ConversationEpisodeInput,
+    ): Promise<readonly ExtractedConversationEvent[]> {
       if (episode.turns.length === 0) return []
       const clientOpts: AcpClientOptions = {
         cwd: opts.cwd,
@@ -106,14 +109,20 @@ export function createAcpConversationEventExtractor(
         })()
         const timeout = new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () => reject(new Error(`conversation event extraction timed out after ${attemptTimeoutMs}ms`)),
+            () =>
+              reject(
+                new Error(`conversation event extraction timed out after ${attemptTimeoutMs}ms`),
+              ),
             attemptTimeoutMs,
           )
         })
         const raw = await Promise.race([run, timeout])
         return parseConversationEventResponse(raw)
       } catch (err) {
-        log.warn({ err: String(err) }, 'conversation event extractor threw; extracting no events (do no harm)')
+        log.warn(
+          { err: String(err) },
+          'conversation event extractor threw; extracting no events (do no harm)',
+        )
         return []
       } finally {
         if (timer) clearTimeout(timer)

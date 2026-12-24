@@ -224,9 +224,10 @@ const shellQuote = (arg: string): string => (/[^\w@%+=:,./-]/.test(arg) ? JSON.s
  * inside quotes: `%` (variable expansion) and `"` itself. An argument holding
  * either is refused (null) and the caller prints the command to run by hand.
  */
-export function windowsCommandLine(args: ReadonlyArray<string>): string | null {
-  if (args.some((arg) => /[%"]/.test(arg))) return null
-  return ['claude', ...args].map((arg) => `"${arg}"`).join(' ')
+export function windowsCommandLine(args: ReadonlyArray<string>, bin = 'claude'): string | null {
+  const words = [bin, ...args]
+  if (words.some((word) => /[%"]/.test(word))) return null
+  return words.map((word) => `"${word}"`).join(' ')
 }
 
 function runClaude(args: ReadonlyArray<string>): void {

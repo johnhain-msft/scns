@@ -23,7 +23,8 @@
  * when `SCNS_LLM_JUDGE` is truthy).
  */
 
-import { createAcpClient, createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createWorkerClient } from '../broker/services/worker-client.js'
 import type {
   AcpClient,
   AcpClientOptions,
@@ -71,7 +72,7 @@ export interface AcpJudgeOptions {
   readonly promptTimeoutMs?: number
   /** Overall wall-clock guard. Default {@link DEFAULT_JUDGE_ATTEMPT_TIMEOUT_MS}. */
   readonly attemptTimeoutMs?: number
-  /** Injectable client factory (CI-safe). Default {@link createAcpClient}. */
+  /** Injectable client factory (CI-safe). Default {@link createWorkerClient}. */
   readonly createClient?: (opts: AcpClientOptions) => AcpClient
   /** Override the deny-all policy (the judge keeps deny-all — think only). */
   readonly permissionPolicy?: AcpPermissionPolicy
@@ -86,7 +87,7 @@ export function createAcpJudge(opts: AcpJudgeOptions): JudgeProvider {
   if (!opts.cwd || opts.cwd.trim() === '') {
     throw new Error('createAcpJudge requires an isolated cwd (never the live checkout)')
   }
-  const createClient = opts.createClient ?? createAcpClient
+  const createClient = opts.createClient ?? createWorkerClient
   const permissionPolicy = opts.permissionPolicy ?? createDenyAllPermissionPolicy()
   const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_JUDGE_ATTEMPT_TIMEOUT_MS
 
@@ -120,7 +121,10 @@ export function createAcpJudge(opts: AcpJudgeOptions): JudgeProvider {
         const raw = await Promise.race([run, timeout])
         return parseJudgeResponse(raw)
       } catch (err) {
-        log.warn({ err: String(err) }, 'judge threw; scoring as null (do no harm — dropped from aggregation)')
+        log.warn(
+          { err: String(err) },
+          'judge threw; scoring as null (do no harm — dropped from aggregation)',
+        )
         return { score: NULL_JUDGE_SCORE, reasoning: `judge error: ${String(err)}` }
       } finally {
         if (timer) clearTimeout(timer)

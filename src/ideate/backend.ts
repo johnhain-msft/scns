@@ -17,7 +17,8 @@
  * The client factory is injectable so unit tests never spawn a real process.
  */
 
-import { createAcpClient, createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createWorkerClient } from '../broker/services/worker-client.js'
 import type {
   AcpClient,
   AcpClientOptions,
@@ -42,22 +43,20 @@ export interface DefaultIdeationBackendOptions {
   readonly promptTimeoutMs?: number
   /** Overall wall-clock guard. Default {@link DEFAULT_IDEATION_ATTEMPT_TIMEOUT_MS}. */
   readonly attemptTimeoutMs?: number
-  /** Injectable client factory (CI-safe). Default {@link createAcpClient}. */
+  /** Injectable client factory (CI-safe). Default {@link createWorkerClient}. */
   readonly createClient?: (opts: AcpClientOptions) => AcpClient
   /** Override the default deny-all policy (e.g. read-only) — D1 keeps deny-all. */
   readonly permissionPolicy?: AcpPermissionPolicy
   readonly onPermissionDecision?: (entry: AcpPermissionLogEntry) => void
 }
 
-export function createDefaultIdeationBackend(
-  opts: DefaultIdeationBackendOptions,
-): IdeationBackend {
+export function createDefaultIdeationBackend(opts: DefaultIdeationBackendOptions): IdeationBackend {
   if (!opts.cwd || opts.cwd.trim() === '') {
     throw new Error(
       'createDefaultIdeationBackend requires an isolated cwd (never the live checkout)',
     )
   }
-  const createClient = opts.createClient ?? createAcpClient
+  const createClient = opts.createClient ?? createWorkerClient
   const permissionPolicy = opts.permissionPolicy ?? createDenyAllPermissionPolicy()
   const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_IDEATION_ATTEMPT_TIMEOUT_MS
 
