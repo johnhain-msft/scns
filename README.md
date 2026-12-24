@@ -356,8 +356,9 @@ step differs.
 #### The Claude Code worker backend
 
 `SCNS_WORKER_BACKEND=claude` runs each of those think-only steps as one `claude -p` call: no
-tools, no MCP servers, no user settings or hooks, no saved session. It is never chosen
-automatically. Agents that act (teams, dispatched tasks) still need Copilot.
+tools, no MCP servers, no user settings or hooks, no saved session. No files from the
+working directory are read into the prompt: `@path` mentions stay plain text. The backend is
+never chosen automatically. Agents that act (teams, dispatched tasks) still need Copilot.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

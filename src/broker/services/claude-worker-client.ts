@@ -7,6 +7,9 @@
  *   - THINK-ONLY: `--tools ""` and `--strict-mcp-config` leave the model no tool to call, so the
  *     ACP permission options have nothing to decide and are ignored. Never use this client for a
  *     caller that needs an agent to act.
+ *   - NO FILES READ: the CLI would expand an `@path` in the prompt into that file's content, and a
+ *     prompt here can quote text the caller did not write. {@link WORKER_ENV} turns that off, along
+ *     with CLAUDE.md files and auto memory, so the model sees the prompt and nothing else.
  *   - NOT RECORDED: `--restricted` skips the user's settings, hence the scns hooks, and
  *     `SCNS_WORKER=1` silences those hooks if they run anyway. Either one keeps a worker prompt
  *     from being read as a human turn.
@@ -47,6 +50,15 @@ const STDERR_TAIL_CHARS = 4_096
 /** Each caller's prompt carries its own instructions. No `%` or `"`: see `windowsCommandLine`. */
 export const CLAUDE_WORKER_SYSTEM_PROMPT =
   'You are a text-only helper. Follow the instructions in the message exactly and reply with only the output they ask for.'
+
+/** Set last on every child: neither the broker's environment nor a caller can override these. */
+const WORKER_ENV = {
+  SCNS_WORKER: '1',
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+  CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
+  CLAUDE_CODE_DISABLE_ARTIFACT: '1',
+}
 
 type Env = Readonly<Record<string, string | undefined>>
 
@@ -201,7 +213,7 @@ export function createClaudeWorkerClient(
       '--system-prompt',
       CLAUDE_WORKER_SYSTEM_PROMPT,
     ]
-    const env = { ...parentEnv, ...options.env, SCNS_WORKER: '1' }
+    const env = { ...parentEnv, ...options.env, ...WORKER_ENV }
     const spawnOptions: SpawnOptions = {
       cwd,
       env,

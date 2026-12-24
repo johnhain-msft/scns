@@ -192,6 +192,20 @@ describe('createClaudeWorkerClient — the call', () => {
     })
   })
 
+  it('stops the CLI reading files into the prompt, whatever the parent or caller env says', async () => {
+    const guards = [
+      'CLAUDE_CODE_DISABLE_CLAUDE_MDS',
+      'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
+      'CLAUDE_CODE_DISABLE_ATTACHMENTS',
+      'CLAUDE_CODE_DISABLE_ARTIFACT',
+    ]
+    const all = (value: string) => Object.fromEntries(guards.map((name) => [name, value]))
+    for (const env of [setup(), setup({ env: all('0') }, { env: all('') })]) {
+      await ask(env)
+      expect(env.spawnFn.mock.calls[0]![2].env).toMatchObject(all('1'))
+    }
+  })
+
   it('takes model and binary from the environment, ignoring the Copilot model name', async () => {
     const env = setup(
       { model: 'some-copilot-model' },
