@@ -45,7 +45,9 @@ export const GEN_MODEL_ENV = 'SCNS_QA_MODEL'
 /** Default wall-clock budget for one answer. Bounded like the judge; absorbs cold-start + latency variance. */
 export const DEFAULT_GEN_ATTEMPT_TIMEOUT_MS = 120_000
 
-export function isQaGeneratorEnabled(env: Record<string, string | undefined> = process.env): boolean {
+export function isQaGeneratorEnabled(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
   const v = env[GEN_ENV]
   if (v === undefined) return false
   const s = v.trim().toLowerCase()
@@ -111,7 +113,10 @@ export function createAcpQaGenerator(opts: AcpQaGeneratorOptions): QaGenerator {
         const raw = await Promise.race([run, timeout])
         return parseQaResponse(raw)
       } catch (err) {
-        log.warn({ err: String(err) }, 'qa generator threw; error result (do no harm — dropped from aggregation)')
+        log.warn(
+          { err: String(err) },
+          'qa generator threw; error result (do no harm — dropped from aggregation)',
+        )
         return { answer: '', notFound: true, error: true }
       } finally {
         if (timer) clearTimeout(timer)

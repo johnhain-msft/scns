@@ -83,7 +83,9 @@ export function createAcpConversationEventExtractor(
   const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_CONVERSATION_EVENT_ATTEMPT_TIMEOUT_MS
 
   return {
-    async extract(episode: ConversationEpisodeInput): Promise<readonly ExtractedConversationEvent[]> {
+    async extract(
+      episode: ConversationEpisodeInput,
+    ): Promise<readonly ExtractedConversationEvent[]> {
       if (episode.turns.length === 0) return []
       const clientOpts: AcpClientOptions = {
         cwd: opts.cwd,
@@ -106,14 +108,20 @@ export function createAcpConversationEventExtractor(
         })()
         const timeout = new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () => reject(new Error(`conversation event extraction timed out after ${attemptTimeoutMs}ms`)),
+            () =>
+              reject(
+                new Error(`conversation event extraction timed out after ${attemptTimeoutMs}ms`),
+              ),
             attemptTimeoutMs,
           )
         })
         const raw = await Promise.race([run, timeout])
         return parseConversationEventResponse(raw)
       } catch (err) {
-        log.warn({ err: String(err) }, 'conversation event extractor threw; extracting no events (do no harm)')
+        log.warn(
+          { err: String(err) },
+          'conversation event extractor threw; extracting no events (do no harm)',
+        )
         return []
       } finally {
         if (timer) clearTimeout(timer)

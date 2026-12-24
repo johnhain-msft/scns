@@ -134,7 +134,10 @@ export interface CausalRunResult {
   readonly cappedOut: number
 }
 
-function resolveProvider(deps: CausalRunDeps): { provider: CausalProvider; label: CausalProviderLabel } {
+function resolveProvider(deps: CausalRunDeps): {
+  provider: CausalProvider
+  label: CausalProviderLabel
+} {
   if (deps.provider) {
     return {
       provider: deps.provider,

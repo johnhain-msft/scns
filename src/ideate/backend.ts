@@ -49,9 +49,7 @@ export interface DefaultIdeationBackendOptions {
   readonly onPermissionDecision?: (entry: AcpPermissionLogEntry) => void
 }
 
-export function createDefaultIdeationBackend(
-  opts: DefaultIdeationBackendOptions,
-): IdeationBackend {
+export function createDefaultIdeationBackend(opts: DefaultIdeationBackendOptions): IdeationBackend {
   if (!opts.cwd || opts.cwd.trim() === '') {
     throw new Error(
       'createDefaultIdeationBackend requires an isolated cwd (never the live checkout)',

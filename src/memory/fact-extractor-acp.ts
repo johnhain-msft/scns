@@ -48,7 +48,9 @@ export const FACT_EXTRACT_ENV = 'SCNS_EXTRACT_FACTS'
  */
 export const DEFAULT_FACT_ATTEMPT_TIMEOUT_MS = 240_000
 
-export function isFactExtractEnabled(env: Record<string, string | undefined> = process.env): boolean {
+export function isFactExtractEnabled(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
   const v = env[FACT_EXTRACT_ENV]
   if (v === undefined) return false
   const s = v.trim().toLowerCase()

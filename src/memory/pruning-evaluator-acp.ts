@@ -56,9 +56,7 @@ export interface AcpPruningEvaluatorOptions {
   readonly permissionPolicy?: AcpPermissionPolicy
 }
 
-export function createAcpPruningEvaluator(
-  opts: AcpPruningEvaluatorOptions,
-): PruningProvider {
+export function createAcpPruningEvaluator(opts: AcpPruningEvaluatorOptions): PruningProvider {
   if (!opts.cwd || opts.cwd.trim() === '') {
     throw new Error('createAcpPruningEvaluator requires an isolated cwd (never the live checkout)')
   }

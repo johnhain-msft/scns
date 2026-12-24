@@ -61,7 +61,9 @@ export interface AcpGateQuestionOptions {
  */
 export function createAcpGateQuestionProvider(opts: AcpGateQuestionOptions): GateQuestionProvider {
   if (!opts.cwd || opts.cwd.trim() === '') {
-    throw new Error('createAcpGateQuestionProvider requires an isolated cwd (never the live checkout)')
+    throw new Error(
+      'createAcpGateQuestionProvider requires an isolated cwd (never the live checkout)',
+    )
   }
   const createClient = opts.createClient ?? createAcpClient
   const permissionPolicy = opts.permissionPolicy ?? createDenyAllPermissionPolicy()

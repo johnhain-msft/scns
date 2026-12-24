@@ -120,7 +120,10 @@ export function createAcpJudge(opts: AcpJudgeOptions): JudgeProvider {
         const raw = await Promise.race([run, timeout])
         return parseJudgeResponse(raw)
       } catch (err) {
-        log.warn({ err: String(err) }, 'judge threw; scoring as null (do no harm — dropped from aggregation)')
+        log.warn(
+          { err: String(err) },
+          'judge threw; scoring as null (do no harm — dropped from aggregation)',
+        )
         return { score: NULL_JUDGE_SCORE, reasoning: `judge error: ${String(err)}` }
       } finally {
         if (timer) clearTimeout(timer)
