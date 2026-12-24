@@ -81,6 +81,7 @@ describe('runDoctor — healthy machine', () => {
       'meta-resolve-cwd',
       'extension-installed',
       'claude-adapter-installed',
+      'worker-backend',
       'strict-mode',
       'unattended-actions',
       'unattended-target-repo',
@@ -88,6 +89,27 @@ describe('runDoctor — healthy machine', () => {
       'meta-broker-supervision',
       'self-heal-arming',
     ])
+  })
+})
+
+describe('runDoctor — worker backend', () => {
+  it('says copilot by default', async () => {
+    const c = check(await run(), 'worker-backend')
+    expect(c.status).toBe('info')
+    expect(c.detail).toMatch(/^copilot/)
+  })
+
+  it('names the model and the daily cap for claude', async () => {
+    const env = { SCNS_WORKER_BACKEND: 'claude', SCNS_CLAUDE_WORKER_DAILY_CAP: '20' }
+    const c = check(await run({ env }), 'worker-backend')
+    expect(c.status).toBe('info')
+    expect(c.detail).toMatch(/^claude \(model opus, at most 20 calls per UTC day/)
+  })
+
+  it('says when an unknown value fell back to copilot', async () => {
+    const c = check(await run({ env: { SCNS_WORKER_BACKEND: 'cluade' } }), 'worker-backend')
+    expect(c.status).toBe('info')
+    expect(c.detail).toMatch(/^copilot.*"cluade"/)
   })
 })
 

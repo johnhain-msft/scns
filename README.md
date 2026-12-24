@@ -951,11 +951,11 @@ environment variables inside them.
 node dist\cli.js doctor
 ```
 
-Seventeen checks run in failure-localization order: `node-version`, `dist-build`,
+Eighteen checks run in failure-localization order: `node-version`, `dist-build`,
 `native-modules`, `embedding-cache`, `scns-home-writable`, `broker-reachable`,
 `broker-auth`, `meta-registry`, `meta-resolve-cwd`, `extension-installed`,
-`claude-adapter-installed`, `strict-mode`, `unattended-actions`, `unattended-target-repo`,
-`supervision-root`, `meta-broker-supervision`, `self-heal-arming`.
+`claude-adapter-installed`, `worker-backend`, `strict-mode`, `unattended-actions`,
+`unattended-target-repo`, `supervision-root`, `meta-broker-supervision`, `self-heal-arming`.
 
 `extension-installed` and `claude-adapter-installed` are the two clients. A machine needs
 one of them: with the Claude Code adapter's hooks in place a missing Copilot extension is

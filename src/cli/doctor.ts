@@ -21,6 +21,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
+import { resolveClaudeWorkerSettings } from '../broker/services/claude-worker-client.js'
+import { resolveWorkerBackend } from '../broker/services/worker-client.js'
 import { resolveScnsHome } from '../shared/scns-home.js'
 import { resolveDeepestRootIndex } from '../shared/paths.js'
 import { deriveSelfIssueRepoFromGit } from '../brain/self-issue-source.js'
@@ -529,7 +531,10 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   }
   add(claudeAdapter.check)
 
-  // 11. Strict-mode flag — DEFAULT ON since the global-write-fallback fix;
+  // 11. Worker backend: what runs the model-backed learning steps.
+  add(workerBackendCheck(deps))
+
+  // 12. Strict-mode flag — DEFAULT ON since the global-write-fallback fix;
   // =0 restores the legacy client behavior (the server still refuses).
   const strictOptOut = deps.env['SCNS_REQUIRE_PROJECT_BROKER'] === '0'
   add({
@@ -540,7 +545,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
       : 'strict routing ON by default — writes from unregistered directories to the global brain are refused',
   })
 
-  // 12. Unattended actions (#53 AC4) — anything that reaches outside this
+  // 13. Unattended actions (#53 AC4) — anything that reaches outside this
   // machine on the operator's behalf. Default is all-OFF; when something
   // IS enabled, say so loudly and by name.
   const enabledUnattended = UNATTENDED_FEATURES.filter((f) => isUnattendedEnabled(f, deps.env))
@@ -565,7 +570,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
         },
   )
 
-  // 13. Unattended target repos (#58, graph rules from #63) — the check
+  // 14. Unattended target repos (#58, graph rules from #63) — the check
   // above answers "is anything allowed to act?"; this one answers "and at
   // WHAT repo?". An enabled writer with no resolvable target, or a target
   // the authenticated account does not own, is a misdirected daemon: it
@@ -724,7 +729,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
     )
   }
 
-  // 14. Supervision root (#61) — DURABILITY, not current health.
+  // 15. Supervision root (#61) — DURABILITY, not current health.
   //
   // Every check above asks "is it up now?". This one asks "will anything bring
   // it back?" — the question that would have caught an 11h47m outage while the
@@ -733,7 +738,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   const supervisionRoot = supervisionRootCheck(deps, supervisionPort)
   add(supervisionRoot)
 
-  // 15. Meta-broker supervision (#61).
+  // 16. Meta-broker supervision (#61).
   //
   // The meta-broker fails quietly and totally: when it dies every per-project
   // child dies with it, and every session in every registered repo silently
@@ -742,7 +747,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   // GLOBAL broker stays perfectly healthy throughout.
   add(metaBrokerSupervisionCheck(deps, registryPath))
 
-  // 16. Self-heal arming (#61). Self-heal drains and exit(1)s expecting a
+  // 17. Self-heal arming (#61). Self-heal drains and exit(1)s expecting a
   // supervisor to relaunch. Where none exists that is a permanent death, so
   // say out loud which way this host is configured.
   const arming = decideSelfHealArming({ platform: deps.platform, env: deps.env })
@@ -960,6 +965,26 @@ function claudeAdapterCheck(deps: DoctorDeps): {
       detail: `${scriptPath} (${status.events.length} hook events in ${settingsPath})`,
     },
     hooksPresent: true,
+  }
+}
+
+/**
+ * Which backend the model-backed learning steps use. Informational: it reads
+ * this shell's environment, and the broker service has its own.
+ */
+function workerBackendCheck(deps: DoctorDeps): DoctorCheck {
+  const { backend, unknownValue } = resolveWorkerBackend(deps.env)
+  const { model, dailyCap } = resolveClaudeWorkerSettings(deps.env)
+  const chosen =
+    backend === 'claude'
+      ? `claude (model ${model}, at most ${dailyCap} calls per UTC day per broker)`
+      : unknownValue !== undefined
+        ? `copilot (SCNS_WORKER_BACKEND="${unknownValue}" is not a known backend)`
+        : 'copilot (SCNS_WORKER_BACKEND=claude selects Claude Code)'
+  return {
+    id: 'worker-backend',
+    status: 'info',
+    detail: `${chosen} - from this shell's environment; the broker service reads its own`,
   }
 }
 
