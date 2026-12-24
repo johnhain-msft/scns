@@ -18,7 +18,8 @@
  * harness does so only when `SCNS_CONVERSATION_EVENTS` is truthy AND it owns the spawn).
  */
 
-import { createAcpClient, createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createWorkerClient } from '../broker/services/worker-client.js'
 import type {
   AcpClient,
   AcpClientOptions,
@@ -60,7 +61,7 @@ export interface AcpConversationEventExtractorOptions {
   readonly promptTimeoutMs?: number
   /** Overall wall-clock guard. Default {@link DEFAULT_CONVERSATION_EVENT_ATTEMPT_TIMEOUT_MS}. */
   readonly attemptTimeoutMs?: number
-  /** Injectable client factory (CI-safe). Default {@link createAcpClient}. */
+  /** Injectable client factory (CI-safe). Default {@link createWorkerClient}. */
   readonly createClient?: (opts: AcpClientOptions) => AcpClient
   /** Override the deny-all policy (extraction keeps deny-all — think only). */
   readonly permissionPolicy?: AcpPermissionPolicy
@@ -78,7 +79,7 @@ export function createAcpConversationEventExtractor(
       'createAcpConversationEventExtractor requires an isolated cwd (never the live checkout)',
     )
   }
-  const createClient = opts.createClient ?? createAcpClient
+  const createClient = opts.createClient ?? createWorkerClient
   const permissionPolicy = opts.permissionPolicy ?? createDenyAllPermissionPolicy()
   const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_CONVERSATION_EVENT_ATTEMPT_TIMEOUT_MS
 

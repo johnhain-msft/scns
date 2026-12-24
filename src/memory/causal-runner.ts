@@ -26,7 +26,8 @@
  */
 
 import type Database from 'better-sqlite3'
-import { createAcpClient, createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createWorkerClient } from '../broker/services/worker-client.js'
 import type {
   AcpClient,
   AcpClientOptions,
@@ -255,7 +256,7 @@ export interface AcpCausalProviderOptions {
   readonly attemptTimeoutMs?: number
   /** Judge candidates in ≤this-many-pair chunks (research R3 / T025). Default {@link DEFAULT_CAUSAL_BATCH_SIZE}. */
   readonly batchSize?: number
-  /** Injectable client factory (CI-safe). Default {@link createAcpClient}. */
+  /** Injectable client factory (CI-safe). Default {@link createWorkerClient}. */
   readonly createClient?: (opts: AcpClientOptions) => AcpClient
   /** Override the deny-all policy (causal inference keeps deny-all — think only). */
   readonly permissionPolicy?: AcpPermissionPolicy
@@ -272,7 +273,7 @@ export function createAcpCausalProvider(opts: AcpCausalProviderOptions): CausalP
   if (!opts.cwd || opts.cwd.trim() === '') {
     throw new Error('createAcpCausalProvider requires an isolated cwd (never the live checkout)')
   }
-  const createClient = opts.createClient ?? createAcpClient
+  const createClient = opts.createClient ?? createWorkerClient
   const permissionPolicy = opts.permissionPolicy ?? createDenyAllPermissionPolicy()
   const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_CAUSAL_ATTEMPT_TIMEOUT_MS
   const batchSize = Math.max(1, opts.batchSize ?? DEFAULT_CAUSAL_BATCH_SIZE)

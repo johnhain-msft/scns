@@ -13,7 +13,8 @@
  *   - **INJECTABLE**: the client factory is injectable so tests never spawn a real process.
  */
 
-import { createAcpClient, createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createDenyAllPermissionPolicy } from '../broker/services/acp-client.js'
+import { createWorkerClient } from '../broker/services/worker-client.js'
 import type {
   AcpClient,
   AcpClientOptions,
@@ -60,7 +61,7 @@ export function createAcpPruningEvaluator(opts: AcpPruningEvaluatorOptions): Pru
   if (!opts.cwd || opts.cwd.trim() === '') {
     throw new Error('createAcpPruningEvaluator requires an isolated cwd (never the live checkout)')
   }
-  const createClient = opts.createClient ?? createAcpClient
+  const createClient = opts.createClient ?? createWorkerClient
   const permissionPolicy = opts.permissionPolicy ?? createDenyAllPermissionPolicy()
   const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_PRUNING_ATTEMPT_TIMEOUT_MS
   const batchSize = Math.max(1, opts.batchSize ?? DEFAULT_PRUNING_BATCH_SIZE)
