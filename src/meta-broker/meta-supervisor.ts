@@ -919,12 +919,17 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
         // transient blip (restart-policy.ts), but flipping `status` here on the
         // FIRST failure made /api/meta/resolve refuse the child immediately,
         // and a session starting in that window latches global:fallback for
-        // its entire life. Keep the current status until the threshold;
-        // recordHealthFailure above keeps restart/suspend bookkeeping intact.
+        // its entire life. A starting child may not have bound HTTP yet, so
+        // keep probing it regardless of the threshold; its exit handler still
+        // marks a dead child failing. Running children use the threshold.
         const proj = getProject(cfg.db, projectId)
         if (proj) {
+          let status = proj.status
+          if (status !== 'starting' && proj.healthFailures >= policy.minFailures) {
+            status = 'failing'
+          }
           updateChildState(cfg.db, projectId, {
-            status: proj.healthFailures >= policy.minFailures ? 'failing' : proj.status,
+            status,
             boundPort: port,
             childPid: live.get(projectId)?.pid ?? null,
             instanceId,

@@ -313,11 +313,12 @@ describe('automatic child recovery preserves session-pinned ports (no real proce
 
   it('still suspends a child that really is crash-looping', async () => {
     // The budget must keep working for the case it exists for: every attempt
-    // here genuinely starts a process, so every attempt genuinely costs a slot.
-    const old = await initialChild()
-    let current = old
+    // exits before it can serve health, so every attempt genuinely costs a slot.
+    let current = await initialChild()
     for (let attempt = 0; attempt < 6; attempt++) {
-      await recover(current)
+      current.exitCode = 1
+      current.emit('exit', 1, null)
+      await pumpedTick()
       current = children.at(-1)!
     }
     expect(getProject(db, 'a')?.status).toBe('failed')

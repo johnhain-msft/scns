@@ -31,6 +31,7 @@ import {
   updateChildState,
   getProject,
 } from '../../../src/meta-broker/registry.js'
+import { planTick } from '../../../src/meta-broker/supervisor-tick.js'
 
 const PROJECT_ID = 'proj-hysteresis'
 const POLICY = {
@@ -127,5 +128,39 @@ describe('meta-supervisor probe hysteresis (#48)', () => {
     const proj = getProject(db, PROJECT_ID)!
     expect(proj.healthFailures).toBe(1)
     expect(proj.status).toBe('starting')
+  })
+
+  it('keeps probing a starting child past the running threshold and promotes it on success', async () => {
+    updateChildState(db, PROJECT_ID, {
+      status: 'starting',
+      boundPort: 3999,
+      childPid: 111,
+      instanceId: 'iid-a',
+      lastSeenAt: new Date().toISOString(),
+    })
+
+    for (let i = 1; i <= POLICY.minFailures + 1; i++) {
+      probeResults.push(false)
+      await supervisor.tickOnce()
+
+      const proj = getProject(db, PROJECT_ID)!
+      expect(proj.healthFailures).toBe(i)
+      expect(proj.status).toBe('starting')
+    }
+
+    const plan = planTick(db, {
+      nowMs: Date.now(),
+      policy: POLICY,
+      restartHistoryByProject: new Map(),
+      lastRestartByProject: new Map(),
+    })
+    expect(plan.actions.map((action) => action.kind)).toEqual(['probe'])
+
+    probeResults.push(true)
+    await supervisor.tickOnce()
+
+    const proj = getProject(db, PROJECT_ID)!
+    expect(proj.status).toBe('running')
+    expect(proj.healthFailures).toBe(0)
   })
 })
