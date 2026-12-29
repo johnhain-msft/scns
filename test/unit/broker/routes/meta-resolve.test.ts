@@ -141,7 +141,7 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
 
   // 2026-12-09: the supervisor was killed with the Copilot session that started
   // it, so nothing cleared these rows. They kept saying `running`, and a session
-  // in ai-sdlc-factory was handed http://127.0.0.1:3525 with nothing listening.
+  // was handed http://127.0.0.1:3525 with nothing listening.
   it('does not hand out a running row that no supervisor has tended for minutes', async () => {
     seedProject('running', 3500, new Date(Date.now() - 5 * 60_000).toISOString())
     const res = await request(

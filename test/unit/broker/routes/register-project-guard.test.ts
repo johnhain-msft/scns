@@ -73,7 +73,7 @@ describe('POST /api/register — project root guard', () => {
     db = openDatabase(':memory:')
     const eventLog = createEventLog(db)
     broker = createBrokerServer(db, eventLog, undefined, undefined, {
-      ...(projectRoot ? { projectRoot, projectId: 'fabrikam-ee9a1386' } : {}),
+      ...(projectRoot ? { projectRoot, projectId: 'fabrikam-1a2b3c4d' } : {}),
     })
     server = createServer(broker.app)
     await new Promise<void>((resolve) => server.listen(0, resolve))
@@ -129,8 +129,7 @@ describe('POST /api/register — project root guard', () => {
       })
       expect(res.status).toBe(200)
       const row = db.prepare('SELECT working_dir FROM sessions WHERE id = ?').get('s-default') as
-        | { working_dir: string }
-        | undefined
+        { working_dir: string } | undefined
       expect(row?.working_dir).toBe(PROJECT_ROOT)
     })
 

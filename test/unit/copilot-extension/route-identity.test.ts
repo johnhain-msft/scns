@@ -5,26 +5,26 @@ import {
   type RouteVerdict,
 } from '../../../src/copilot-extension/route-identity.js'
 
-const IDS: ReadonlyArray<string | null> = [null, 'scns-132b6d01', 'fabrikam-ee9a1386']
+const IDS: ReadonlyArray<string | null> = [null, 'scns-5e6f7a8b', 'fabrikam-1a2b3c4d']
 
 describe('routeIdentityVerdict', () => {
   it('skips when the session is not on a project route', () => {
-    expect(routeIdentityVerdict(null, 'fabrikam-ee9a1386')).toBe('skip')
+    expect(routeIdentityVerdict(null, 'fabrikam-1a2b3c4d')).toBe('skip')
     expect(routeIdentityVerdict(null, null)).toBe('skip')
   })
 
   it('passes when the broker reports the expected project', () => {
-    expect(routeIdentityVerdict('scns-132b6d01', 'scns-132b6d01')).toBe('ok')
+    expect(routeIdentityVerdict('scns-5e6f7a8b', 'scns-5e6f7a8b')).toBe('ok')
   })
 
   // The exact live failure: a session resolved for scns kept POSTing to the
   // port that a meta-broker restart had handed to a sibling project.
   it('flags a mismatch when the port now serves another project', () => {
-    expect(routeIdentityVerdict('scns-132b6d01', 'fabrikam-ee9a1386')).toBe('mismatch')
+    expect(routeIdentityVerdict('scns-5e6f7a8b', 'fabrikam-1a2b3c4d')).toBe('mismatch')
   })
 
   it('reports unverified when identity cannot be read', () => {
-    expect(routeIdentityVerdict('scns-132b6d01', null)).toBe('unverified')
+    expect(routeIdentityVerdict('scns-5e6f7a8b', null)).toBe('unverified')
   })
 })
 
