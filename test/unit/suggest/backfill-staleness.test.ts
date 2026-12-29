@@ -287,3 +287,122 @@ describe('FR-070b at its source — updateStatus must not stamp reviewedAt for a
     expect(reviewed!.reviewedAt! >= before).toBe(true)
   })
 })
+
+/**
+ * FR-070c — a saturated tie must ROTATE, not pin.
+ *
+ * FR-070 fixed the staleness INPUT; it did not fix what happens once staleness saturates. Past
+ * `STALE_AFTER_DAYS` every item in a status class scores identically (a rejection sits at exactly
+ * `1 + W_STALENESS` = 1.35), and the keys that broke the tie were `createdAt` and then `id` — both
+ * immutable. The head of a saturated group was therefore a constant, and against
+ * `DEFAULT_BACKFILL_SLOTS = 2` the same two items held the window indefinitely while the rest of
+ * the pool was unreachable. The pass that introduced `createdAt` diagnosed exactly this ("the same
+ * two won every week") and then re-froze the order on a different constant.
+ *
+ * The fix is the one non-constant that matters to a review QUEUE: whether the item has already been
+ * put in front of him. `reviewedAt`, not `updatedAt` — FR-070's objection (handing the order back
+ * to the quality gate) applies to the latter and not the former.
+ */
+describe('FR-070c — a saturated backfill tie rotates instead of pinning', () => {
+  /** Both saturated at the cap, so `priority` cannot separate them. */
+  const asked = (days: number, created: string): Suggestion =>
+    sug({
+      status: 'rejected',
+      createdAt: created,
+      reviewVerdict: 'reject',
+      reviewReason: 'human:not-valuable:',
+      reviewedAt: ago(days),
+    })
+
+  it('prefers an item he has NEVER been shown over one he has already answered', () => {
+    // The already-answered item is deliberately the OLDER of the two, so the previous tie-break
+    // (`createdAt` ascending) would have put it first.
+    const alreadyAsked = asked(200, '2026-01-01T00:00:00.000Z')
+    const neverAsked = sug({
+      status: 'rejected',
+      createdAt: '2026-03-01T00:00:00.000Z',
+    })
+
+    const packet = selectWeeklyPacket({
+      pending: [],
+      terminal: [alreadyAsked, neverAsked],
+      now: NOW,
+      backfillSlots: 1,
+    })
+
+    const chosen = packet.items.filter((i) => i.kind === 'backfill')
+    expect(chosen).toHaveLength(1)
+    expect(chosen[0]!.id).toBe(neverAsked.id)
+    // Both are genuinely tied on score — the rotation key is what separated them.
+    expect(backfillPriorityOf(alreadyAsked)).toBeCloseTo(backfillPriorityOf(neverAsked), 10)
+  })
+
+  it('among already-answered items, asks about the longest-since-asked first', () => {
+    const askedRecently = asked(40, '2026-01-01T00:00:00.000Z')
+    const askedLongAgo = asked(300, '2026-05-01T00:00:00.000Z')
+
+    const packet = selectWeeklyPacket({
+      pending: [],
+      terminal: [askedRecently, askedLongAgo],
+      now: NOW,
+      backfillSlots: 1,
+    })
+
+    const chosen = packet.items.filter((i) => i.kind === 'backfill')
+    expect(chosen).toHaveLength(1)
+    expect(chosen[0]!.id).toBe(askedLongAgo.id)
+  })
+
+  /**
+   * A GUARD, not a reproduction: FR-070's `decisionStaleness` already demotes a just-answered item,
+   * so this passes before the rotation key too. It is here because the rotation key reads the same
+   * field and must not undo that — a key that ranked "asked" above "never asked" would reinstate
+   * exactly the pin FR-070 removed.
+   */
+  it('still demotes a just-answered item, as FR-070 requires', () => {
+    const a = sug({ status: 'rejected', createdAt: '2026-01-01T00:00:00.000Z' })
+    const b = sug({ status: 'rejected', createdAt: '2026-01-02T00:00:00.000Z' })
+
+    const first = selectWeeklyPacket({
+      pending: [],
+      terminal: [a, b],
+      now: NOW,
+      backfillSlots: 1,
+    })
+    expect(first.items.filter((i) => i.kind === 'backfill')[0]!.id).toBe(a.id)
+
+    // He answers `a` with a reason code; its decision clock resets and `b` takes the slot.
+    const answered = {
+      ...a,
+      reviewVerdict: 'reject',
+      reviewReason: 'human:not-valuable:',
+      reviewedAt: ago(0),
+    } as Suggestion
+
+    const second = selectWeeklyPacket({
+      pending: [],
+      terminal: [answered, b],
+      now: NOW,
+      backfillSlots: 1,
+    })
+    expect(second.items.filter((i) => i.kind === 'backfill')[0]!.id).toBe(b.id)
+  })
+
+  it('does not let the rotation key outrank the score itself', () => {
+    // A rejection carries `rejectionBonus`, so it must still outrank an implemented item even
+    // when the rejection has been asked about and the implemented one has not.
+    const rejectedAndAsked = asked(200, '2026-01-01T00:00:00.000Z')
+    const implementedNeverAsked = sug({
+      status: 'implemented',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    })
+
+    const packet = selectWeeklyPacket({
+      pending: [],
+      terminal: [rejectedAndAsked, implementedNeverAsked],
+      now: NOW,
+      backfillSlots: 1,
+    })
+    expect(packet.items.filter((i) => i.kind === 'backfill')[0]!.id).toBe(rejectedAndAsked.id)
+  })
+})

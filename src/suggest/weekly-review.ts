@@ -295,8 +295,10 @@ export function selectWeeklyPacket(input: WeeklyPacketInput): WeeklyPacket {
       const c = coverageNeed(s.type, counts)
       const st = staleness(input.now, s.createdAt)
       const reasons: string[] = []
-      if (u > 0.75) reasons.push('sits on the auto-approve boundary — your call actually changes the outcome')
-      if ((counts.get(s.type) ?? 0) === 0) reasons.push(`no human-labelled history for type "${s.type}" yet`)
+      if (u > 0.75)
+        reasons.push('sits on the auto-approve boundary — your call actually changes the outcome')
+      if ((counts.get(s.type) ?? 0) === 0)
+        reasons.push(`no human-labelled history for type "${s.type}" yet`)
       if (st >= 1) reasons.push(`pending ${Math.round(daysBetween(input.now, s.createdAt))} days`)
       return {
         item: {
@@ -338,6 +340,11 @@ export function selectWeeklyPacket(input: WeeklyPacketInput): WeeklyPacket {
       const age = decisionStaleness(input.now, s)
       const undecided = lastHumanDecisionAt(s) === null
       return {
+        // When this item was last PUT IN FRONT OF HIM, not when anything was written to it.
+        // `reviewedAt` is only stamped by a human review, so unlike `updatedAt` it cannot be moved
+        // by the quality gate. Sorted on below; carried outside `item` because it is selection
+        // state, not something the packet renders.
+        askedAt: s.reviewedAt ?? null,
         item: {
           id: s.id,
           kind: 'backfill' as const,
@@ -366,9 +373,24 @@ export function selectWeeklyPacket(input: WeeklyPacketInput): WeeklyPacket {
     // `createdAt` rather than `updatedAt`: `updatedAt` is bumped by machine writes, which is the
     // very input FR-070 just removed from the score. Reintroducing it as the tie-break would hand
     // the ordering back to the quality gate. `id` remains last so the sort stays total.
+    //
+    // FIFTH PASS — the third key fixed WHICH items win the tie, not THAT the same items win it.
+    // Every key in it (`priority` saturated, `createdAt`, `id`) is immutable, so the head of a
+    // saturated group is a constant: the two oldest rejections held both slots every week for
+    // months while the rest of the pool was unreachable. The previous pass diagnosed this exactly
+    // ("the same two won every week") and then re-froze the order on a different constant.
+    //
+    // What was missing is the only non-constant that matters here: whether the item has ALREADY
+    // BEEN ASKED. Never-asked items now outrank asked ones, and among asked ones the
+    // longest-since-asked comes first, so a saturated group ROTATES instead of pinning. Ordering
+    // only — nothing is excluded, and an item he has never been shown can never be starved by one
+    // he has. `reviewedAt`, not `updatedAt`: only a human review stamps it, so FR-070's objection
+    // (handing the order back to the quality gate) does not apply.
     .sort(
       (a, b) =>
         b.item.priority - a.item.priority ||
+        Number(a.askedAt !== null) - Number(b.askedAt !== null) ||
+        (a.askedAt ?? '').localeCompare(b.askedAt ?? '') ||
         a.item.createdAt.localeCompare(b.item.createdAt) ||
         a.item.id.localeCompare(b.item.id),
     )

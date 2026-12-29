@@ -401,3 +401,92 @@ describe('the escalated pool is bounded, and says so honestly', () => {
     expect(packet.items.map((i) => i.id)).toContain(id)
   })
 })
+
+/**
+ * The escalated lane holds TWO kinds, and only one of them had a working answer.
+ *
+ * `escalation.ts` is explicit about the difference and about the remedy for each: a
+ * `gate-exhausted` item only failed to BUILD, so "retry it" resumes it at `approved`; a
+ * `gate-refused` item was declined by a safety gate and its PLAN needs re-judging, so the action is
+ * `repromote` — back to `pending` for triage. `recordWeeklyVerdict` implemented the first and never
+ * called the second, so an approve on a `gate-refused` row fell through to
+ * `TERMINAL_STATUSES.includes('needs-human')` and preserved the status: the identical "approve
+ * printed a success line and retried nothing" defect that the block above says it fixed, surviving
+ * for the other half of the lane.
+ *
+ * This is not a ranking problem and cannot be fixed by one. The lane is capped at `budget`, so a
+ * pool at or under the cap re-renders IN FULL every week no matter how it is sorted. An item with
+ * no exit is asked about forever.
+ */
+describe('a gate-REFUSED escalation must also be answerable', () => {
+  /** The production shape: `agent-loop.ts` tags the kind as it escalates. */
+  function refuse(id: string): void {
+    store.save(mk(id))
+    store.updateStatus(id, 'needs-human', 'qg-fail:no-diff', undefined, {
+      escalation: 'gate-refused',
+    })
+    const s = store.get(id)!
+    expect(s.status).toBe('needs-human')
+    expect(s.escalation).toBe('gate-refused')
+  }
+
+  it('APPROVE on a gate-refused item sends the plan back for re-judging', () => {
+    const id = 'dddddddd-0000-0000-0000-000000000001'
+    refuse(id)
+
+    const rec = recordWeeklyVerdict(store, id, {
+      verdict: 'approve',
+      code: 'sound-reasoning',
+      text: 'the plan is fine — judge it again',
+    })
+    expect(rec.ok).toBe(true)
+    expect(store.get(id)!.status).toBe('pending')
+  })
+
+  it('drains the lane — an approved gate-refused item is not re-presented as escalated', () => {
+    const id = 'dddddddd-0000-0000-0000-000000000002'
+    refuse(id)
+    recordWeeklyVerdict(store, id, {
+      verdict: 'approve',
+      code: 'sound-reasoning',
+      text: 'the plan is fine — judge it again',
+    })
+
+    const { packet } = buildWeeklySession({ store, now: new Date('2026-08-04T12:00:00Z') })
+    expect(packet.selectedEscalated).toBe(0)
+    expect(packet.totalEscalated).toBe(0)
+    expect(packet.items.filter((i) => i.kind === 'escalated')).toHaveLength(0)
+  })
+
+  it('REJECT still closes a gate-refused item', () => {
+    const id = 'dddddddd-0000-0000-0000-000000000003'
+    refuse(id)
+
+    const rec = recordWeeklyVerdict(store, id, {
+      verdict: 'reject',
+      code: 'not-valuable',
+      text: 'close it, the plan is wrong',
+    })
+    expect(rec.ok).toBe(true)
+    expect(store.get(id)!.status).toBe('rejected')
+  })
+
+  it('a gate-EXHAUSTED item is unaffected — it still resumes at approved', () => {
+    const id = 'dddddddd-0000-0000-0000-000000000004'
+    store.save(mk(id))
+    store.updateStatus(id, 'approved', JOHN_APPROVED, undefined, { reviewVerdict: 'approve' })
+    let now = 1_000_000
+    for (let i = 0; i < MAX_ATTEMPTS_BEFORE_FAILED; i++) {
+      store.recordQualityGateFailure(id, 'qg-fail:tests-failed', now)
+      now += 24 * 60 * 60 * 1000
+    }
+    expect(store.get(id)!.escalation).toBe('gate-exhausted')
+
+    recordWeeklyVerdict(store, id, {
+      verdict: 'approve',
+      code: 'cheap-win',
+      text: 'yes, try the build again',
+    })
+    expect(store.get(id)!.status).toBe('approved')
+  })
+})
