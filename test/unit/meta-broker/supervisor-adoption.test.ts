@@ -30,11 +30,15 @@ import {
   applyMetaSchema,
   getProject,
   registerProject,
+  requestOperatorStop,
+  resetProject,
   updateChildState,
+  type ProjectChildState,
 } from '../../../src/meta-broker/registry.js'
 import {
   createMetaSupervisor,
   type MetaSupervisor,
+  type MetaSupervisorConfig,
   type ChildProbeResult,
 } from '../../../src/meta-broker/meta-supervisor.js'
 
@@ -523,4 +527,200 @@ describe('adoption and pruning disagree safely, without looping', () => {
     await sup.tickOnce()
     expect(sup.livePids().get('p1')).toBe(4242)
   }, 30_000)
+})
+
+describe('a cold start orphaned by its supervisor never gets a rival broker', () => {
+  // The row a supervisor leaves when it dies while a child is still booting.
+  // The process may be alive without having bound its port, so a free port does
+  // not mean it is gone, and a live pid does not mean it is still ours.
+  const GRACE_MS = 60_000
+  const SEEN_AT = Date.parse('2026-12-28T16:00:00.000Z')
+  const OTHER_PORT = ANCHOR + 1
+  let nowMs: number
+  let busyPorts: Set<number>
+  let pidStartedAt: number | null
+
+  beforeEach(() => {
+    nowMs = SEEN_AT + 5_000
+    busyPorts = new Set()
+    pidStartedAt = SEEN_AT - 1_000
+  })
+
+  function seedOrphan(over: Partial<ProjectChildState> = {}): void {
+    registerProject(db, { projectId: 'p1', projectRoot: '/repo/a', desiredPort: ANCHOR })
+    updateChildState(db, 'p1', {
+      status: 'starting',
+      boundPort: ANCHOR,
+      childPid: 4242,
+      instanceId: 'iid-survivor',
+      lastSeenAt: new Date(SEEN_AT).toISOString(),
+      ...over,
+    })
+  }
+
+  function successor(over: Partial<MetaSupervisorConfig> = {}): MetaSupervisor {
+    supervisor = createMetaSupervisor({
+      db,
+      brokerEntry: '/fake/dist/cli.js',
+      projectDbDir: '/fake/projects',
+      intervalMs: 3_600_000,
+      now: () => nowMs,
+      childProbe: probe,
+      isPortInUse: async (p) => busyPorts.has(p),
+      processStartTimeOf: () => pidStartedAt,
+      policy: {
+        minFailures: 3,
+        cooldownMs: 0,
+        maxRestartsPerWindow: 3,
+        windowMs: 600_000,
+        startupGraceMs: GRACE_MS,
+      },
+      ...over,
+    })
+    return supervisor
+  }
+
+  async function ticks(sup: MetaSupervisor, count: number): Promise<void> {
+    for (let i = 0; i < count; i++) await sup.tickOnce()
+  }
+
+  async function outlastGrace(sup: MetaSupervisor): Promise<void> {
+    await ticks(sup, 1)
+    nowMs += GRACE_MS + 1
+    await ticks(sup, 3)
+  }
+
+  it.each(['registered', 'failing'] as const)(
+    'refuses to launch over a %s row whose process is alive but has not bound its port',
+    async (status) => {
+      occupant = makeOccupant({ answersHealth: false })
+      seedOrphan({ status })
+      db.prepare('UPDATE projects SET health_failures = 3').run()
+
+      await ticks(successor(), 2)
+
+      expect(spawnedChildren, 'a second broker on one project database').toHaveLength(0)
+      expect(getProject(db, 'p1')).toMatchObject({
+        status: 'failed',
+        childPid: 4242,
+        instanceId: 'iid-survivor',
+      })
+      expect(getProject(db, 'p1')?.lastError).toContain('pid 4242')
+    },
+  )
+
+  it('still refuses after an operator reset, and respawns once the process exits', async () => {
+    occupant = makeOccupant({ answersHealth: false })
+    seedOrphan()
+    const sup = successor()
+    await outlastGrace(sup)
+    expect(getProject(db, 'p1')?.status).toBe('failed')
+
+    expect(resetProject(db, 'p1')).toBe(true)
+    await ticks(sup, 1)
+    expect(spawnedChildren, 'reset must not forget who may still hold the database').toHaveLength(0)
+
+    occupant.alive = false
+    expect(resetProject(db, 'p1')).toBe(true)
+    await ticks(sup, 1)
+    expect(spawnedChildren).toHaveLength(1)
+  })
+
+  it('waits on an occupied port when no pid was recorded for its holder', async () => {
+    busyPorts.add(ANCHOR)
+    seedOrphan({ childPid: null })
+    const sup = successor()
+    await outlastGrace(sup)
+    expect(spawnedChildren).toHaveLength(0)
+    expect(getProject(db, 'p1')?.status).toBe('starting')
+
+    busyPorts.clear()
+    await ticks(sup, 2)
+    expect(spawnedChildren).toHaveLength(1)
+  })
+
+  it('keeps an operator stop that lands while the port is being checked', async () => {
+    seedOrphan()
+    const sup = successor({
+      isPortInUse: async () => {
+        requestOperatorStop(db, 'p1')
+        return false
+      },
+    })
+    await ticks(sup, 1)
+    expect(getProject(db, 'p1')).toMatchObject({ status: 'stopped', stoppedReason: 'operator' })
+  })
+
+  it.each([true, false])(
+    'keeps an operator stop that lands while the probe is in flight (answered: %s)',
+    async (ok) => {
+      seedOrphan({ status: 'running' })
+      const sup = successor({
+        childProbe: async () => {
+          requestOperatorStop(db, 'p1')
+          return { ok, lastRequestAgeMs: null, pid: ok ? 4242 : null }
+        },
+      })
+      await ticks(sup, 1)
+      expect(getProject(db, 'p1')).toMatchObject({ status: 'stopped', stoppedReason: 'operator' })
+    },
+  )
+
+  it.each(['starting', 'registered', 'failed'] as const)(
+    'brings a %s row back when its pid now belongs to a process that started later',
+    async (status) => {
+      occupant = makeOccupant({ answersHealth: false })
+      pidStartedAt = SEEN_AT + 60_000
+      nowMs = SEEN_AT + 600_000
+      seedOrphan({ status })
+
+      await ticks(successor(), 2)
+
+      expect(spawnedChildren).toHaveLength(1)
+      expect(occupant.alive, 'the stranger holding the pid is left alone').toBe(true)
+    },
+  )
+
+  it('falls back to the boot time when the OS cannot date a process', async () => {
+    occupant = makeOccupant({ answersHealth: false })
+    pidStartedAt = null
+    nowMs = Date.now()
+    seedOrphan({ status: 'registered', lastSeenAt: new Date(nowMs).toISOString() })
+    const sup = successor()
+    await ticks(sup, 1)
+    expect(spawnedChildren, 'seen since boot: it may still be ours').toHaveLength(0)
+
+    updateChildState(db, 'p1', {
+      status: 'registered',
+      boundPort: ANCHOR,
+      childPid: 4242,
+      instanceId: 'iid-survivor',
+      lastSeenAt: '2020-01-01T00:00:00.000Z',
+    })
+    await ticks(sup, 1)
+    expect(spawnedChildren, 'last seen before boot: it cannot be').toHaveLength(1)
+  })
+
+  it('restarts a dead child on the port it last held, not the one it was first given', async () => {
+    seedOrphan({ boundPort: OTHER_PORT })
+    await ticks(successor(), 2)
+    expect(spawnedChildren).toHaveLength(1)
+    expect(getProject(db, 'p1')).toMatchObject({ boundPort: OTHER_PORT, desiredPort: ANCHOR })
+  })
+
+  it('adopts a refused child when it finally answers, without waiting out the backoff', async () => {
+    occupant = makeOccupant({ port: OTHER_PORT, answersHealth: false })
+    seedOrphan({ boundPort: OTHER_PORT })
+    const sup = successor()
+    await outlastGrace(sup)
+    expect(getProject(db, 'p1')?.status).toBe('failed')
+
+    occupant.answersHealth = true
+    busyPorts.add(OTHER_PORT)
+    await ticks(sup, 1)
+
+    expect(sup.livePids().get('p1')).toBe(4242)
+    expect(spawnedChildren).toHaveLength(0)
+    expect(getProject(db, 'p1')).toMatchObject({ status: 'running', boundPort: OTHER_PORT })
+  })
 })

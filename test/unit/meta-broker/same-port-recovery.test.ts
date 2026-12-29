@@ -313,14 +313,59 @@ describe('automatic child recovery preserves session-pinned ports (no real proce
 
   it('still suspends a child that really is crash-looping', async () => {
     // The budget must keep working for the case it exists for: every attempt
-    // here genuinely starts a process, so every attempt genuinely costs a slot.
-    const old = await initialChild()
-    let current = old
+    // exits before it can serve health, so every attempt genuinely costs a slot.
+    let current = await initialChild()
     for (let attempt = 0; attempt < 6; attempt++) {
-      await recover(current)
+      current.exitCode = 1
+      current.emit('exit', 1, null)
+      await pumpedTick()
       current = children.at(-1)!
     }
     expect(getProject(db, 'a')?.status).toBe('failed')
+  })
+
+  it('restarts an owned child that stays alive but never binds after startup grace', async () => {
+    supervisor = makeSupervisor({ minFailures: 3, startupGraceMs: 60_000 })
+    await supervisor.tickOnce()
+    const child = children[0]!
+    failedInstance = child.instanceId
+
+    for (let i = 0; i < 3; i++) await supervisor.tickOnce()
+    expect(getProject(db, 'a')?.status).toBe('starting')
+    expect(children).toHaveLength(1)
+
+    vi.setSystemTime(Date.now() + 60_001)
+    await supervisor.tickOnce()
+    expect(getProject(db, 'a')?.status).toBe('failing')
+    await pumpedTick()
+
+    expect(child.signalCode).not.toBeNull()
+    expect(children).toHaveLength(2)
+  })
+
+  it('refuses a failed retry while an unowned advisory pid is still alive', async () => {
+    supervisor = makeSupervisor({ failedRetryBackoffMs: 0 })
+    updateChildState(db, 'a', {
+      status: 'failed',
+      boundPort: null,
+      childPid: 4242,
+      instanceId: 'iid-orphan',
+      lastSeenAt: new Date().toISOString(),
+    })
+    vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === 4242 && signal === 0) return true
+      throw Object.assign(new Error('gone'), { code: 'ESRCH' })
+    })
+
+    await supervisor.tickOnce()
+
+    expect(children).toHaveLength(0)
+    expect(getProject(db, 'a')).toMatchObject({
+      status: 'failed',
+      childPid: 4242,
+      instanceId: 'iid-orphan',
+    })
+    expect(getProject(db, 'a')?.lastError).toContain('pid 4242 may still be')
   })
 
   it('never silently reallocates an occupied anchor on a cold start', async () => {

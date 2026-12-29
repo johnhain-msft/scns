@@ -517,7 +517,7 @@ describe('meta-broker registry — clearing a suspended project', () => {
     lastSeenAt: '2026-10-12T20:06:00.000Z',
   })
 
-  it('clears a failed project back to registered, keeping its pinned port', () => {
+  it('clears a failed project back to registered, keeping its port and any survivor', () => {
     // `registerProject` upserts only operator config and never `status`, so
     // re-registering a suspended project was a no-op and the documented
     // recovery did nothing. This is the supported replacement for the
@@ -530,14 +530,15 @@ describe('meta-broker registry — clearing a suspended project', () => {
     expect(getProject(db, 'p1')).toMatchObject({
       status: 'registered',
       healthFailures: 0,
-      boundPort: null,
-      instanceId: null,
-      childPid: null,
-      // Cleared so it cannot read as a suspension timestamp if the row ever
-      // re-enters 'failed' (the failed-retry backoff measures from it).
-      lastSeenAt: null,
       lastError: null,
       desiredPort: 3507,
+      // A verified stop clears these, so a suspended row that still has them
+      // names a process that may be alive. The supervisor needs all four to
+      // adopt it, or to tell it from a stranger that was given its pid.
+      boundPort: 3507,
+      childPid: 4728,
+      instanceId: 'i-old',
+      lastSeenAt: '2026-10-12T20:06:00.000Z',
     })
   })
 

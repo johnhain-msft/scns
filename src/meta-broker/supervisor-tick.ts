@@ -6,7 +6,8 @@
  *
  *   - spawn   — project is `registered` and has no live child
  *   - probe   — project is `starting` or `running` (HTTP health check;
- *               a successful probe on a `starting` child promotes it to `running`)
+ *               a successful probe on a `starting` child promotes it to `running`),
+ *               or `failed` with a process still on record that may yet recover
  *   - restart — failing child crossed the restart-policy threshold
  *   - suspend — failing child exceeded max-restarts/window (retried after the
  *               failed-retry backoff; `meta reset` retries immediately)
@@ -62,6 +63,8 @@ export interface TickPolicy {
   readonly cooldownMs: number
   readonly maxRestartsPerWindow: number
   readonly windowMs: number
+  /** How long a live starting child may miss health before it is considered hung. */
+  readonly startupGraceMs?: number
   /**
    * How long a suspended (`failed`) child waits before the supervisor tries to
    * spawn it again. See `planForProject`. Optional so existing policy literals
@@ -123,8 +126,10 @@ export const DEFAULT_REAP_COOLDOWN_MS = 600_000
 
 /**
  * When a suspended child last had its state written — which, for a `failed`
- * row, is the moment `suspendChild` suspended it. Nothing probes or restarts a
- * `failed` project, so no later write can move this forward.
+ * row, is the moment `suspendChild` suspended it. A missed probe of a `failed`
+ * project writes nothing, so it cannot move this forward. A row suspended over a
+ * process nobody holds keeps the older time that process was last known to be
+ * ours; its retries are paced by the in-memory attempt stamp instead.
  *
  * Returns null when it cannot be read: a row with no `last_seen_at` was put
  * into `failed` by something other than the supervisor (an operator, a
@@ -157,6 +162,8 @@ export interface PlanTickInput {
    * stop — see {@link DEFAULT_REAP_COOLDOWN_MS}.
    */
   readonly lastReapAttemptByProject?: ReadonlyMap<string, number>
+  /** When a `failed` row's surviving process was last probed. Paces those probes. */
+  readonly lastSurvivorProbeByProject?: ReadonlyMap<string, number>
 }
 
 /**
@@ -309,8 +316,24 @@ function planForProject(proj: ProjectRow, input: PlanTickInput): TickAction | nu
         lastAttempt ?? Number.NEGATIVE_INFINITY,
       )
       const backoffMs = input.policy.failedRetryBackoffMs ?? DEFAULT_FAILED_RETRY_BACKOFF_MS
-      if (Number.isFinite(since) && input.nowMs - since < backoffMs) return null
-      return { kind: 'spawn', projectId: proj.projectId, projectRoot: proj.projectRoot }
+      if (!Number.isFinite(since) || input.nowMs - since >= backoffMs) {
+        return { kind: 'spawn', projectId: proj.projectId, projectRoot: proj.projectRoot }
+      }
+      // Nothing is STARTED inside the backoff. But a row that still names a
+      // process (its stop was never verified) may be describing one that is only
+      // slow, and the live-pid guard would refuse every retry while it ran — so
+      // keep asking whether it has come good. A crash loop has no identity left
+      // on its row and is never asked. Paced, because a wedged process costs the
+      // serial tick a full probe timeout each time.
+      if (proj.boundPort === null || proj.instanceId === null) return null
+      const lastProbe = input.lastSurvivorProbeByProject?.get(proj.projectId)
+      if (lastProbe !== undefined && input.nowMs - lastProbe < input.policy.cooldownMs) return null
+      return {
+        kind: 'probe',
+        projectId: proj.projectId,
+        boundPort: proj.boundPort,
+        instanceId: proj.instanceId,
+      }
     }
 
     case 'stopped': {
