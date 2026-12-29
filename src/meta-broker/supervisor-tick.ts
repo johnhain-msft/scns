@@ -62,6 +62,8 @@ export interface TickPolicy {
   readonly cooldownMs: number
   readonly maxRestartsPerWindow: number
   readonly windowMs: number
+  /** How long a live starting child may miss health before it is considered hung. */
+  readonly startupGraceMs?: number
   /**
    * How long a suspended (`failed`) child waits before the supervisor tries to
    * spawn it again. See `planForProject`. Optional so existing policy literals

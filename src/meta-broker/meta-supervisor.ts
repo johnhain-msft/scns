@@ -32,6 +32,7 @@ import { logger } from '../shared/logger.js'
 import { readLastExitLine } from '../shared/exit-line.js'
 import { isPortInUse } from '../shared/ports.js'
 export { isPortInUse } from '../shared/ports.js'
+import { DEFAULT_WATCHDOG_STARTUP_GRACE_MS } from '../broker/services/external-watchdog.js'
 import {
   buildStopCommand,
   createPlatformRestarter,
@@ -375,6 +376,8 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
    * supervisor cannot reach, or one too old to report it, keeps running.
    */
   const lastRequestAgeMs = new Map<string, number>()
+  /** First spawn/observation of a starting child; failed probes must not move it. */
+  const startingSince = new Map<string, number>()
   /**
    * PIDs we are deliberately stopping, keyed by pid and NOT by projectId.
    *
@@ -498,6 +501,7 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
     live.set(projectId, { proc: null, pid, port, instanceId })
     lastReapAttempt.delete(projectId)
     prunedAdoptions.delete(projectId)
+    startingSince.delete(projectId)
     try {
       resetHealthFailures(cfg.db, projectId)
       updateChildState(cfg.db, projectId, {
@@ -532,6 +536,7 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
         )
         live.delete(projectId)
         lastRequestAgeMs.delete(projectId)
+        startingSince.delete(projectId)
         // Remember WHICH pid went, so a port that keeps answering cannot make
         // us re-adopt the same dead pid on every tick. See `adoptChild`.
         prunedAdoptions.set(projectId, child.pid)
@@ -703,6 +708,19 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
       }
       throw new Error(detail)
     }
+    if (
+      project?.status === 'failed' &&
+      project.childPid !== null &&
+      !live.has(projectId) &&
+      isPidAlive(project.childPid)
+    ) {
+      const detail =
+        `advisory pid ${project.childPid} is still alive without a verified child handle; ` +
+        'refusing to spawn a second broker'
+      log.warn({ projectId, pid: project.childPid, port: anchored }, 'meta-supervisor: ' + detail)
+      recordHealthFailure(cfg.db, projectId, detail)
+      throw new Error(detail)
+    }
     const port = anchored ?? (await pickPort(projectId))
     const instanceId = randomUUID()
     const proc = launchChild(projectId, projectRoot, port, instanceId)
@@ -716,6 +734,7 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
     instanceId: string,
   ): void {
     live.set(projectId, { proc, pid: proc.pid ?? -1, port, instanceId })
+    startingSince.set(projectId, now())
     proc.on('exit', (code, signal) => {
       // Keyed by THIS process's pid, so a stale sibling's exit cannot consume
       // the intent that belonged to a different process.
@@ -731,6 +750,7 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
       // exit must not then clear green's registry row.
       if (live.get(projectId)?.pid !== proc.pid) return
       live.delete(projectId)
+      startingSince.delete(projectId)
       if (deliberate) return
       // An explicit `stopped` row is operator intent the registry already
       // holds (`requestOperatorStop`, or a hand edit followed by a kill).
@@ -885,6 +905,7 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
     try {
       const result = await probe(port, instanceId)
       if (result.ok) {
+        startingSince.delete(projectId)
         // The orphan path. A successful probe has just PROVED that a process
         // on this port carries this project's instance id; if we hold no
         // handle for it, it survived a previous supervisor and is ours to
@@ -913,28 +934,77 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
           lastSeenAt: new Date().toISOString(),
         })
       } else {
-        recordHealthFailure(cfg.db, projectId, 'probe returned non-OK / identity mismatch')
         // #48 — routing tolerance must match the restart policy's tolerance.
         // The restart policy treats < minFailures consecutive failures as a
         // transient blip (restart-policy.ts), but flipping `status` here on the
         // FIRST failure made /api/meta/resolve refuse the child immediately,
         // and a session starting in that window latches global:fallback for
-        // its entire life. A starting child may not have bound HTTP yet, so
-        // keep probing it regardless of the threshold; its exit handler still
-        // marks a dead child failing. Running children use the threshold.
+        // its entire life. A starting child may not have bound HTTP yet; keep
+        // probing it through startup grace, but recover dead orphans and bound
+        // hung children instead of leaving a persisted row starting forever.
         const proj = getProject(cfg.db, projectId)
         if (proj) {
           let status = proj.status
-          if (status !== 'starting' && proj.healthFailures >= policy.minFailures) {
+          let boundPort: number | null = port
+          let childPid = live.get(projectId)?.pid ?? null
+          let runtimeInstanceId: string | null = instanceId
+          let error = 'probe returned non-OK / identity mismatch'
+          if (status === 'starting') {
+            const owned = live.get(projectId)
+            const verifiedOwner = owned?.instanceId === instanceId ? owned : undefined
+            const pid = verifiedOwner?.pid ?? proj.childPid
+            childPid = pid
+            const pidAlive =
+              verifiedOwner !== undefined
+                ? !childHasExited(verifiedOwner)
+                : pid !== null && isPidAlive(pid)
+            const since = startingSince.get(projectId) ?? now()
+            startingSince.set(projectId, since)
+            if (pid !== null && !pidAlive && !(await portInUse(port))) {
+              error = `starting child pid ${pid} is gone and port ${port} is free`
+              status = 'failing'
+              boundPort = null
+              childPid = null
+              runtimeInstanceId = null
+              startingSince.delete(projectId)
+              persistDesiredPort(cfg.db, projectId, port)
+              log.warn({ projectId, pid, port }, 'meta-supervisor: ' + error)
+            } else if (
+              now() - since >= (policy.startupGraceMs ?? DEFAULT_WATCHDOG_STARTUP_GRACE_MS) &&
+              proj.healthFailures + 1 >= policy.minFailures
+            ) {
+              if (verifiedOwner !== undefined && pidAlive) {
+                error = `starting child pid ${pid} did not bind within startup grace`
+                status = 'failing'
+                log.warn({ projectId, pid, port }, 'meta-supervisor: ' + error)
+              } else if (pid !== null && pidAlive) {
+                error = `unverified pid ${pid} is still alive after startup grace; refusing a duplicate`
+                status = 'failed'
+                log.warn({ projectId, pid, port }, 'meta-supervisor: ' + error)
+              } else if (pid !== null) {
+                error = `starting child pid ${pid} is gone but port ${port} is still occupied`
+                status = 'failed'
+                log.warn({ projectId, pid, port }, 'meta-supervisor: ' + error)
+              } else if (pid === null) {
+                error = `starting child has no pid after startup grace; retrying its port`
+                status = 'failing'
+                log.warn({ projectId, port }, 'meta-supervisor: ' + error)
+              }
+              if (status !== 'starting') startingSince.delete(projectId)
+            }
+          } else if (proj.healthFailures + 1 >= policy.minFailures) {
             status = 'failing'
           }
+          recordHealthFailure(cfg.db, projectId, error)
           updateChildState(cfg.db, projectId, {
             status,
-            boundPort: port,
-            childPid: live.get(projectId)?.pid ?? null,
-            instanceId,
-            lastSeenAt: new Date().toISOString(),
+            boundPort,
+            childPid,
+            instanceId: runtimeInstanceId,
+            lastSeenAt: new Date(now()).toISOString(),
           })
+        } else {
+          recordHealthFailure(cfg.db, projectId, 'probe returned non-OK / identity mismatch')
         }
       }
     } catch (err) {
@@ -1350,6 +1420,7 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
           // last reading must not reap it on the next tick.
           lastRequestAgeMs.delete(projectId)
           lastReapAttempt.delete(projectId)
+          startingSince.delete(projectId)
           greenProc.on('exit', (code, signal) => {
             // Same pid-keyed guard as the primary handler. The swap itself
             // never marks green (blue's stop is covered by the pid check

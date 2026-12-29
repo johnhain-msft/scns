@@ -108,11 +108,15 @@ a Windows Defender Firewall prompt.
 ### Per-repository child brokers
 
 Registering a repository (`meta-broker register <path>`) tells the meta-broker
-supervisor — a loop inside the global broker — to start a dedicated child broker for it
+supervisor to start a dedicated child broker for it
 on a port from the `3500`–`3599` pool, with its own database. When a Copilot session
 starts, the extension asks the global broker "which broker owns this directory?" and talks
 to the child from then on. That is the isolation boundary. Two repos cannot see each
 other's memory, because they are different databases behind different ports.
+
+Idle children wake on demand. Failed health probes are tolerated during startup grace; a
+dead child is recovered when its port is free, while a live PID the supervisor cannot
+verify is never duplicated.
 
 **The route is resolved once, at session start.** The extension caches it for the life of
 the session (it will re-resolve once if a request later fails, in case a child moved

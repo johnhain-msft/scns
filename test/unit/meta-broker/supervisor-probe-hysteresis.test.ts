@@ -16,7 +16,7 @@
  * `minFailures` consecutive failures, and restart/suspend bookkeeping is
  * unchanged because every failure is still recorded.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -46,11 +46,13 @@ describe('meta-supervisor probe hysteresis (#48)', () => {
   let tempDir: string
   let probeResults: boolean[]
   let supervisor: MetaSupervisor
+  let nowMs: number
 
   beforeEach(() => {
     db = new Database(':memory:')
     applyMetaSchema(db)
     tempDir = mkdtempSync(join(tmpdir(), 'scns-hysteresis-'))
+    nowMs = Date.now()
     registerProject(db, { projectId: PROJECT_ID, projectRoot: '/abs/proj-hysteresis' })
     updateChildState(db, PROJECT_ID, {
       status: 'running',
@@ -65,6 +67,8 @@ describe('meta-supervisor probe hysteresis (#48)', () => {
       brokerEntry: 'dist/cli.js',
       projectDbDir: tempDir,
       policy: POLICY,
+      now: () => nowMs,
+      isPortInUse: async () => false,
       httpProbe: async () => {
         const next = probeResults.shift()
         return next ?? false
@@ -76,6 +80,7 @@ describe('meta-supervisor probe hysteresis (#48)', () => {
     await supervisor.stop()
     db.close()
     rmSync(tempDir, { recursive: true, force: true })
+    vi.restoreAllMocks()
   })
 
   it('one failed probe records the failure but leaves the child routable (status stays running)', async () => {
@@ -118,7 +123,7 @@ describe('meta-supervisor probe hysteresis (#48)', () => {
     updateChildState(db, PROJECT_ID, {
       status: 'starting',
       boundPort: 3999,
-      childPid: 111,
+      childPid: null,
       instanceId: 'iid-a',
       lastSeenAt: new Date().toISOString(),
     })
@@ -134,7 +139,7 @@ describe('meta-supervisor probe hysteresis (#48)', () => {
     updateChildState(db, PROJECT_ID, {
       status: 'starting',
       boundPort: 3999,
-      childPid: 111,
+      childPid: null,
       instanceId: 'iid-a',
       lastSeenAt: new Date().toISOString(),
     })
@@ -162,5 +167,108 @@ describe('meta-supervisor probe hysteresis (#48)', () => {
     const proj = getProject(db, PROJECT_ID)!
     expect(proj.status).toBe('running')
     expect(proj.healthFailures).toBe(0)
+  })
+
+  it('recovers a persisted starting orphan when its pid is gone and its port is free', async () => {
+    updateChildState(db, PROJECT_ID, {
+      status: 'starting',
+      boundPort: 3999,
+      childPid: 4242,
+      instanceId: 'iid-orphan',
+      lastSeenAt: new Date(nowMs).toISOString(),
+    })
+    vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === 4242 && signal === 0) {
+        throw Object.assign(new Error('gone'), { code: 'ESRCH' })
+      }
+      return true
+    })
+    probeResults.push(false)
+
+    await supervisor.tickOnce()
+
+    const proj = getProject(db, PROJECT_ID)!
+    expect(proj.status).toBe('failing')
+    expect(proj.boundPort).toBeNull()
+    expect(proj.childPid).toBeNull()
+    expect(proj.instanceId).toBeNull()
+    expect(proj.lastError).toContain('pid 4242')
+    expect(
+      planTick(db, {
+        nowMs,
+        policy: POLICY,
+        restartHistoryByProject: new Map(),
+        lastRestartByProject: new Map(),
+      }).actions.map((action) => action.kind),
+    ).toEqual(['restart'])
+  })
+
+  it('bounds an unowned live starting child without restarting a pid it cannot verify', async () => {
+    updateChildState(db, PROJECT_ID, {
+      status: 'starting',
+      boundPort: 3999,
+      childPid: 4242,
+      instanceId: 'iid-orphan',
+      lastSeenAt: new Date(nowMs).toISOString(),
+    })
+    vi.spyOn(process, 'kill').mockReturnValue(true)
+
+    for (let i = 0; i < POLICY.minFailures; i++) {
+      probeResults.push(false)
+      await supervisor.tickOnce()
+    }
+    expect(getProject(db, PROJECT_ID)?.status).toBe('starting')
+
+    nowMs += 60_001
+    probeResults.push(false)
+    await supervisor.tickOnce()
+
+    const proj = getProject(db, PROJECT_ID)!
+    expect(proj.status).toBe('failed')
+    expect(proj.childPid).toBe(4242)
+    expect(proj.instanceId).toBe('iid-orphan')
+    expect(proj.lastError).toContain('unverified pid 4242')
+  })
+
+  it('does not clear an orphan while its port is still occupied', async () => {
+    updateChildState(db, PROJECT_ID, {
+      status: 'starting',
+      boundPort: 3999,
+      childPid: 4242,
+      instanceId: 'iid-orphan',
+      lastSeenAt: new Date(nowMs).toISOString(),
+    })
+    vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('gone'), { code: 'ESRCH' })
+    })
+    supervisor = createMetaSupervisor({
+      db,
+      brokerEntry: 'dist/cli.js',
+      projectDbDir: tempDir,
+      policy: POLICY,
+      now: () => nowMs,
+      isPortInUse: async () => true,
+      httpProbe: async () => false,
+    })
+
+    await supervisor.tickOnce()
+    expect(getProject(db, PROJECT_ID)).toMatchObject({
+      status: 'starting',
+      boundPort: 3999,
+      childPid: 4242,
+      instanceId: 'iid-orphan',
+    })
+
+    nowMs += 60_001
+    await supervisor.tickOnce()
+    await supervisor.tickOnce()
+    await supervisor.tickOnce()
+    expect(getProject(db, PROJECT_ID)).toMatchObject({
+      status: 'failed',
+      boundPort: 3999,
+      childPid: 4242,
+      instanceId: 'iid-orphan',
+    })
+    expect(getProject(db, PROJECT_ID)?.lastError).toContain('port 3999 is still occupied')
   })
 })
