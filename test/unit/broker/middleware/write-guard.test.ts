@@ -79,7 +79,7 @@ describe('write-guard middleware', () => {
     db = openDatabase(':memory:')
     const eventLog = createEventLog(db)
     broker = createBrokerServer(db, eventLog, undefined, undefined, {
-      ...(projectRoot ? { projectRoot, projectId: 'fabrikam-ee9a1386' } : {}),
+      ...(projectRoot ? { projectRoot, projectId: 'fabrikam-1a2b3c4d' } : {}),
       metaRegistryDbPath: NO_REGISTRY,
       dashboardReadinessTimeoutMs: 0,
     })

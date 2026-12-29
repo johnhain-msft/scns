@@ -2,7 +2,7 @@
  * Concurrent daily-log append — regression for the duplicate-broker data race.
  *
  * Observed live (2026-09-14): the meta-supervisor had THREE live child brokers
- * for a single project (`fabrikam-844e15e6` on ports 3502/3503/3507), each running
+ * for a single project (on ports 3502/3503/3507), each running
  * its own file-changes observer, all appending to the SAME daily log file.
  *
  * `vault.append()` is a read-modify-write — `readFileSync` → concat →
