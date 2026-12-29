@@ -45,7 +45,7 @@
  * patching retry options in here.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -64,20 +64,23 @@ interface RunResult {
   readonly output: string
 }
 
-/** Run a command in `cwd`, capturing combined output; never throws. */
-function run(cwd: string, file: string, args: string[], env?: Record<string, string>): RunResult {
-  // Strip the escape hatch from the inherited env so a developer's shell
-  // can never silently flip a "rejected" test green.
-  const cleanEnv: Record<string, string | undefined> = {
+// Strip the escape hatch from the inherited env so a developer's shell
+// can never silently flip a "rejected" test green.
+function hookEnv(env?: Record<string, string>): NodeJS.ProcessEnv {
+  return {
     ...process.env,
     SCNS_ALLOW_MAIN_PUSH: undefined,
     SCNS_ALLOW_LEAK: undefined,
     SCNS_LEAK_PATTERNS_FILE: NO_PATTERNS_FILE,
     ...env,
   }
+}
+
+/** Run a command in `cwd`, capturing combined output; never throws. */
+function run(cwd: string, file: string, args: string[], env?: Record<string, string>): RunResult {
   const res = spawnSync(file, args, {
     cwd,
-    env: cleanEnv as NodeJS.ProcessEnv,
+    env: hookEnv(env),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -86,6 +89,21 @@ function run(cwd: string, file: string, args: string[], env?: Record<string, str
 
 function git(cwd: string, args: string[], env?: Record<string, string>): RunResult {
   return run(cwd, 'git', args, env)
+}
+
+/**
+ * Run git with its output closed, as `git commit 2>&1 | head -1` leaves it once
+ * `head` is done. Spawned directly: on Windows `bash` may be WSL, whose Linux
+ * git does not have the bug this is here to catch.
+ */
+function gitUnread(cwd: string, args: string[]): Promise<number | null> {
+  return new Promise((done, fail) => {
+    const child = spawn('git', args, { cwd, env: hookEnv(), stdio: ['ignore', 'pipe', 'pipe'] })
+    child.on('error', fail)
+    child.on('exit', done)
+    child.stdout.destroy()
+    child.stderr.destroy()
+  })
 }
 
 /**
@@ -190,6 +208,16 @@ describe('scripts/git-hooks (M1 — no direct-to-main)', { timeout: 90_000 }, ()
     expect(push.output).toContain('REJECTED: direct push to main')
   })
 
+  it('rejects pushing main even when nobody reads the output', async () => {
+    git(clone, ['checkout', '-b', 'feat/unread-push'])
+    stageChange('unread-push.txt')
+    expect(git(clone, ['commit', '-m', 'feat: unread push']).ok).toBe(true)
+    const before = git(clone, ['ls-remote', 'origin', 'refs/heads/main']).output
+    expect(before).toContain('refs/heads/main')
+    expect(await gitUnread(clone, ['push', 'origin', 'HEAD:main'])).not.toBe(0)
+    expect(git(clone, ['ls-remote', 'origin', 'refs/heads/main']).output).toBe(before)
+  })
+
   it('escape hatch SCNS_ALLOW_MAIN_PUSH=1 allows and logs loudly', () => {
     stageChange('override.txt')
     const commit = git(clone, ['commit', '-m', 'override'], { SCNS_ALLOW_MAIN_PUSH: '1' })
@@ -262,6 +290,16 @@ describe('scripts/git-hooks (M1 — no direct-to-main)', { timeout: 90_000 }, ()
       })
       expect(commit.ok).toBe(false)
       expect(commit.output).toContain('private leak-pattern list')
+    })
+
+    it('rejects a leak even when nobody reads the output', async () => {
+      git(clone, ['checkout', '-b', 'feat/unread-commit'])
+      writeFileSync(join(clone, 'stray.db'), 'binary-ish\n', 'utf8')
+      git(clone, ['add', '-A'])
+      const before = git(clone, ['rev-parse', '--verify', 'HEAD'])
+      expect(before.ok).toBe(true)
+      expect(await gitUnread(clone, ['commit', '-m', 'feat: stray db'])).not.toBe(0)
+      expect(git(clone, ['rev-parse', '--verify', 'HEAD']).output).toBe(before.output)
     })
 
     it('escape hatch SCNS_ALLOW_LEAK=1 allows and logs loudly', () => {

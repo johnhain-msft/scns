@@ -17,6 +17,10 @@
 # Note: `git merge`/`git pull` on main do not run pre-commit, so keeping a
 # local main in sync with origin is unaffected.
 
+# A closed output (`git commit 2>&1 | head -1`) must not decide the verdict: Git
+# for Windows reads a hook killed by SIGPIPE as a pass. Ignored, `exit 1` runs.
+trap '' PIPE
+
 # --- M1 anti-drift -----------------------------------------------------------
 
 branch=$(git symbolic-ref --quiet --short HEAD || echo "")
