@@ -69,6 +69,7 @@ describe('meta-supervisor probe hysteresis (#48)', () => {
       policy: POLICY,
       now: () => nowMs,
       isPortInUse: async () => false,
+      processStartTimeOf: () => null,
       httpProbe: async () => {
         const next = probeResults.shift()
         return next ?? false
@@ -189,7 +190,7 @@ describe('meta-supervisor probe hysteresis (#48)', () => {
 
     const proj = getProject(db, PROJECT_ID)!
     expect(proj.status).toBe('failing')
-    expect(proj.boundPort).toBeNull()
+    expect(proj.boundPort, 'where the restart will put it back').toBe(3999)
     expect(proj.childPid).toBeNull()
     expect(proj.instanceId).toBeNull()
     expect(proj.lastError).toContain('pid 4242')
@@ -227,7 +228,7 @@ describe('meta-supervisor probe hysteresis (#48)', () => {
     expect(proj.status).toBe('failed')
     expect(proj.childPid).toBe(4242)
     expect(proj.instanceId).toBe('iid-orphan')
-    expect(proj.lastError).toContain('unverified pid 4242')
+    expect(proj.lastError).toContain('pid 4242 may still be')
   })
 
   it('does not clear an orphan while its port is still occupied', async () => {

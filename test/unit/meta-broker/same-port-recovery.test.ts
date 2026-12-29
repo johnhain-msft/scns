@@ -350,7 +350,7 @@ describe('automatic child recovery preserves session-pinned ports (no real proce
       boundPort: null,
       childPid: 4242,
       instanceId: 'iid-orphan',
-      lastSeenAt: '2020-01-01T00:00:00.000Z',
+      lastSeenAt: new Date().toISOString(),
     })
     vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
       if (pid === 4242 && signal === 0) return true
@@ -365,7 +365,7 @@ describe('automatic child recovery preserves session-pinned ports (no real proce
       childPid: 4242,
       instanceId: 'iid-orphan',
     })
-    expect(getProject(db, 'a')?.lastError).toContain('advisory pid 4242')
+    expect(getProject(db, 'a')?.lastError).toContain('pid 4242 may still be')
   })
 
   it('never silently reallocates an occupied anchor on a cold start', async () => {

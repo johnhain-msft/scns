@@ -502,10 +502,12 @@ export function removeProject(db: Database.Database, projectId: string): boolean
  * operation.
  *
  * `desired_port` is preserved on purpose: the project keeps the address its
- * sessions have pinned. Runtime identity (`bound_port`, `instance_id`,
- * `child_pid`, `last_seen_at`) is cleared because none of it describes a live
- * process any more — `last_seen_at` in particular would otherwise read as a
- * suspension timestamp if the reset row ever re-enters `failed`.
+ * sessions have pinned. So is any runtime identity (`bound_port`,
+ * `instance_id`, `child_pid`, `last_seen_at`). A verified stop has already
+ * cleared it, so a suspended row only still carries one when its process may be
+ * alive — and the supervisor needs it to adopt that process, or to refuse to
+ * start a second broker beside it. Clearing it here made a reset the one way to
+ * put two brokers on one project's database.
  *
  * Restricted to `failed`/`stopped` — the statuses a project cannot leave on its
  * own. Resetting a `running` or `failing` row would drop the identity of a
@@ -522,10 +524,6 @@ export function resetProject(db: Database.Database, projectId: string): boolean 
         `UPDATE projects SET
            status = 'registered',
            health_failures = 0,
-           bound_port = NULL,
-           instance_id = NULL,
-           child_pid = NULL,
-           last_seen_at = NULL,
            last_error = NULL,
            stopped_reason = NULL,
            updated_at = datetime('now')

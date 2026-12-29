@@ -257,6 +257,46 @@ describe('planTick', () => {
     ])
   })
 
+  it('keeps asking a suspended survivor whether it recovered, but starts nothing', () => {
+    const suspendedAt = 1_000_000
+    const plan = (nowMs: number, lastProbe?: number) =>
+      planTick(db, {
+        nowMs,
+        policy: { ...POLICY, failedRetryBackoffMs: 300_000 },
+        restartHistoryByProject: new Map(),
+        lastRestartByProject: new Map(),
+        ...(lastProbe === undefined
+          ? {}
+          : { lastSurvivorProbeByProject: new Map([['survivor', lastProbe]]) }),
+      }).actions
+    registerProject(db, { projectId: 'survivor', projectRoot: '/repo/a' })
+    updateChildState(db, 'survivor', {
+      status: 'failed',
+      boundPort: 3501,
+      childPid: 4242,
+      instanceId: 'i1',
+      lastSeenAt: new Date(suspendedAt).toISOString(),
+    })
+    // A crash loop was stopped for certain, so its row names nobody to ask.
+    registerProject(db, { projectId: 'crash-loop', projectRoot: '/repo/b' })
+    updateChildState(db, 'crash-loop', {
+      status: 'failed',
+      boundPort: null,
+      childPid: null,
+      instanceId: null,
+      lastSeenAt: new Date(suspendedAt).toISOString(),
+    })
+
+    const probe = { kind: 'probe', projectId: 'survivor', boundPort: 3501, instanceId: 'i1' }
+    expect(plan(suspendedAt + 5_000)).toEqual([probe])
+    // A wedged process costs a full probe timeout, so it is asked at the
+    // restart cooldown's pace rather than every tick.
+    expect(plan(suspendedAt + 10_000, suspendedAt + 5_000)).toEqual([])
+    expect(plan(suspendedAt + 35_000, suspendedAt + 5_000)).toEqual([probe])
+
+    expect(plan(suspendedAt + 300_001).map((action) => action.kind)).toEqual(['spawn', 'spawn'])
+  })
+
   it('retries a suspended project immediately when no suspension time is readable', () => {
     // An operator (or an older row) can leave `failed` with no parsable
     // `last_seen_at`. There is no backoff to measure, and the only intent that

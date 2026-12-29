@@ -25,6 +25,7 @@ import type { ChildProcess } from 'node:child_process'
 import { spawn as spawnProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { closeSync, mkdirSync, openSync } from 'node:fs'
+import { uptime } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type Database from 'better-sqlite3'
@@ -32,6 +33,7 @@ import { logger } from '../shared/logger.js'
 import { readLastExitLine } from '../shared/exit-line.js'
 import { isPortInUse } from '../shared/ports.js'
 export { isPortInUse } from '../shared/ports.js'
+import { isRecycledPid, processStartTimeMs } from '../broker/services/broker-pidfile.js'
 import { DEFAULT_WATCHDOG_STARTUP_GRACE_MS } from '../broker/services/external-watchdog.js'
 import {
   buildStopCommand,
@@ -51,6 +53,7 @@ import {
   stickyDesiredPort,
   updateChildState,
   type ProjectChildState,
+  type ProjectRow,
 } from './registry.js'
 import { allocatePort } from './port-allocator.js'
 import { swapChildBroker, type ChildSwapConfig, type ChildSwapResult } from './child-blue-green.js'
@@ -105,6 +108,12 @@ export interface MetaSupervisorConfig {
    * the verified stop — so a test cannot have them disagree.
    */
   readonly isPortInUse?: (port: number) => Promise<boolean>
+  /**
+   * When a pid's process started (epoch ms), or null when the OS cannot say
+   * (testing). The real lookup costs a PowerShell launch on win32, so it is
+   * asked before a decision and never on every probe.
+   */
+  readonly processStartTimeOf?: (pid: number) => number | null
 }
 
 /** What one identity-checked health probe learned about a child. */
@@ -174,6 +183,8 @@ const PORT_RELEASE_GRACE_MS = 5_000
 const STOP_POLL_MS = 100
 /** Hard bound on the synchronous last-resort force stop. */
 const FORCE_STOP_TIMEOUT_MS = 10_000
+/** `last_error` for a probe that missed without saying anything more. */
+const PROBE_MISS = 'probe returned non-OK / identity mismatch'
 
 export interface ChildSpawnSpecInput {
   readonly brokerEntry: string
@@ -366,6 +377,7 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
       runRestartCommand(buildStopCommand(process.platform, pid), {
         timeoutMs: FORCE_STOP_TIMEOUT_MS,
       }))
+  const startTimeOf = cfg.processStartTimeOf ?? processStartTimeMs
   const live = new Map<string, LiveChild>()
   const restartHistory = new Map<string, number[]>()
   const lastRestart = new Map<string, number>()
@@ -378,6 +390,8 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
   const lastRequestAgeMs = new Map<string, number>()
   /** First spawn/observation of a starting child; failed probes must not move it. */
   const startingSince = new Map<string, number>()
+  /** When a suspended row's surviving process was last probed — see `planTick`. */
+  const lastSurvivorProbe = new Map<string, number>()
   /**
    * PIDs we are deliberately stopping, keyed by pid and NOT by projectId.
    *
@@ -445,6 +459,91 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
   function childHasExited(child: LiveChild): boolean {
     if (child.proc) return child.proc.exitCode !== null || child.proc.signalCode !== null
     return !isPidAlive(child.pid)
+  }
+
+  /**
+   * Earliest moment `pid`'s process can have started. Where the OS reports no
+   * start time, the boot still bounds it: nothing running predates it.
+   */
+  function startedNoEarlierThan(pid: number): number {
+    return startTimeOf(pid) ?? Date.now() - uptime() * 1000
+  }
+
+  /**
+   * The row's pid, when the broker it named may still be running with nobody
+   * holding it. Launching anything while this is non-null risks two brokers on
+   * one project's database.
+   *
+   * A live pid is not enough to say so: it outlives the supervisor that recorded
+   * it, and the OS hands the number on. `last_seen_at` is the last moment the pid
+   * was KNOWN to be this project's child, so a process that started later is a
+   * stranger. Being able to prove that is what stops this guard from keeping a
+   * project down for as long as some unrelated process happens to run.
+   */
+  function survivorOf(row: ProjectRow): number | null {
+    const pid = row.childPid
+    if (pid === null || live.has(row.projectId) || !isPidAlive(pid)) return null
+    const lastKnownMs = Date.parse(row.lastSeenAt ?? '')
+    const record = {
+      pid,
+      port: row.boundPort ?? 0,
+      startedAt: Number.isNaN(lastKnownMs) ? 0 : lastKnownMs,
+      execPath: '',
+    }
+    return isRecycledPid(record, startedNoEarlierThan) ? null : pid
+  }
+
+  /**
+   * Apply writes only if the row is still the one they were decided from.
+   *
+   * The CLI and dashboard write operator intent to this registry from other
+   * processes, so a row read before an `await` may be out of date after it. The
+   * IMMEDIATE transaction makes the re-read and the writes indivisible.
+   */
+  function ifUnchanged(seen: ProjectRow, write: () => void): void {
+    cfg.db
+      .transaction(() => {
+        const row = getProject(cfg.db, seen.projectId)
+        if (row?.status === seen.status && row.instanceId === seen.instanceId) return write()
+        log.debug(
+          { projectId: seen.projectId, from: seen.status, to: row?.status ?? null },
+          'meta-supervisor: row changed while it was being judged — leaving it to the next tick',
+        )
+      })
+      .immediate()
+  }
+
+  /**
+   * Suspend a project whose previous broker cannot be shown to be gone.
+   *
+   * Nothing is started and nothing is forgotten: the identity stays, so the
+   * planner keeps asking whether that process has come good and every retry asks
+   * again whether it has exited. `last_seen_at` is deliberately not moved — the
+   * pid has not been seen to be ours since, and saying so would vouch for a
+   * stranger that later takes the number.
+   */
+  function suspendUnproven(row: ProjectRow, detail: string): void {
+    const { projectId, boundPort, childPid, instanceId, lastSeenAt } = row
+    log.warn({ projectId, pid: childPid, port: boundPort }, `meta-supervisor: ${detail}`)
+    lastRestart.set(projectId, now())
+    ifUnchanged(row, () => {
+      startingSince.delete(projectId)
+      recordHealthFailure(cfg.db, projectId, detail)
+      updateChildState(cfg.db, projectId, {
+        status: 'failed',
+        boundPort,
+        childPid,
+        instanceId,
+        lastSeenAt,
+      })
+    })
+  }
+
+  function rivalRefusal(pid: number): string {
+    return (
+      `pid ${pid} may still be this project's broker and has not answered; ` +
+      'refusing to start a second one while it runs'
+    )
   }
 
   /**
@@ -708,18 +807,10 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
       }
       throw new Error(detail)
     }
-    if (
-      project?.status === 'failed' &&
-      project.childPid !== null &&
-      !live.has(projectId) &&
-      isPidAlive(project.childPid)
-    ) {
-      const detail =
-        `advisory pid ${project.childPid} is still alive without a verified child handle; ` +
-        'refusing to spawn a second broker'
-      log.warn({ projectId, pid: project.childPid, port: anchored }, 'meta-supervisor: ' + detail)
-      recordHealthFailure(cfg.db, projectId, detail)
-      throw new Error(detail)
+    const survivor = project === null ? null : survivorOf(project)
+    if (project !== null && survivor !== null) {
+      suspendUnproven(project, rivalRefusal(survivor))
+      return
     }
     const port = anchored ?? (await pickPort(projectId))
     const instanceId = randomUUID()
@@ -903,115 +994,146 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
 
   async function probeChild(projectId: string, port: number, instanceId: string): Promise<void> {
     try {
+      // Planned at the top of a serial tick, so the row may already have moved.
+      const seen = getProject(cfg.db, projectId)
+      if (seen === null || seen.status === 'stopped' || seen.instanceId !== instanceId) return
+      if (seen.status === 'failed') lastSurvivorProbe.set(projectId, now())
       const result = await probe(port, instanceId)
       if (result.ok) {
-        startingSince.delete(projectId)
-        // The orphan path. A successful probe has just PROVED that a process
-        // on this port carries this project's instance id; if we hold no
-        // handle for it, it survived a previous supervisor and is ours to
-        // take back. Without this, such a child is probed forever, never
-        // managed, and never reapable — the leak this feature exists to close.
-        if (!live.has(projectId) && isUsablePid(result.pid)) {
-          adoptChild(projectId, port, instanceId, result.pid)
-        }
-        // Record the demand signal ONLY on a verified-identity success. A
-        // failed probe leaves the previous reading in place rather than
-        // inventing one, and a child that never reports the field stays absent
-        // from the map — both of which mean "do not reap".
-        if (result.lastRequestAgeMs !== null) {
-          lastRequestAgeMs.set(projectId, result.lastRequestAgeMs)
-        }
-        resetHealthFailures(cfg.db, projectId)
-        // A port that passed identity verification is known-good: pin it so a
-        // restart reclaims it instead of re-dealing the pool under live
-        // sessions. `bound_port` alone is cleared on exit and cannot persist.
-        persistDesiredPort(cfg.db, projectId, port)
+        ifUnchanged(seen, () => {
+          startingSince.delete(projectId)
+          // The orphan path. A successful probe has just PROVED that a process
+          // on this port carries this project's instance id; if we hold no
+          // handle for it, it survived a previous supervisor and is ours to
+          // take back. Without this, such a child is probed forever, never
+          // managed, and never reapable — the leak this feature exists to close.
+          if (!live.has(projectId) && isUsablePid(result.pid)) {
+            adoptChild(projectId, port, instanceId, result.pid)
+          }
+          // Record the demand signal ONLY on a verified-identity success. A
+          // failed probe leaves the previous reading in place rather than
+          // inventing one, and a child that never reports the field stays absent
+          // from the map — both of which mean "do not reap".
+          if (result.lastRequestAgeMs !== null) {
+            lastRequestAgeMs.set(projectId, result.lastRequestAgeMs)
+          }
+          resetHealthFailures(cfg.db, projectId)
+          // A port that passed identity verification is known-good: pin it so a
+          // restart reclaims it instead of re-dealing the pool under live
+          // sessions. `bound_port` alone is cleared on exit and cannot persist.
+          persistDesiredPort(cfg.db, projectId, port)
+          updateChildState(cfg.db, projectId, {
+            status: 'running',
+            boundPort: port,
+            childPid: live.get(projectId)?.pid ?? null,
+            instanceId,
+            lastSeenAt: new Date().toISOString(),
+          })
+        })
+        return
+      }
+      if (seen.status === 'starting') return await judgeStarting(seen, port)
+      // A suspended row is only ever probed for good news. Its `last_seen_at` is
+      // the suspension clock, and a miss must not wind it forward.
+      if (seen.status === 'failed') return
+      // #48 — routing tolerance must match the restart policy's tolerance.
+      // The restart policy treats < minFailures consecutive failures as a
+      // transient blip (restart-policy.ts), but flipping `status` here on the
+      // FIRST failure made /api/meta/resolve refuse the child immediately,
+      // and a session starting in that window latches global:fallback for
+      // its entire life. Keep the current status until the threshold;
+      // recordHealthFailure keeps restart/suspend bookkeeping intact.
+      ifUnchanged(seen, () => {
+        recordHealthFailure(cfg.db, projectId, PROBE_MISS)
         updateChildState(cfg.db, projectId, {
-          status: 'running',
+          status: seen.healthFailures + 1 >= policy.minFailures ? 'failing' : seen.status,
           boundPort: port,
           childPid: live.get(projectId)?.pid ?? null,
           instanceId,
-          lastSeenAt: new Date().toISOString(),
+          lastSeenAt: new Date(now()).toISOString(),
         })
-      } else {
-        // #48 — routing tolerance must match the restart policy's tolerance.
-        // The restart policy treats < minFailures consecutive failures as a
-        // transient blip (restart-policy.ts), but flipping `status` here on the
-        // FIRST failure made /api/meta/resolve refuse the child immediately,
-        // and a session starting in that window latches global:fallback for
-        // its entire life. A starting child may not have bound HTTP yet; keep
-        // probing it through startup grace, but recover dead orphans and bound
-        // hung children instead of leaving a persisted row starting forever.
-        const proj = getProject(cfg.db, projectId)
-        if (proj) {
-          let status = proj.status
-          let boundPort: number | null = port
-          let childPid = live.get(projectId)?.pid ?? null
-          let runtimeInstanceId: string | null = instanceId
-          let error = 'probe returned non-OK / identity mismatch'
-          if (status === 'starting') {
-            const owned = live.get(projectId)
-            const verifiedOwner = owned?.instanceId === instanceId ? owned : undefined
-            const pid = verifiedOwner?.pid ?? proj.childPid
-            childPid = pid
-            const pidAlive =
-              verifiedOwner !== undefined
-                ? !childHasExited(verifiedOwner)
-                : pid !== null && isPidAlive(pid)
-            const since = startingSince.get(projectId) ?? now()
-            startingSince.set(projectId, since)
-            if (pid !== null && !pidAlive && !(await portInUse(port))) {
-              error = `starting child pid ${pid} is gone and port ${port} is free`
-              status = 'failing'
-              boundPort = null
-              childPid = null
-              runtimeInstanceId = null
-              startingSince.delete(projectId)
-              persistDesiredPort(cfg.db, projectId, port)
-              log.warn({ projectId, pid, port }, 'meta-supervisor: ' + error)
-            } else if (
-              now() - since >= (policy.startupGraceMs ?? DEFAULT_WATCHDOG_STARTUP_GRACE_MS) &&
-              proj.healthFailures + 1 >= policy.minFailures
-            ) {
-              if (verifiedOwner !== undefined && pidAlive) {
-                error = `starting child pid ${pid} did not bind within startup grace`
-                status = 'failing'
-                log.warn({ projectId, pid, port }, 'meta-supervisor: ' + error)
-              } else if (pid !== null && pidAlive) {
-                error = `unverified pid ${pid} is still alive after startup grace; refusing a duplicate`
-                status = 'failed'
-                log.warn({ projectId, pid, port }, 'meta-supervisor: ' + error)
-              } else if (pid !== null) {
-                error = `starting child pid ${pid} is gone but port ${port} is still occupied`
-                status = 'failed'
-                log.warn({ projectId, pid, port }, 'meta-supervisor: ' + error)
-              } else if (pid === null) {
-                error = `starting child has no pid after startup grace; retrying its port`
-                status = 'failing'
-                log.warn({ projectId, port }, 'meta-supervisor: ' + error)
-              }
-              if (status !== 'starting') startingSince.delete(projectId)
-            }
-          } else if (proj.healthFailures + 1 >= policy.minFailures) {
-            status = 'failing'
-          }
-          recordHealthFailure(cfg.db, projectId, error)
-          updateChildState(cfg.db, projectId, {
-            status,
-            boundPort,
-            childPid,
-            instanceId: runtimeInstanceId,
-            lastSeenAt: new Date(now()).toISOString(),
-          })
-        } else {
-          recordHealthFailure(cfg.db, projectId, 'probe returned non-OK / identity mismatch')
-        }
-      }
+      })
     } catch (err) {
       recordHealthFailure(cfg.db, projectId, (err as Error).message)
     }
   }
 
+  /**
+   * A starting child missed a probe: is it still booting, gone, or beyond what
+   * this supervisor can prove?
+   *
+   * The failure threshold cannot answer that. A child that has not bound HTTP
+   * yet misses every probe however healthy it is, and restarting it on the third
+   * miss meant a slow boot never finished. It gets a startup grace instead — a
+   * bounded one, because a row left `starting` by a supervisor that died has no
+   * exit event coming to move it on.
+   */
+  async function judgeStarting(seen: ProjectRow, port: number): Promise<void> {
+    const { projectId, instanceId, childPid: pid } = seen
+    const firstLook = !startingSince.has(projectId)
+    const since = startingSince.get(projectId) ?? now()
+    startingSince.set(projectId, since)
+    const overdue =
+      now() - since >= (policy.startupGraceMs ?? DEFAULT_WATCHDOG_STARTUP_GRACE_MS) &&
+      seen.healthFailures + 1 >= policy.minFailures
+
+    const settle = (
+      status: 'starting' | 'failing',
+      error: string,
+      identity: Pick<ProjectChildState, 'childPid' | 'instanceId' | 'lastSeenAt'>,
+    ): void => {
+      ifUnchanged(seen, () => {
+        if (status !== 'starting') startingSince.delete(projectId)
+        recordHealthFailure(cfg.db, projectId, error)
+        // The port stays on the row even for a dead child: `restartChild` goes
+        // back to it, so sessions holding that URL do not have to re-resolve.
+        updateChildState(cfg.db, projectId, { status, boundPort: port, ...identity })
+      })
+    }
+
+    const child = live.get(projectId)
+    if (child !== undefined) {
+      // Ours. A dead one reports itself through its exit event, so what is left
+      // to decide is only whether it has had long enough.
+      const lastSeenAt = new Date(now()).toISOString()
+      const identity = { childPid: child.pid, instanceId, lastSeenAt }
+      if (!overdue) return settle('starting', PROBE_MISS, identity)
+      const error = `pid ${child.pid} did not answer on port ${port} within its startup grace`
+      log.warn({ projectId, pid: child.pid, port }, `meta-supervisor: ${error}`)
+      return settle('failing', error, identity)
+    }
+
+    // Left behind by a supervisor that died. Who holds the pid now is asked only
+    // when the answer decides something: on first sight, so a stranger's pid
+    // does not cost the project its whole grace, and once the grace is spent.
+    const alive =
+      pid !== null && (firstLook || overdue ? survivorOf(seen) !== null : isPidAlive(pid))
+    const stillThere = alive || (await portInUse(port))
+    if (!stillThere && (pid !== null || overdue)) {
+      const error = `starting child (pid ${pid ?? 'unknown'}) is gone and port ${port} is free`
+      log.warn({ projectId, pid, port }, `meta-supervisor: ${error}`)
+      return settle('failing', error, {
+        childPid: null,
+        instanceId: null,
+        lastSeenAt: seen.lastSeenAt,
+      })
+    }
+    if (overdue && pid !== null) {
+      return suspendUnproven(
+        seen,
+        alive
+          ? rivalRefusal(pid)
+          : `starting child pid ${pid} is gone but port ${port} is still occupied`,
+      )
+    }
+    // No pid on record and somebody on its port: that may well be the child, so
+    // there is nothing to do but keep asking the port who it is.
+    settle('starting', overdue ? `port ${port} is held by an unidentified process` : PROBE_MISS, {
+      childPid: pid,
+      instanceId,
+      lastSeenAt: seen.lastSeenAt,
+    })
+  }
   /**
    * Charge the restart BUDGET (`maxRestartsPerWindow` → suspend).
    *
@@ -1043,6 +1165,11 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
     const child = live.get(projectId)
     const proj = getProject(cfg.db, projectId)
     if (!proj) return
+    const survivor = survivorOf(proj)
+    if (survivor !== null) {
+      suspendUnproven(proj, rivalRefusal(survivor))
+      return
+    }
     const port = child?.port ?? proj.boundPort ?? proj.desiredPort
     if (port === null) {
       await spawnChild(projectId, proj.projectRoot)
@@ -1566,6 +1693,7 @@ export function createMetaSupervisor(cfg: MetaSupervisorConfig): MetaSupervisor 
         lastRestartByProject: lastRestart,
         idleMsByProject: lastRequestAgeMs,
         lastReapAttemptByProject: lastReapAttempt,
+        lastSurvivorProbeByProject: lastSurvivorProbe,
       })
       for (const action of plan.actions) {
         try {

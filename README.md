@@ -114,9 +114,10 @@ starts, the extension asks the global broker "which broker owns this directory?"
 to the child from then on. That is the isolation boundary. Two repos cannot see each
 other's memory, because they are different databases behind different ports.
 
-Idle children wake on demand. Failed health probes are tolerated during startup grace; a
-dead child is recovered when its port is free, while a live PID the supervisor cannot
-verify is never duplicated.
+Idle children wake on demand. A child that is still booting is not restarted for missing
+health probes until its startup grace (60 seconds) runs out. If the supervisor itself died
+while a child was booting, its replacement restarts that child once it can tell it is gone,
+and until then waits for it rather than opening the same database from a second broker.
 
 **The route is resolved once, at session start.** The extension caches it for the life of
 the session (it will re-resolve once if a request later fails, in case a child moved
