@@ -342,9 +342,11 @@ describe('heartbeatPidfile', () => {
 })
 
 describe('processStartTimeMs', () => {
-  // Implemented for win32 (CIM) and linux (/proc); everywhere else the
-  // documented behaviour is null, degrading to liveness-only checks.
-  const hasImplementation = process.platform === 'win32' || process.platform === 'linux'
+  // Implemented for win32 (CIM), linux (/proc) and darwin (`ps -o lstart=`);
+  // everywhere else the documented behaviour is null, degrading to
+  // liveness-only checks.
+  const hasImplementation =
+    process.platform === 'win32' || process.platform === 'linux' || process.platform === 'darwin'
 
   it.runIf(!hasImplementation)('returns null on platforms without an implementation', () => {
     expect(processStartTimeMs(process.pid)).toBeNull()
@@ -394,6 +396,36 @@ describe('processStartTimeMs', () => {
         const p = brokerPidfilePath(home, 3456)
         writeBrokerPidfile(p, {
           pid: svchostPid,
+          port: 3456,
+          startedAt: started! - 3_600_000,
+          execPath: process.execPath,
+          heartbeatMs: 10_000,
+        })
+        const oneHourAgo = new Date(Date.now() - 3_600_000)
+        utimesSync(p, oneHourAgo, oneHourAgo)
+        expect(readLiveBrokerPid(p, process.kill, process.pid, { verifyIdentity: true })).toBeNull()
+        expect(existsSync(p)).toBe(false)
+      } finally {
+        rmSync(home, { recursive: true, force: true })
+      }
+    },
+    30_000,
+  )
+
+  it.runIf(process.platform === 'darwin')(
+    'reads start time for a root-owned process (launchd) and reclaims a stale pidfile holding it',
+    () => {
+      // pid 1 is launchd, owned by root: `ps -o lstart=` must work for a process
+      // this user cannot signal, the same privilege question the win32 CIM branch
+      // exists to answer.
+      const started = processStartTimeMs(1)
+      expect(started).not.toBeNull()
+
+      const home = tmpHome()
+      try {
+        const p = brokerPidfilePath(home, 3456)
+        writeBrokerPidfile(p, {
+          pid: 1,
           port: 3456,
           startedAt: started! - 3_600_000,
           execPath: process.execPath,
