@@ -126,16 +126,32 @@ describe('FR-071b — the predicate agrees with the other four readers about non
   it('still requires the machine signature at all (NEGATIVE CONTROL)', () => {
     // A question about an ordinary proposal is not a census violation. Widening on the verdict must
     // not widen on the machineReason too.
-    expect(matchesCensusSignature(sug({ machineReason: 'qg-pass', ...ANSWERED.explain }))).toBe(false)
-    expect(matchesCensusSignature(sug({ machineReason: undefined, ...ANSWERED.explain }))).toBe(false)
+    expect(matchesCensusSignature(sug({ machineReason: 'qg-pass', ...ANSWERED.explain }))).toBe(
+      false,
+    )
+    expect(matchesCensusSignature(sug({ machineReason: undefined, ...ANSWERED.explain }))).toBe(
+      false,
+    )
   })
 })
 
 describe('FR-071b — a signature item answered with a QUESTION is still surfaced', () => {
   it('survives `explain` at every status the signature can sit in', () => {
-    // Measured INVISIBLE at all three before this change (T195).
-    expect(laneOf(signatureItem({ status: 'rejected', ...ANSWERED.explain }))).toBe('escalated')
-    expect(laneOf(signatureItem({ status: 'implemented', ...ANSWERED.explain }))).toBe('escalated')
+    // Measured INVISIBLE at all three before FR-071b (T195). The invariant is that the item is
+    // still SURFACED — `lane !== 'NONE'` — and that is what is asserted first.
+    //
+    // The lane changed from `escalated` to `backfill` (#175). `explain` says the proposal could not
+    // be understood, which is a request for a REWRITE, not an answer to "retry it or close it" —
+    // and the escalated lane is capped at the weekly budget, so holding an unanswerable item there
+    // meant it re-rendered at the top of every packet forever. Surfacing it in the backfill pool
+    // keeps FR-071b's guarantee (it never disappears) without the permanence FR-071b never asked
+    // for. `defer` is deliberately NOT affected: "not this week" is an answer about timing and
+    // should come straight back.
+    for (const status of ['rejected', 'implemented'] as const) {
+      const lane = laneOf(signatureItem({ status, ...ANSWERED.explain }))
+      expect(lane, `explain at ${status} must surface somewhere`).not.toBe('NONE')
+      expect(lane).toBe('backfill')
+    }
   })
 
   it('survives `defer` at every status the signature can sit in', () => {
@@ -161,7 +177,10 @@ describe('FR-071b — a signature item answered with a QUESTION is still surface
     const packet = selectWeeklyPacket({ pending: [], terminal: [asked], now: nextWeek })
 
     expect(packet.items.map((i) => i.id)).toEqual([asked.id])
-    expect(packet.totalEscalated).toBe(1)
+    // It is awaiting a rewrite rather than a decision now, and the count says so rather than
+    // letting the item leave the escalated lane silently (#175).
+    expect(packet.totalEscalated).toBe(0)
+    expect(packet.totalAwaitingRewrite).toBe(1)
   })
 
   it('is still counted exactly once across the two pools', () => {
@@ -171,9 +190,11 @@ describe('FR-071b — a signature item answered with a QUESTION is still surface
     const packet = selectWeeklyPacket({ pending: [], terminal: [asked], now: NOW })
 
     expect(packet.items.filter((i) => i.id === asked.id)).toHaveLength(1)
-    expect(packet.selectedEscalated).toBe(1)
-    expect(packet.selectedBackfill).toBe(0)
-    expect(packet.totalUnexplained).toBe(0)
+    expect(packet.selectedEscalated).toBe(0)
+    expect(packet.selectedBackfill).toBe(1)
+    // It is unexplained BY A DECISION, which is what this count means — a question explains
+    // nothing. It was 0 only because the escalated lane had claimed the row first.
+    expect(packet.totalUnexplained).toBe(1)
   })
 })
 
@@ -216,18 +237,24 @@ describe('FR-071b — a DECISION still drains both pools (NEGATIVE CONTROL)', ()
 
   it('does not let the questions starve the ordinary pools', () => {
     // T155's warning, one layer over: a lane that only grows eventually holds the whole window.
+    // This is the case that warning was about, and it is now answered twice over — the question
+    // leaves the guaranteed lane (#175), and the rotation key then ranks it behind the proposals he
+    // has never been shown.
+    const askedAlready = signatureItem(ANSWERED.explain)
     const packet = selectWeeklyPacket({
       pending: [sug({ status: 'pending' }), sug({ status: 'pending' }), sug({ status: 'pending' })],
-      terminal: [
-        signatureItem(ANSWERED.explain),
-        sug({ status: 'rejected' }),
-        sug({ status: 'rejected' }),
-      ],
+      terminal: [askedAlready, sug({ status: 'rejected' }), sug({ status: 'rejected' })],
       now: NOW,
     })
 
-    expect(packet.selectedEscalated).toBe(1)
+    expect(packet.selectedEscalated).toBe(0)
     expect(packet.selectedBackfill).toBe(DEFAULT_BACKFILL_SLOTS)
     expect(packet.selectedPending).toBeGreaterThan(0)
+
+    // The two backfill slots go to rejections he has never been asked about, not to the one he
+    // already answered. It is not deleted — FR-071b's guarantee — it is ranked, and the count below
+    // is what keeps "ranked last" from being indistinguishable from "gone".
+    expect(packet.items.map((i) => i.id)).not.toContain(askedAlready.id)
+    expect(packet.totalAwaitingRewrite).toBe(1)
   })
 })

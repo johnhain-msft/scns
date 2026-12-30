@@ -50,6 +50,16 @@ export function formatWeeklyHeader(session: WeeklySession): string {
       `${packet.selectedEscalated} of ${packet.totalEscalated} approved proposal(s) that the build could not land are in this packet too — they need "try again" or "close it", and they are counted separately.${more}`,
     )
   }
+  // Parked, and said out loud. These left the escalated lane because no answer offered there could
+  // settle them (#175), and a pool that quietly empties is the silent truncation this file's other
+  // disclosures exist to prevent. The sentence names what is actually blocking them, because
+  // nothing regenerates a proposal's description yet — so this is a queue waiting on SCNS, not on
+  // John, and telling him otherwise would put the work back on the wrong person.
+  if (packet.totalAwaitingRewrite > 0) {
+    lines.push(
+      `(${packet.totalAwaitingRewrite} proposal(s) you could not evaluate are parked until they are rewritten — they are not waiting on you, and they are outside the counts above.)`,
+    )
+  }
   if (packet.nonActionablePending > 0) {
     lines.push(
       `(${packet.nonActionablePending} further pending proposal(s) are marked non-actionable, so they are not eligible for review and sit outside that count.)`,
@@ -70,21 +80,14 @@ export function formatWeeklyHeader(session: WeeklySession): string {
   if (engagement.flags.length > 0 && engagement.sufficientData) {
     lines.push('', 'Before we start — about how these reviews have been going:')
     for (const f of engagement.flags) lines.push(`  · ${f}`)
-    lines.push(
-      '  If a proposal is wrong, saying so is worth far more to me than another yes.',
-    )
+    lines.push('  If a proposal is wrong, saying so is worth far more to me than another yes.')
   }
 
   return lines.join('\n')
 }
 
 /** One proposal, with the evidence behind it and why it earned a slot this week. */
-export function formatReviewItem(
-  s: Suggestion,
-  index: number,
-  total: number,
-  why: string,
-): string {
+export function formatReviewItem(s: Suggestion, index: number, total: number, why: string): string {
   const lines: string[] = [
     '',
     `── ${index} of ${total} ${'─'.repeat(Math.max(0, 40 - String(index).length))}`,
@@ -103,7 +106,7 @@ export function formatReviewItem(
     lines.push(
       '',
       '   ⚠ no implementation spec — this proposal has not been worked up yet.',
-      "     Answer `explain` rather than guessing; that is recorded as a gap in the proposal,",
+      '     Answer `explain` rather than guessing; that is recorded as a gap in the proposal,',
       '     not as a verdict on the idea.',
     )
   }

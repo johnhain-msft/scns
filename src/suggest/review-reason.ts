@@ -117,7 +117,7 @@ export const APPROVE_REASON_CODES = {
   /** Cheap relative to its payoff. */
   'cheap-win': 'Cheap enough for the payoff',
   /** The stated reasoning is sound on its merits. */
-  'sound-reasoning': "The reasoning holds up — I agree with the case made",
+  'sound-reasoning': 'The reasoning holds up — I agree with the case made',
   /** Addresses a known, previously-named problem. */
   'known-problem': 'Fixes a problem I already knew about',
 } as const
@@ -183,7 +183,10 @@ const VERDICT_CUES: ReadonlyArray<readonly [RegExp, ReviewVerdict]> = [
 
 /** Strip a leading cue and any connective punctuation, leaving the human's actual reason. */
 function stripCue(raw: string, cue: RegExp): string {
-  return raw.replace(cue, '').replace(/^[\s,:;.\u2014-]+/, '').trim()
+  return raw
+    .replace(cue, '')
+    .replace(/^[\s,:;.\u2014-]+/, '')
+    .trim()
 }
 
 /**
@@ -215,7 +218,9 @@ export function parseReviewReply(raw: string): ReviewReply | null {
 
   // ── Shape 1: structured. Line-anchored, exactly like `parseFollowupVerdict`, so a stray
   // "verdict:" inside quoted prose can never be read as the human's answer.
-  const verdictLine = /^[\s>*`-]*verdict\s*[:=][\s"'`*]*(approve|reject|defer|explain)\b/im.exec(input)
+  const verdictLine = /^[\s>*`-]*verdict\s*[:=][\s"'`*]*(approve|reject|defer|explain)\b/im.exec(
+    input,
+  )
   if (verdictLine) {
     const verdict = verdictLine[1]!.toLowerCase() as ReviewVerdict
     const codeLine = /^[\s>*`-]*code\s*[:=][\s"'`*]*([a-z-]+)/im.exec(input)
@@ -247,15 +252,42 @@ export function parseReviewReply(raw: string): ReviewReply | null {
 }
 
 /**
- * Does this reply carry a reason worth recording?
+ * Does this reply carry a reason worth RECORDING at all?
  *
- * The single definition of "substantive", shared by {@link parseReviewReply} and the weekly review,
- * so the two surfaces can never disagree about what counts as an explanation. An explicitly-picked
- * taxonomy code is a deliberate act and stands on its own; free prose must clear
- * {@link MIN_REASON_CHARS}.
+ * The floor for a non-decision. An explicitly-picked taxonomy code is a deliberate act and stands
+ * on its own here; free prose must clear {@link MIN_REASON_CHARS}.
+ *
+ * NOT the floor for a decision — see {@link hasDecisionSubstance}. The two were one predicate, and
+ * that is what made a code-only verdict both acceptable and uncountable at the same time.
  */
 export function hasSubstance(reply: Pick<ReviewReply, 'code' | 'text'>): boolean {
-  if (reply.code !== null && reply.code !== undefined && String(reply.code).trim() !== '') return true
+  if (reply.code !== null && reply.code !== undefined && String(reply.code).trim() !== '')
+    return true
+  return (reply.text?.trim().length ?? 0) >= MIN_REASON_CHARS
+}
+
+/**
+ * Does this reply carry a reason worth LEARNING from? The floor for approve and reject.
+ *
+ * A reason code alone used to clear the bar here. That produced a question with no answer: the CLI
+ * accepted `human:<code>:` and acknowledged it, {@link hasHumanRationale} then reported the same
+ * string as carrying no rationale, and the backfill pool — whose exit condition that is — put the
+ * item back in the queue. The human was told his answer was recorded and then asked again, with no
+ * answer available at the prompt that could end the exchange. Twenty-two proposals on the live
+ * instance were in that state; see issue #175.
+ *
+ * Of the two ways to close the gap, this is the one that keeps the learner's bar where it is. The
+ * alternative — count a bare code as an explanation — would end the loop by admitting an empty
+ * rationale into the corpus KTO (FM-3) says to keep out of it, and `hasHumanRationale` exists
+ * precisely to hold that line.
+ *
+ * The floor is the one already applied to free prose, now applied to every decision regardless of
+ * shape, because the inconsistency was never defensible: a typed sentence was required of someone
+ * who answered in prose and waived for someone who picked from a menu, while the menu answer is the
+ * one the learner can do least with. A code remains valuable ALONGSIDE prose — Monarch's hybrid
+ * feedback is the whole design — it simply cannot stand in for it on a decision.
+ */
+export function hasDecisionSubstance(reply: Pick<ReviewReply, 'code' | 'text'>): boolean {
   return (reply.text?.trim().length ?? 0) >= MIN_REASON_CHARS
 }
 
@@ -320,7 +352,9 @@ export function tagHumanReason(
 }
 
 /** Recover a human reason. Returns null for machine-written reasons, which is the point. */
-export function parseReviewReason(stored: string): { code: ReasonCode | null; text: string } | null {
+export function parseReviewReason(
+  stored: string,
+): { code: ReasonCode | null; text: string } | null {
   const m = /^human:([a-z-]+):([\s\S]*)$/i.exec(stored?.trim() ?? '')
   if (!m) return null
   const rawCode = m[1]!.toLowerCase()

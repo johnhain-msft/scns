@@ -373,20 +373,25 @@ describe('"all of my responses" — the explain seam', () => {
       },
       { ...deps(), now: () => new Date('2026-01-05T09:00:00.000Z') },
     )
-    // Week 2: the proposal is rewritten and he approves it.
+    // Week 2: the proposal is rewritten and he approves it. The prose clears MIN_REASON_CHARS;
+    // a decision no longer rides on its code alone (#175), and the earlier 'clearer now' was one
+    // character under the floor that free-text decisions have always had to clear.
     recordWeeklyVerdict(
       store,
       id,
-      { verdict: 'approve', code: 'unblocks', text: 'clearer now' },
+      { verdict: 'approve', code: 'unblocks', text: 'much clearer now' },
       { ...deps(), now: () => new Date('2026-01-12T09:00:00.000Z') },
     )
 
     // The slot legitimately holds the latest verdict...
-    expect(store.get(id)!.reviewReason).toContain('clearer now')
+    expect(store.get(id)!.reviewReason).toContain('much clearer now')
     expect(store.get(id)!.reviewReason).not.toContain('broker or the CLI')
     // ...and BOTH responses survive in the corpus, in order.
     const texts = vaultRationalesFor(id)
-    expect(texts).toEqual(['I cannot tell if this touches the broker or the CLI', 'clearer now'])
+    expect(texts).toEqual([
+      'I cannot tell if this touches the broker or the CLI',
+      'much clearer now',
+    ])
   })
 
   it('files an explanation under its own verdict, never as an approval or a rejection', () => {

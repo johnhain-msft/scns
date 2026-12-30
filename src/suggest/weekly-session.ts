@@ -34,6 +34,8 @@ import {
   isHumanReason,
   hasHumanRationale,
   hasSubstance,
+  hasDecisionSubstance,
+  MIN_REASON_CHARS,
   isDecision,
   type ReviewVerdict,
   type ReasonCode,
@@ -253,11 +255,20 @@ export function recordWeeklyVerdict(
     }
   }
 
-  if (!hasSubstance(reply)) {
+  // A DECISION needs words, not just a code off the menu. `hasSubstance` — which a code alone
+  // satisfies — stays the floor for the non-decision path above, where the record is best-effort.
+  // Using it here is what let a code-only verdict be accepted and then not counted as an answer,
+  // so the same item returned every cycle with no reply available that could settle it (#175).
+  //
+  // The error says what is missing and how much, because the previous wording ("a verdict needs a
+  // reason") reads as already satisfied to someone who just picked one.
+  if (!hasDecisionSubstance(reply)) {
     return {
       ok: false,
       error:
-        'a verdict needs a reason — recording it without one would add another unexplained decision',
+        `${reply.verdict} needs a reason in your own words — at least ${MIN_REASON_CHARS} characters. ` +
+        'A reason code on its own is not recorded as an explanation, so the proposal would come back ' +
+        'and ask you again. Keep the code if it fits and add a sentence saying why.',
     }
   }
   const reason = formatReviewReason({
