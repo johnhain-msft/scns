@@ -68,12 +68,12 @@ const EVIDENCE = {
 }
 
 const BRANCH = 'scns/auto/team-selfissue-task-123-abc-xyz'
-const PR_URL = 'https://github.com/example-org/Cosmere_RPG/pull/1'
+const PR_URL = 'https://github.com/example-org/Fabrikam_Content/pull/1'
 
 /** Router for the full happy path: remote ok, no existing PR, push ok, create ok. */
 function happyRouter(file: string, args: readonly string[]): PublishRunResult {
   if (file === 'git' && args[0] === 'remote') {
-    return ok('https://github.com/example-org/Cosmere_RPG.git\n')
+    return ok('https://github.com/example-org/Fabrikam_Content.git\n')
   }
   if (file === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]\n')
   if (file === 'git' && args[0] === 'push') return ok('')

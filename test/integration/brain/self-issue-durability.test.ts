@@ -37,12 +37,12 @@ function freshDb(): Database.Database {
   return db
 }
 
-/** The 4 Cosmere issues, as `gh issue list` would return them. */
-const COSMERE_ISSUES: SelfIssueSignal[] = [1, 2, 3, 4].map((n) => ({
+/** The 4 Fabrikam issues, as `gh issue list` would return them. */
+const FABRIKAM_ISSUES: SelfIssueSignal[] = [1, 2, 3, 4].map((n) => ({
   key: `github-issue:${n}`,
   kind: 'github-issue',
-  title: `Cosmere issue ${n}`,
-  url: `https://github.com/example/cosmere-child/issues/${n}`,
+  title: `Fabrikam issue ${n}`,
+  url: `https://github.com/example/fabrikam-child/issues/${n}`,
   labels: [],
 }))
 
@@ -103,7 +103,7 @@ describe('Bug 2 — self-issue durability across a broker restart (fixture repro
   })
 
   it('the 4 legacy-stranded issues are re-pulled without hand-clearing the old keys', async () => {
-    const w = wire(db, COSMERE_ISSUES)
+    const w = wire(db, FABRIKAM_ISSUES)
     const r = await w.source.ingest()
 
     expect(r.ingested).toBe(4)
@@ -121,7 +121,7 @@ describe('Bug 2 — self-issue durability across a broker restart (fixture repro
   })
 
   it('a signal enqueued but lost to a restart is re-enqueued (the core bug)', async () => {
-    const w = wire(db, COSMERE_ISSUES)
+    const w = wire(db, FABRIKAM_ISSUES)
     await w.source.ingest()
     expect(w.queue).toHaveLength(4)
 
@@ -135,7 +135,7 @@ describe('Bug 2 — self-issue durability across a broker restart (fixture repro
   })
 
   it('does not duplicate a leased (in-progress) issue, and a restart mid-flight does not lose it', async () => {
-    const w = wire(db, COSMERE_ISSUES)
+    const w = wire(db, FABRIKAM_ISSUES)
     await w.source.ingest()
 
     // Brain spawns a team for issue 1 → lease persisted.
@@ -155,7 +155,7 @@ describe('Bug 2 — self-issue durability across a broker restart (fixture repro
   })
 
   it('a successful team_completed marks the issue done — never re-enqueued again', async () => {
-    const w = wire(db, COSMERE_ISSUES)
+    const w = wire(db, FABRIKAM_ISSUES)
     await w.source.ingest()
     const teamId = w.spawn('github-issue:1')
 
@@ -171,7 +171,7 @@ describe('Bug 2 — self-issue durability across a broker restart (fixture repro
   })
 
   it('a team_completed (any outcome) does NOT release the lease, so no immediate respawn', async () => {
-    const w = wire(db, COSMERE_ISSUES)
+    const w = wire(db, FABRIKAM_ISSUES)
     await w.source.ingest()
     const teamId = w.spawn('github-issue:1')
 
@@ -209,7 +209,7 @@ describe('Bug 2 — self-issue durability across a broker restart (fixture repro
   })
 
   it('a crash mid-work is recovered by the stale-lease sweep', async () => {
-    const w = wire(db, COSMERE_ISSUES)
+    const w = wire(db, FABRIKAM_ISSUES)
     await w.source.ingest()
 
     const now = Date.parse('2026-07-17T12:00:00.000Z')

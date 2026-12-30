@@ -1524,9 +1524,9 @@ export function createQualityGateArbiter(deps: QualityGateArbiterDeps): QualityG
       let lintRes: RunResult = { ok: true, stdout: '', stderr: '' }
 
       // G2 (scns#36 handoff) — a project without a package.json (a content
-      // repo like Cosmere_RPG) cannot run npm build/test/lint at all. Running
+      // repo like Fabrikam_Content) cannot run npm build/test/lint at all. Running
       // them anyway produced the byte-identical environmental failure that
-      // gate-failed 229/230 attempts on the Cosmere child: reproduced 1:1,
+      // gate-failed 229/230 attempts on the Fabrikam child: reproduced 1:1,
       // `npm run build --silent` with no package.json anywhere up the tree
       // exits 254, and `--silent` suppresses npm's own error report, hence
       // `Build failed in worktree (exit 254): no stderr` on every diff (with
@@ -1548,7 +1548,7 @@ export function createQualityGateArbiter(deps: QualityGateArbiterDeps): QualityG
       // `--if-present` the lost step would silently skip and the diff would
       // never be compiled or tested. John-approved hardening (2026-08-14).
       // [] on content repos (HEAD had no package.json — the intended G2
-      // weakening), so Cosmere-shaped projects are untouched.
+      // weakening), so Fabrikam-shaped projects are untouched.
       const lostScriptFindings = deps.skipCommands ? [] : detectLostNpmScripts(run, worktreePath)
       if (lostScriptFindings.length > 0) {
         return finishFail(

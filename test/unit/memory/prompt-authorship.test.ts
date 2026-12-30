@@ -90,7 +90,7 @@ describe('classifyPromptAuthorship — human prompts (real observed rows)', () =
       'should i inntegrate this in before or after i focus on finishing the "learning" aspect',
       'yes',
       'okay -- second investigation. do we have enough information collected yet',
-      "i'm working onn fixing cosmere right now -- it had some bugs",
+      "i'm working onn fixing fabrikam right now -- it had some bugs",
       'why was your previous framing wrong -- what gave you that incorrect initial conclusion',
       "1. lets update north star so it isnn't stale. 2. before adding the new conclusions",
       'did we fix n1 or do we need to fix it? what are next steps for this?',

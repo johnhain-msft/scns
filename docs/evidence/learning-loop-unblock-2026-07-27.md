@@ -1,7 +1,7 @@
 # Evidence report — SCNS learning-loop unblock (phases A–D)
 
 **Producer session:** `81f23fec-a88e-441d-b249-509da72fe27a` · **Date:** 2026-07-27
-**Branch:** `track2/cosmere-federation-phase1` · **Base:** `7c97b8f` → **head:** `f0ae876` (local, not pushed)
+**Branch:** `track2/fabrikam-federation-phase1` · **Base:** `7c97b8f` → **head:** `f0ae876` (local, not pushed)
 **Role:** implementer. **I did not grade this work.** Independent fresh-context grader per plan §6.
 
 Every runtime claim below is labeled **[live-confirmed]** (quoted output) or **[code-only]** (traced from
@@ -231,7 +231,7 @@ take-2 probe works around it explicitly and asserts the live scheduler DB is unc
 - New: `gate-decision-record` 6, `briefing-exploration` 13, `briefing-exploration-live` 4 (real broker),
   `semantic-relevance-memo` 5, `reward-report-run` 12, plus a `returnBudget` block in `multihop-iterative`.
 
-## 8. Commits (local, `track2/cosmere-federation-phase1`)
+## 8. Commits (local, `track2/fabrikam-federation-phase1`)
 
 ```
 f0ae876 fix(reward): resolve the experience store through SCNS_HOME, not homedir()

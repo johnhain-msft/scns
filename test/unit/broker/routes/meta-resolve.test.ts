@@ -82,10 +82,10 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     const meta = new Database(metaDbPath)
     applyMetaSchema(meta)
     registerProject(meta, {
-      projectId: 'cosmere-rpg',
-      projectRoot: '/Users/j/Coding_Projects/Cosmere_RPG',
+      projectId: 'fabrikam-content',
+      projectRoot: '/Users/j/Coding_Projects/Fabrikam_Content',
     })
-    updateChildState(meta, 'cosmere-rpg', {
+    updateChildState(meta, 'fabrikam-content', {
       status,
       boundPort,
       childPid: 123,
@@ -100,11 +100,11 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     const res = await request(
       server,
       '/api/meta/resolve?path=' +
-        encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG/src/deep'),
+        encodeURIComponent('/Users/j/Coding_Projects/Fabrikam_Content/src/deep'),
     )
     expect(res.status).toBe(200)
     expect(res.body.resolved).toBe(true)
-    expect(res.body.projectId).toBe('cosmere-rpg')
+    expect(res.body.projectId).toBe('fabrikam-content')
     expect(res.body.boundPort).toBe(3500)
     expect(res.body.brokerUrl).toBe('http://127.0.0.1:3500')
   })
@@ -115,12 +115,12 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     // recorded blip never unroutes a healthy child.
     seedProject('running', 3500)
     const meta = new Database(metaDbPath)
-    recordHealthFailure(meta, 'cosmere-rpg', 'transient probe blip')
+    recordHealthFailure(meta, 'fabrikam-content', 'transient probe blip')
     meta.close()
 
     const res = await request(
       server,
-      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Fabrikam_Content'),
     )
     expect(res.status).toBe(200)
     expect(res.body.resolved).toBe(true)
@@ -131,12 +131,12 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     seedProject('failed', null)
     const res = await request(
       server,
-      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Fabrikam_Content'),
     )
     expect(res.status).toBe(200)
     expect(res.body.resolved).toBe(false)
     expect(res.body.reason).toBe('child-failed')
-    expect(res.body.projectId).toBe('cosmere-rpg')
+    expect(res.body.projectId).toBe('fabrikam-content')
   })
 
   // 2026-12-09: the supervisor was killed with the Copilot session that started
@@ -146,7 +146,7 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     seedProject('running', 3500, new Date(Date.now() - 5 * 60_000).toISOString())
     const res = await request(
       server,
-      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Fabrikam_Content'),
     )
     expect(res.status).toBe(200)
     expect(res.body.resolved).toBe(false)
@@ -154,11 +154,11 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     // return instead of latching a dead URL.
     expect(res.body.reason).toBe('child-failing')
     expect(res.body.stale).toBe(true)
-    expect(res.body.projectId).toBe('cosmere-rpg')
+    expect(res.body.projectId).toBe('fabrikam-content')
     expect(res.body.brokerUrl).toBeUndefined()
 
     const meta = new Database(metaDbPath, { readonly: true })
-    expect(getProject(meta, 'cosmere-rpg')!.lastResolvedAt).toBeNull()
+    expect(getProject(meta, 'fabrikam-content')!.lastResolvedAt).toBeNull()
     meta.close()
   })
 
@@ -172,7 +172,7 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
 
     const res = await request(
       server,
-      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Fabrikam_Content'),
     )
     expect(res.status).toBe(200)
     expect(res.body.resolved).toBe(true)
@@ -187,7 +187,7 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
 
     const res = await request(
       server,
-      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Fabrikam_Content'),
     )
     expect(res.status).toBe(200)
     expect(res.body.resolved).toBe(false)
@@ -195,7 +195,7 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
     expect(res.body.stale).toBe(true)
 
     const verifyMeta = new Database(metaDbPath, { readonly: true })
-    expect(getProject(verifyMeta, 'cosmere-rpg')!.lastResolvedAt).toBeNull()
+    expect(getProject(verifyMeta, 'fabrikam-content')!.lastResolvedAt).toBeNull()
     verifyMeta.close()
   })
 
@@ -207,7 +207,7 @@ describe('GET /api/meta/resolve (W5 per-project feedback routing)', () => {
 
     const res = await request(
       server,
-      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Cosmere_RPG'),
+      '/api/meta/resolve?path=' + encodeURIComponent('/Users/j/Coding_Projects/Fabrikam_Content'),
     )
     expect(res.status).toBe(200)
     expect(res.body.resolved).toBe(true)

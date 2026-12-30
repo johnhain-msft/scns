@@ -7,7 +7,7 @@
  * Historically `team_completed` with `aggregateOutcome === 'success'` resolved
  * the lease. But the quality gate runs on the staged diff AFTER
  * `team_completed`, and its verdict never fed back. Observed live on the
- * Cosmere child 2026-08-10 (issue #13, team
+ * Fabrikam child 2026-08-10 (issue #13, team
  * team-selfissue-task-1786401919067-g6w074):
  *
  *     22:50:21  self-issue resolved — team completed successfully   (lease → done)

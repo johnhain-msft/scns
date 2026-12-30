@@ -6,7 +6,7 @@
  * column-dependent statement inside schema.sql executes against the OLD
  * shape before the ALTER migrations run. Putting idx_messages_client_id in
  * schema.sql aborted the whole schema exec with "no such column:
- * client_message_id" and crash-looped the live Cosmere child broker.
+ * client_message_id" and crash-looped the live Fabrikam child broker.
  * Column-dependent indexes belong in the db.ts migration loop, after their
  * ALTERs (the idx_tasks_dispatch_lookup rule).
  *

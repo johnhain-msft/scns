@@ -37,7 +37,7 @@ const MIN_SUBSUME_TOKENS = 3
  * True when two titles describe the SAME proposal, one merely qualified.
  *
  * Deliberately NOT a similarity threshold. Jaccard scored "CI/CD with test workflow for
- * hermes-agent" against "…for lethe" at 0.750 and silently deleted BOTH — the project name is one
+ * fabrikam-agent" against "…for contoso" at 0.750 and silently deleted BOTH — the project name is one
  * token among eight, so a distinct SUBJECT cannot outvote shared boilerplate. Requiring one token
  * set to CONTAIN the other means a differing subject always blocks the collapse, because the
  * differing token is missing from the other side.

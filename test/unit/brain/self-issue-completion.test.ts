@@ -2,8 +2,8 @@
  * scns#36 — self-issue lease honesty: the lease must resolve on the QUALITY
  * GATE VERDICT, never on member exit.
  *
- * Observed live 2026-08-10 on the Cosmere child (port 3500, main@2576884):
- * Cosmere #13 (team team-selfissue-task-1786401919067-g6w074) logged
+ * Observed live 2026-08-10 on the Fabrikam child (port 3500, main@2576884):
+ * Fabrikam #13 (team team-selfissue-task-1786401919067-g6w074) logged
  * `self-issue resolved — team completed successfully` at 22:50:21, and THEN
  * the gate ran and returned `quality_gate_verdict {passed:false,
  * reason:'build-failed'}`. The lease said "done" while zero artifacts ever
