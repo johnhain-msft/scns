@@ -52,7 +52,9 @@ describe('buildWeeklySession', () => {
 
   it('raises NO arm-promotion proposal any more — the tools are purpose-routed, not rivals (Step 2)', () => {
     const s = buildWeeklySession({ store, now: new Date('2026-08-17T09:00:00Z') })
-    expect(store.list('pending').filter((x) => x.type === SuggestionType.ArmPromotion)).toHaveLength(0)
+    expect(
+      store.list('pending').filter((x) => x.type === SuggestionType.ArmPromotion),
+    ).toHaveLength(0)
     expect(s.packet.items).toHaveLength(0)
     expect('armPromotion' in s).toBe(false)
   })
@@ -61,7 +63,11 @@ describe('buildWeeklySession', () => {
     store.save(sugg({ id: uid('a') }))
     store.save(sugg({ id: uid('b') }))
     store.updateStatus(uid('a'), 'rejected', 'qg-fail:tests-failed')
-    store.updateStatus(uid('b'), 'rejected', 'human:premature: no propensity model yet, far too early')
+    store.updateStatus(
+      uid('b'),
+      'rejected',
+      'human:premature: no propensity model yet, far too early',
+    )
     const s = buildWeeklySession({ store, now: new Date('2026-07-27T12:00:00Z') })
     expect(s.engagement.n).toBe(1)
   })
@@ -125,7 +131,9 @@ describe('backfilling an already-rejected suggestion', () => {
     const after = store.get(uid('old'))!
     expect(after.status).toBe('rejected')
     expect(after.reviewReason).toMatch(/^human:already-exists: /)
-    expect(readFileSync(join(dir, 'rejected', `${uid('old')}.md`), 'utf-8')).toContain('human:already-exists')
+    expect(readFileSync(join(dir, 'rejected', `${uid('old')}.md`), 'utf-8')).toContain(
+      'human:already-exists',
+    )
   })
 })
 
@@ -345,5 +353,108 @@ describe('a wordless verdict IS engagement evidence (weekly-session.ts:116)', ()
     const s = buildWeeklySession({ store, now: new Date('2026-07-27T12:00:00Z') })
     expect(s.engagement.n).toBe(4)
     expect(s.engagement.readyToEscalate).toBe(false)
+  })
+})
+
+/**
+ * A DECISION must carry words, not just a code off the menu (#175).
+ *
+ * The CLI accepted a bare reason code and acknowledged it; `hasHumanRationale` then reported the
+ * same stored string as carrying no rationale, and the backfill pool — whose exit condition that
+ * is — put the item straight back in the queue. The human was told his answer was recorded and then
+ * asked the same question again, with nothing available at the prompt that could end the exchange.
+ * Twenty-two proposals on a live instance were in that state.
+ *
+ * Closed on the PROMPT side rather than the pool side, deliberately. Widening what counts as an
+ * explanation would end the loop by admitting an empty rationale into the corpus KTO (FM-3) says to
+ * keep out of it. The floor applied here is the one free-text decisions have always had to clear,
+ * now applied regardless of the answer's shape.
+ */
+describe('a decision needs a reason in his own words', () => {
+  const ESCALATED = { machineReason: 'qg-fail:tests-failed' as const }
+
+  it('refuses an approve carrying only a reason code', () => {
+    const id = uid('code-only-approve')
+    store.save(sugg({ id, ...ESCALATED }))
+
+    const rec = recordWeeklyVerdict(store, id, { verdict: 'approve', code: 'cheap-win', text: '' })
+
+    expect(rec.ok).toBe(false)
+    expect(rec.error).toMatch(/your own words/)
+    // Nothing was written — a refused reply must not leave a half-recorded verdict behind.
+    expect(store.get(id)!.status).toBe('pending')
+    expect(store.get(id)!.reviewVerdict).toBeUndefined()
+  })
+
+  it('refuses a reject carrying only a reason code', () => {
+    const id = uid('code-only-reject')
+    store.save(sugg({ id, ...ESCALATED }))
+
+    const rec = recordWeeklyVerdict(store, id, {
+      verdict: 'reject',
+      code: 'not-valuable',
+      text: '',
+    })
+
+    expect(rec.ok).toBe(false)
+    expect(store.get(id)!.status).toBe('pending')
+  })
+
+  it('tells him what is missing, and that a code alone would have been re-asked', () => {
+    // The old wording was "a verdict needs a reason", which reads as already satisfied to someone
+    // who just picked one from the menu — so it could not teach him why the item kept returning.
+    const id = uid('code-only-message')
+    store.save(sugg({ id }))
+
+    const rec = recordWeeklyVerdict(store, id, { verdict: 'reject', code: 'premature', text: '' })
+
+    expect(rec.error).toMatch(/at least 12 characters/)
+    expect(rec.error).toMatch(/come back and ask you again/)
+  })
+
+  it('accepts a code WITH prose, and keeps both', () => {
+    // The code is not devalued — hybrid feedback (Monarch 2021) is the design. It just cannot
+    // stand in for the prose on a decision.
+    const id = uid('code-and-prose')
+    store.save(sugg({ id }))
+
+    const rec = recordWeeklyVerdict(store, id, {
+      verdict: 'reject',
+      code: 'not-valuable',
+      text: 'this repository already has CI and does not need another workflow',
+    })
+
+    expect(rec.ok).toBe(true)
+    const after = store.get(id)!
+    expect(after.status).toBe('rejected')
+    expect(after.reviewReason).toContain('not-valuable')
+    expect(after.reviewReason).toContain('already has CI')
+  })
+
+  it('accepts prose with no code at all', () => {
+    const id = uid('prose-only')
+    store.save(sugg({ id }))
+
+    const rec = recordWeeklyVerdict(store, id, {
+      verdict: 'approve',
+      code: null,
+      text: 'worth doing, it unblocks the weekly loop',
+    })
+
+    expect(rec.ok).toBe(true)
+    expect(store.get(id)!.status).toBe('approved')
+  })
+
+  it('still records a code-only NON-decision — that floor is unchanged', () => {
+    // `defer` and `explain` are best-effort records, not training data, so the looser floor stays.
+    // Raising it here would silently discard the answer he actually gave.
+    const id = uid('code-only-defer')
+    store.save(sugg({ id }))
+
+    const rec = recordWeeklyVerdict(store, id, { verdict: 'defer', code: 'premature', text: '' })
+
+    expect(rec.ok).toBe(true)
+    expect(store.get(id)!.reviewVerdict).toBe('defer')
+    expect(store.get(id)!.status).toBe('pending')
   })
 })

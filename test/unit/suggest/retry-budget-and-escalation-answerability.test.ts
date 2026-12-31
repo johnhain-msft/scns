@@ -383,7 +383,7 @@ describe('the escalated pool is bounded, and says so honestly', () => {
     expect(packet.totalEscalated).toBe(41)
   })
 
-  it('an item answered with `explain` is NOT drained, and the count discloses it', () => {
+  it('an item answered with `explain` leaves the lane for the rewrite queue, and is disclosed', () => {
     seedEscalated(1)
     const id = 'ffffffff-0000-0000-0000-000000000000'
 
@@ -394,10 +394,22 @@ describe('the escalated pool is bounded, and says so honestly', () => {
     })
     expect(rec.ok).toBe(true)
 
-    // Deliberately pinned as PERSISTING: an explain is a request for more information, not a
-    // decision, so the item must come back. What was wrong was claiming it could not.
+    // An explain is a request for more information, not a decision, so the item must not be
+    // deleted — and it is not. What changed (#175) is that it no longer holds a GUARANTEED slot.
+    //
+    // This lane sits at `Number.MAX_SAFE_INTEGER` and is capped at `budget`, so a lane at or under
+    // the cap re-renders in full every week however it is sorted. Keeping an item here that no
+    // available answer could drain meant the one honest reply to an unintelligible proposal — "I
+    // cannot evaluate this" — guaranteed it returned at the top of the next packet, and of every
+    // packet after that. A live instance was asked the same such item five weeks running.
+    //
+    // The status does NOT move: `needs-human` keeps it away from the promoter, which auto-approves
+    // `pending` rows above the confidence threshold with nobody watching.
     const { packet } = buildWeeklySession({ store, now: new Date('2026-08-04T12:00:00Z') })
-    expect(packet.totalEscalated).toBe(1)
+    expect(packet.totalEscalated).toBe(0)
+    expect(packet.totalAwaitingRewrite).toBe(1)
+    expect(store.get(id)!.status).toBe('needs-human')
+    // Still reachable — it is ranked, not removed.
     expect(packet.items.map((i) => i.id)).toContain(id)
   })
 })

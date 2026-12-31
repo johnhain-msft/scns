@@ -84,9 +84,14 @@ export interface WeeklyPacket {
   /**
    * Escalated queue depth — the denominator for {@link selectedEscalated}.
    *
-   * Only `approve` and `reject` drain this pool; `explain` and `skip` leave the item escalated, and
-   * auto-approval can produce escalations with no human involved. So the queue can exceed what one
-   * sitting shows, and FR-041 requires saying so rather than printing a capped numerator alone.
+   * Only `approve` and `reject` drain this pool, and `skip` records nothing at all, so the queue can
+   * exceed what one sitting shows — FR-041 requires saying so rather than printing a capped
+   * numerator alone. Auto-approval can also produce escalations with no human involved.
+   *
+   * `explain` no longer leaves an item here (#175): it reports that the PROPOSAL could not be
+   * understood, which this lane's question ("retry it or close it") cannot accept, and the lane's
+   * cap meant an item nothing could drain re-rendered at the top of every packet indefinitely. Such
+   * rows are counted under {@link totalAwaitingRewrite} instead.
    */
   readonly totalEscalated: number
   /**
@@ -104,6 +109,15 @@ export interface WeeklyPacket {
   readonly nonActionablePending: number
   /** How many terminal proposals still carry no human reason. */
   readonly totalUnexplained: number
+  /**
+   * Proposals he said he could not evaluate, parked until something rewrites them.
+   *
+   * Disclosed for the same reason every other count here is: these have left the escalated lane,
+   * and a pool that empties without saying where its items went is the silent-truncation failure
+   * FR-041 exists to prevent. Nothing regenerates a description yet (#175), so this number is also
+   * the size of the backlog waiting on that capability.
+   */
+  readonly totalAwaitingRewrite: number
   readonly budget: number
 }
 
@@ -246,7 +260,40 @@ function wasHumanApproved(s: Suggestion): boolean {
  * created to remove, to serve a population of zero.
  */
 function isGateEscalated(s: Suggestion): boolean {
+  if (isAwaitingRewrite(s)) return false
   return escalationKindOf(s) !== null ? isGateExhausted(s) : matchesCensusSignature(s)
+}
+
+/**
+ * Has the human said he cannot evaluate this proposal, and nothing has rewritten it since?
+ *
+ * The escalated lane asks "retry it or close it" at `Number.MAX_SAFE_INTEGER`, and it is capped at
+ * the weekly budget — so a lane at or under the cap re-renders IN FULL every week whatever the
+ * sort. `explain` is a non-decision by design and preserves status, which is right: the idea was
+ * not judged bad, the proposal text was. The combination is a loop with no exit. The one honest
+ * answer to an incomprehensible proposal was the only answer that could not end the question, and a
+ * live instance asked the same such item for five consecutive weeks (#175).
+ *
+ * So an `explain`ed proposal is no longer treated as awaiting a DECISION. It is awaiting a REWRITE,
+ * which is a different state and not one this lane can serve.
+ *
+ * What it deliberately does NOT do is change the status. `needs-human` keeps it out of the
+ * promoter, which auto-approves `pending` rows above the confidence threshold with no human in the
+ * loop — sending an unintelligible proposal back to `pending` would hand it straight to the builder
+ * that already failed on it, unattended. It leaves this lane and nothing else moves.
+ *
+ * It does not vanish either. It keeps a human reason with a non-decision verdict, so the backfill
+ * pool still holds it, where the rotation key sinks it behind every proposal he has never seen —
+ * it comes back when the queue is genuinely empty rather than at the top of the next packet. The
+ * count is reported as {@link WeeklyPacket.totalAwaitingRewrite} so a parked item is disclosed and
+ * not silently dropped, the same discipline every other capped pool here follows.
+ *
+ * NOTE: nothing in the pipeline currently regenerates a proposal's description in response to
+ * this. Until something does, "awaiting a rewrite" means "waiting on a capability that does not
+ * exist yet", and that gap is the remaining half of the fix — tracked in #175.
+ */
+function isAwaitingRewrite(s: Suggestion): boolean {
+  return s.reviewVerdict === 'explain'
 }
 
 /**
@@ -409,9 +456,11 @@ export function selectWeeklyPacket(input: WeeklyPacketInput): WeeklyPacket {
   //
   // CAPPED, with the remainder disclosed. An earlier version left this pool unbounded on the
   // grounds that "both answers now drain it" — which was false: the CLI offers FOUR answers
-  // (approve / reject / explain / skip) and only two drain. `skip` never records a verdict at all
-  // and `explain` takes the non-decision early return, which preserves the status, so the item
-  // stays escalated. Auto-approval is live on the plist, so escalations are PRODUCED with no human
+  // (approve / reject / explain / skip) and only two drain. `skip` never records a verdict at all.
+  // `explain` also took the non-decision early return and left the item here, which is the defect
+  // #175 fixes from the other side: it is now routed out of this lane as awaiting a rewrite,
+  // because the cap below means a lane at or under it re-renders in full every week — so an item
+  // no available answer could drain was guaranteed to return, forever. Auto-approval is live on the plist, so escalations are PRODUCED with no human
   // in the loop while draining requires one — the pool grows on its own. Measured at 41 items, all
   // rendered ahead of the budget-capped pools.
   //
@@ -434,7 +483,8 @@ export function selectWeeklyPacket(input: WeeklyPacketInput): WeeklyPacket {
       // FOURTH PASS — longest-waiting first, then id purely to break ties deterministically.
       //
       // This was `.sort(by id)`, and an id is a random v4 UUID that never changes. Combined with
-      // the cap and the fact that `explain`/`skip` do NOT drain this pool, the same `budget` items
+      // the cap and the fact that `skip` does not drain this pool (and `explain` did not either,
+      // until #175 routed it out), the same `budget` items
       // held the entire window every single week and everything behind them was unreachable —
       // §10.6's "the escalation had no delivery path", restored for the tail. `updatedAt` moves
       // whenever John records anything against an item, so answering rotates it to the back and the
@@ -461,6 +511,7 @@ export function selectWeeklyPacket(input: WeeklyPacketInput): WeeklyPacket {
     totalPending: actionablePending.length,
     nonActionablePending: input.pending.length - actionablePending.length,
     totalUnexplained: unexplained.length,
+    totalAwaitingRewrite: input.terminal.filter(isAwaitingRewrite).length,
     budget,
   }
 }
