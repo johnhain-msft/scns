@@ -161,8 +161,8 @@ export function isProcessAlive(pid: number, kill: KillProbe = process.kill): boo
  * cannot say. Null always degrades to the old liveness-only behaviour.
  *
  * win32 asks WMI/CIM (`Win32_Process`, one PowerShell launch, ~1s — readable
- * even for SYSTEM/elevated processes without admin); linux reads /proc. Other
- * platforms return null rather than parse `ps` output this suite cannot run.
+ * even for SYSTEM/elevated processes without admin); linux reads /proc; darwin
+ * parses `ps -o lstart=`. Other platforms return null.
  */
 export function processStartTimeMs(
   pid: number,
@@ -201,6 +201,25 @@ export function processStartTimeMs(
       if (!Number.isFinite(startTicks) || !Number.isFinite(bootSeconds)) return null
       // USER_HZ is 100 on every mainstream Linux ABI.
       return bootSeconds * 1000 + startTicks * 10
+    }
+    if (platform === 'darwin') {
+      // There is no /proc, and the kernel's real start time (proc_pidinfo) needs
+      // a native binding. `ps -o lstart=` is the portable read, and unlike
+      // win32's ~1s PowerShell launch it costs a ~5ms spawn, so no lease
+      // fast-path is needed to keep it off the every-few-seconds probe. It is
+      // readable for processes this user does not own (verified against pid 1).
+      const res = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+        encoding: 'utf-8',
+        windowsHide: true,
+        timeout: 15_000,
+      })
+      // A dead pid exits 1 with empty stdout; a missing `ps` leaves status null.
+      if (res.status !== 0) return null
+      // Local time with no zone ("Wed Dec 30 10:32:52 2026"), which is what ps
+      // printed, so Date.parse's local reading is correct. The one-second
+      // granularity sits inside PID_REUSE_TOLERANCE_MS, so reuse is still caught.
+      const started = Date.parse(res.stdout.trim())
+      return Number.isFinite(started) ? started : null
     }
   } catch {
     return null
