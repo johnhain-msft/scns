@@ -24,7 +24,10 @@ import { randomUUID } from 'node:crypto'
 import type { createSuggestionStore } from './suggestion-store.js'
 import { type Suggestion, type SuggestionStatus } from './types.js'
 import { selectWeeklyPacket, type WeeklyPacket } from './weekly-review.js'
-import { isGateExhausted as isGateExhaustedItem } from './escalation.js'
+import {
+  isGateExhausted as isGateExhaustedItem,
+  isGateRefused as isGateRefusedItem,
+} from './escalation.js'
 import {
   formatReviewReason,
   parseReviewReason,
@@ -228,7 +231,11 @@ export function recordWeeklyVerdict(
     // finally rules on it, which is the same erasure as the approvals, one seam over. Filed under
     // its own verdict so no consumer counting approvals or rejections can ever pick it up.
     const note_ = recordDecisionRationale(
-      { ...(deps.vault ? { vault: deps.vault } : {}), ...(deps.db ? { db: deps.db } : {}), ...(deps.now ? { now: deps.now } : {}) },
+      {
+        ...(deps.vault ? { vault: deps.vault } : {}),
+        ...(deps.db ? { db: deps.db } : {}),
+        ...(deps.now ? { now: deps.now } : {}),
+      },
       {
         suggestionId: id,
         title: existing.title,
@@ -249,7 +256,8 @@ export function recordWeeklyVerdict(
   if (!hasSubstance(reply)) {
     return {
       ok: false,
-      error: 'a verdict needs a reason — recording it without one would add another unexplained decision',
+      error:
+        'a verdict needs a reason — recording it without one would add another unexplained decision',
     }
   }
   const reason = formatReviewReason({
@@ -271,7 +279,23 @@ export function recordWeeklyVerdict(
   // it, so a reject there is a backfilled opinion, recorded but not acted on. Everything else can
   // still move, and a REFUSAL must always be able to stop work — that is the same defect as
   // finding 1, one seam up.
+  //
+  // FIFTH PASS — the fix above covered ONE of the two escalation kinds, and the lane holds both.
+  //
+  // `escalation.ts` defines the drain action for each: a `gate-exhausted` item only failed to BUILD,
+  // so "retry it" resumes it at `approved` (handled below); a `gate-refused` item was declined by a
+  // safety gate and its PLAN needs re-judging, so the documented action is `repromote` — back to
+  // `pending` for triage. This seam implemented the first and not the second, so an approve on a
+  // `gate-refused` row fell through to `TERMINAL_STATUSES.includes('needs-human')` and preserved
+  // the status. That is the same "approve printed a success line and retried nothing" defect the
+  // comment above says it fixed, surviving for the other half of the lane — and the lane is capped
+  // at `budget`, so a pool at or under the cap re-renders in full every week regardless of how it
+  // is sorted. Rotation cannot help a queue whose items have no exit.
+  //
+  // `repromote` is the store's own operation and already reachable from the dashboard button; the
+  // weekly review simply never called it.
   const isGateExhausted = isGateExhaustedItem(existing)
+  const isGateRefused = isGateRefusedItem(existing)
 
   const status: SuggestionStatus =
     existing.status === 'implemented'
@@ -285,9 +309,14 @@ export function recordWeeklyVerdict(
             'rejected'
           : isGateExhausted
             ? 'approved'
-            : TERMINAL_STATUSES.includes(existing.status)
-              ? existing.status
-              : 'approved'
+            : isGateRefused
+              ? // "Re-judge the plan", per escalation.ts. `pending` is NOT terminal, so the item
+                // leaves the escalated lane on this keystroke and re-enters triage, which is what
+                // approving a gate-refused proposal was always supposed to mean.
+                'pending'
+              : TERMINAL_STATUSES.includes(existing.status)
+                ? existing.status
+                : 'approved'
 
   const written = store.updateStatus(id, status, reason, undefined, {
     reviewVerdict: reply.verdict,
@@ -308,7 +337,11 @@ export function recordWeeklyVerdict(
   // of an approval if the proposal is later implemented. Capturing HERE makes the record independent
   // of whether the proposal ever ships — which is exactly FR-045's point.
   const rationale = recordDecisionRationale(
-    { ...(deps.vault ? { vault: deps.vault } : {}), ...(deps.db ? { db: deps.db } : {}), ...(deps.now ? { now: deps.now } : {}) },
+    {
+      ...(deps.vault ? { vault: deps.vault } : {}),
+      ...(deps.db ? { db: deps.db } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    },
     {
       suggestionId: id,
       title: existing.title,
