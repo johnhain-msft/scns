@@ -210,8 +210,8 @@ describe('createSelfIssueSource.ingest', () => {
 
 describe('parseGithubRepoSlug', () => {
   it('parses HTTPS, SSH, ssh://, no-.git and trailing-slash forms', () => {
-    expect(parseGithubRepoSlug('https://github.com/example-org/Cosmere_RPG.git')).toBe(
-      'example-org/Cosmere_RPG',
+    expect(parseGithubRepoSlug('https://github.com/example-org/Fabrikam_Content.git')).toBe(
+      'example-org/Fabrikam_Content',
     )
     expect(parseGithubRepoSlug('git@github.com:owner/name.git')).toBe('owner/name')
     expect(parseGithubRepoSlug('ssh://git@github.com/owner/name.git')).toBe('owner/name')
@@ -310,9 +310,9 @@ describe('deriveSelfIssueRepoFromGit', () => {
   it('derives the slug from an injected origin URL', async () => {
     const got = await deriveSelfIssueRepoFromGit(
       '/repo',
-      async () => 'https://github.com/example-org/Cosmere_RPG.git',
+      async () => 'https://github.com/example-org/Fabrikam_Content.git',
     )
-    expect(got).toBe('example-org/Cosmere_RPG')
+    expect(got).toBe('example-org/Fabrikam_Content')
   })
 
   it('returns null when the project has no origin remote (exec throws)', async () => {

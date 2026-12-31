@@ -73,7 +73,11 @@ describe('triageProposal', () => {
   })
 
   it('emits a machine reason that names the collision', async () => {
-    const r = await triageProposal(suggestion(), [existing('extension', 'file-management')], vi.fn())
+    const r = await triageProposal(
+      suggestion(),
+      [existing('extension', 'file-management')],
+      vi.fn(),
+    )
     expect(r.machineReason).toContain(DUPLICATE_REASON_PREFIX)
     expect(r.machineReason).toContain('file-management')
   })
@@ -81,12 +85,18 @@ describe('triageProposal', () => {
   // The human: prefix is load-bearing downstream (outcome-writer forwards the same field to the
   // learner), so a machine verdict must stay mechanically separable from one of John's.
   it('never disguises a machine verdict as a human reason', async () => {
-    const r = await triageProposal(suggestion(), [existing('extension', 'file-management')], vi.fn())
+    const r = await triageProposal(
+      suggestion(),
+      [existing('extension', 'file-management')],
+      vi.fn(),
+    )
     expect(r.machineReason?.startsWith('human:')).toBe(false)
   })
 
   it('resolves an inconclusive scan to duplicate when the neutral check finds overlap', async () => {
-    const ask = vi.fn().mockResolvedValue('DUPLICATE: the host tool already edits and creates files')
+    const ask = vi
+      .fn()
+      .mockResolvedValue('DUPLICATE: the host tool already edits and creates files')
     const r = await triageProposal(suggestion(), [existing('extension', 'code-search')], ask)
     expect(r.outcome).toBe('duplicate')
     expect(r.machineReason).toContain('already edits and creates files')
@@ -133,7 +143,9 @@ describe('classifyProposal — an artifact and a work item are not the same ques
       SuggestionType.Agent,
       SuggestionType.GithubAction,
     ]) {
-      expect(classifyProposal(suggestion({ type: t, title: 'Create X helper skill' }))).toBe('artifact')
+      expect(classifyProposal(suggestion({ type: t, title: 'Create X helper skill' }))).toBe(
+        'artifact',
+      )
     }
   })
 
@@ -144,16 +156,18 @@ describe('classifyProposal — an artifact and a work item are not the same ques
       'Document the external health-watchdog env knobs and kill-switch',
       'Strengthen scns-dev prompt: require a final `git add -A` before exit',
     ]) {
-      expect(
-        classifyProposal(suggestion({ type: SuggestionType.AgenticWorkflow, title })),
-      ).toBe('work-item')
+      expect(classifyProposal(suggestion({ type: SuggestionType.AgenticWorkflow, title }))).toBe(
+        'work-item',
+      )
     }
   })
 
   // NEGATIVE CONTROL: same type, but this one really is proposing a new artifact.
   it('still calls a "create a workflow" proposal an artifact', () => {
     expect(
-      classifyProposal(suggestion({ type: SuggestionType.AgenticWorkflow, title: 'Create workflow for lethe' })),
+      classifyProposal(
+        suggestion({ type: SuggestionType.AgenticWorkflow, title: 'Create workflow for contoso' }),
+      ),
     ).toBe('artifact')
   })
 })
@@ -208,7 +222,11 @@ describe('triageProposal on a work item', () => {
 
   // The exact regression: a work item must never be killed by the capability answer.
   it('ignores a capability-style DUPLICATE answer for a work item', async () => {
-    const r = await triageProposal(workItem, [], async () => 'DUPLICATE: you can already edit files')
+    const r = await triageProposal(
+      workItem,
+      [],
+      async () => 'DUPLICATE: you can already edit files',
+    )
     expect(r.outcome).not.toBe('duplicate')
   })
 })

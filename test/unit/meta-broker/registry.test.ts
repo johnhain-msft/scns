@@ -270,11 +270,11 @@ describe('removeProject', () => {
 describe('meta-broker registry — per-project self-issue repo (Track-2)', () => {
   it('round-trips selfIssueRepo and defaults it to null', () => {
     registerProject(db, {
-      projectId: 'cosmere',
-      projectRoot: '/abs/cosmere',
-      selfIssueRepo: 'example-org/Cosmere_RPG',
+      projectId: 'fabrikam',
+      projectRoot: '/abs/fabrikam',
+      selfIssueRepo: 'example-org/Fabrikam_Content',
     })
-    expect(getProject(db, 'cosmere')!.selfIssueRepo).toBe('example-org/Cosmere_RPG')
+    expect(getProject(db, 'fabrikam')!.selfIssueRepo).toBe('example-org/Fabrikam_Content')
 
     registerProject(db, { projectId: 'no-repo', projectRoot: '/abs/x' })
     expect(getProject(db, 'no-repo')!.selfIssueRepo).toBeNull()
@@ -416,20 +416,20 @@ describe('meta-broker registry — target graph (#63)', () => {
 describe('resolveProjectForPath — walk-up matching (W5 routing)', () => {
   it('resolves the exact project root', () => {
     registerProject(db, {
-      projectId: 'cosmere',
-      projectRoot: '/Users/j/Coding_Projects/Cosmere_RPG',
+      projectId: 'fabrikam',
+      projectRoot: '/Users/j/Coding_Projects/Fabrikam_Content',
     })
-    const hit = resolveProjectForPath(db, '/Users/j/Coding_Projects/Cosmere_RPG')
-    expect(hit?.projectId).toBe('cosmere')
+    const hit = resolveProjectForPath(db, '/Users/j/Coding_Projects/Fabrikam_Content')
+    expect(hit?.projectId).toBe('fabrikam')
   })
 
   it('resolves a subdirectory of a registered root (walk-up)', () => {
     registerProject(db, {
-      projectId: 'cosmere',
-      projectRoot: '/Users/j/Coding_Projects/Cosmere_RPG',
+      projectId: 'fabrikam',
+      projectRoot: '/Users/j/Coding_Projects/Fabrikam_Content',
     })
-    const hit = resolveProjectForPath(db, '/Users/j/Coding_Projects/Cosmere_RPG/src/deep/dir')
-    expect(hit?.projectId).toBe('cosmere')
+    const hit = resolveProjectForPath(db, '/Users/j/Coding_Projects/Fabrikam_Content/src/deep/dir')
+    expect(hit?.projectId).toBe('fabrikam')
   })
 
   it('picks the deepest match when roots nest', () => {
@@ -441,8 +441,8 @@ describe('resolveProjectForPath — walk-up matching (W5 routing)', () => {
 
   it('returns null for an unregistered path', () => {
     registerProject(db, {
-      projectId: 'cosmere',
-      projectRoot: '/Users/j/Coding_Projects/Cosmere_RPG',
+      projectId: 'fabrikam',
+      projectRoot: '/Users/j/Coding_Projects/Fabrikam_Content',
     })
     expect(resolveProjectForPath(db, '/Users/j/Elsewhere/repo')).toBeNull()
   })

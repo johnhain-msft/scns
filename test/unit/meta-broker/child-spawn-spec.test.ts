@@ -98,8 +98,8 @@ describe('buildChildSpawnSpec', () => {
     expect(
       buildChildSpawnSpec({ ...base, selfIssueRepo: '  ' }).env.SCNS_SELF_ISSUE_REPO,
     ).toBeUndefined()
-    const withRepo = buildChildSpawnSpec({ ...base, selfIssueRepo: 'example-org/Cosmere_RPG' })
-    expect(withRepo.env.SCNS_SELF_ISSUE_REPO).toBe('example-org/Cosmere_RPG')
+    const withRepo = buildChildSpawnSpec({ ...base, selfIssueRepo: 'example-org/Fabrikam_Content' })
+    expect(withRepo.env.SCNS_SELF_ISSUE_REPO).toBe('example-org/Fabrikam_Content')
   })
 
   // #63: write_target_repo supersedes self_issue_repo; the child still receives

@@ -13,7 +13,7 @@
  *   reason 'gate-scripts-removed' before the npm steps run. This is a
  *   John-approved hardening, not a silent one (AGENTS.md rule 12).
  *
- * The content-repo weakening (no package.json in HEAD at all — Cosmere_RPG
+ * The content-repo weakening (no package.json in HEAD at all — Fabrikam_Content
  * shape) is INTENDED and must stay finding-free (it fixed 229/230
  * environmental failures; see quality-gate-arbiter.non-npm.test.ts).
  */

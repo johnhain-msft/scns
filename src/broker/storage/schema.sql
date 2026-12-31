@@ -72,7 +72,7 @@ CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to);
 -- idx_tasks_dispatch_lookup: on an existing database the IF-NOT-EXISTS
 -- table create above is skipped, so an index here would reference a column
 -- that does not exist yet and abort the whole schema exec (this crash-looped
--- the live Cosmere child broker on 2026-09-17).
+-- the live Fabrikam child broker on 2026-09-17).
 
 -- Message embeddings for semantic search
 CREATE TABLE IF NOT EXISTS message_embeddings (

@@ -24,12 +24,12 @@ what keeps a self-improving install's artifacts off the public repo structurally
 than by habit.
 
 **Allowlist gate.** A child ingests ONLY issues carrying at least one label from its
-`SCNS_SELF_ISSUE_LABELS` allowlist (comma-separated env). The Cosmere child's allowlist is
+`SCNS_SELF_ISSUE_LABELS` allowlist (comma-separated env). The Fabrikam child's allowlist is
 `scns-auto`. An issue without an allowlisted label is INVISIBLE to that child — it is
 filtered out before priority is even considered.
 
 > **Superseded note (2026-08-10 → 2026-08-14):** an earlier revision of this doc called the
-> unlabelled issues #12–#14 in the Cosmere child's (private) repo a "live blind spot" and suggested
+> unlabelled issues #12–#14 in the Fabrikam child's (private) repo a "live blind spot" and suggested
 > labelling them or widening the allowlist. John decided otherwise on 2026-08-14: those are
 > HUMAN-OWNED guardrail issues and their missing label is deliberate. See section 4 for the
 > full label-routing policy.
@@ -48,7 +48,7 @@ filtered out before priority is even considered.
 `enhancement`) passed the allowlist but mapped to Normal — and before the R1 fix the
 brain's Consolidate branch preempted Normal tasks on every wake whenever consolidation
 looked stale, so such issues sat in the queue forever (13,825+ consecutive consolidate
-decisions on the Cosmere child). R1 closed this: a gate-blocked consolidation now falls
+decisions on the Fabrikam child). R1 closed this: a gate-blocked consolidation now falls
 through to task processing. The label mapping itself is unchanged — `scns-auto` alone
 still means Normal, which is correct now that Normal tasks actually dispatch.
 
@@ -114,7 +114,7 @@ to file issues correctly from this section alone.
    `scns-auto` deliberately. Never add `scns-auto` to an EXISTING issue on SCNS's behalf —
    if an issue seems like it should be automated, say so in a comment and let John label it.
 2. **A missing label is a decision, not an oversight.** HUMAN-OWNED guardrail issues (e.g.
-   the Cosmere child's #12–#14) omit the label on purpose. Do not "fix" an unlabelled issue by
+   the Fabrikam child's #12–#14) omit the label on purpose. Do not "fix" an unlabelled issue by
    labelling it, and do not treat unlabelled issues as a backlog bug.
 3. **One narrow exception for audits filing NEW issues:** an audit may create a new issue
    carrying `scns-auto` directly ONLY when the issue is well-specified and machine-safe —

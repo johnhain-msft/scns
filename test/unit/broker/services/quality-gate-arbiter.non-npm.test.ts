@@ -1,14 +1,14 @@
 /**
  * G2 (scns#36 handoff) — the exit-254 worktree build failure was ENVIRONMENTAL.
  *
- * Live evidence 2026-08-10 (Cosmere child, port 3500): ALL five gate attempts
+ * Live evidence 2026-08-10 (Fabrikam child, port 3500): ALL five gate attempts
  * that night — and 229/230 historically — failed with the byte-identical
  * signature `Build failed in worktree (exit 254): no stderr`, preceded by
  * `worktree_provisioning {npmStrategy:"symlink", linked:false,
  * reason:"src-missing"}`.
  *
  * Root cause (reproduced 1:1 on 2026-08-10): the child's projectRoot
- * (~/Coding_Projects/Cosmere_RPG) is NOT an npm project — no package.json, no
+ * (~/Coding_Projects/Fabrikam_Content) is NOT an npm project — no package.json, no
  * node_modules. `npm run build --silent` with no package.json anywhere up the
  * tree exits 254 (observed and reproduced; with one higher up the tree npm
  * instead reports a missing script, exit 1 — the stray exit-1 events), and
@@ -113,7 +113,7 @@ function completion(): TeamCompletionData {
   }
 }
 
-describe('QualityGateArbiter — non-npm project (Cosmere_RPG shape)', () => {
+describe('QualityGateArbiter — non-npm project (Fabrikam_Content shape)', () => {
   let testDb: TestDb
   let tmpRoot: string
   let projectRoot: string
@@ -172,10 +172,9 @@ describe('QualityGateArbiter — non-npm project (Cosmere_RPG shape)', () => {
     arbiter.stop()
 
     const row = testDb.db
-      .prepare<
-        [],
-        { output: string | null }
-      >('SELECT output FROM quality_checks ORDER BY id DESC LIMIT 1')
+      .prepare<[], { output: string | null }>(
+        'SELECT output FROM quality_checks ORDER BY id DESC LIMIT 1',
+      )
       .get()
     const output = row?.output ?? ''
     expect(output).toMatch(/non-npm project.*skipped/i)

@@ -53,8 +53,8 @@ describe('resolveReviewCommand', () => {
     // broker's environment. `resolveScnsHome()` (src/shared/scns-home.ts:17) falls back to
     // `homedir()`, so a broker running under a non-default SCNS_HOME would render its packet from
     // that home and then open a window reviewing a DIFFERENT one. The live singleton sets no
-    // SCNS_HOME so it is unaffected, but the child brokers do (the Cosmere broker on :3500 runs
-    // under `~/.session-broker/projects/cosmere-rpg-.../`), and a review of the wrong corpus is
+    // SCNS_HOME so it is unaffected, but the child brokers do (the Fabrikam broker on :3500 runs
+    // under `~/.session-broker/projects/fabrikam-content-.../`), and a review of the wrong corpus is
     // worse than no review because its labels would be attributed to the wrong project.
     const cmd = resolveReviewCommand({
       execPath: NODE,

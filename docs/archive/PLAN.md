@@ -681,11 +681,11 @@ SCNS runs on your Claude Code Max plan. No API billing — but rate limits are r
 
 ---
 
-### Phase 10: External Tool Integration (Hermes + OpenClaw + Discord)
+### Phase 10: External Tool Integration (the Fabrikam agent + OpenClaw + Discord)
 
-**Goal**: Make Hermes, OpenClaw, and Discord fully operational — each tool works independently AND together. The broker doesn't replace these tools; it's the coordination layer that automatically routes tasks to whichever runtime is best suited, forces communication between agents, and turns tools on/off as needed.
+**Goal**: Make the Fabrikam agent, OpenClaw, and Discord fully operational — each tool works independently AND together. The broker doesn't replace these tools; it's the coordination layer that automatically routes tasks to whichever runtime is best suited, forces communication between agents, and turns tools on/off as needed.
 
-**Prerequisites**: Hermes cloned to `~/Coding_Projects/hermes-agent/` (venv + locked config). OpenClaw installed globally (locked config). Both are inert until this phase activates them.
+**Prerequisites**: the Fabrikam agent cloned to `~/Coding_Projects/fabrikam-agent/` (venv + locked config). OpenClaw installed globally (locked config). Both are inert until this phase activates them.
 
 **Key Principle**: Each tool must be fully set up and functional on its own FIRST. Broker integration is the glue that lets them cooperate — not a replacement for the tools themselves.
 
@@ -697,17 +697,17 @@ SCNS runs on your Claude Code Max plan. No API billing — but rate limits are r
 - [ ] `scns init` command that creates `~/.scns/SOUL.md` and `~/.scns/USER.md` interactively
 - [ ] Validation: SOUL.md loaded and enforced on every brain agent wake cycle
 - [ ] Validation: USER.md loaded and available to all subsystems (observe, suggest, brain)
-- [ ] SOUL.md shared with Hermes/OpenClaw — consistent personality across all runtimes
-- [ ] USER.md provides tool-specific config sections (Hermes prefs, OpenClaw prefs, Discord prefs)
+- [ ] SOUL.md shared with the Fabrikam agent/OpenClaw — consistent personality across all runtimes
+- [ ] USER.md provides tool-specific config sections (the Fabrikam agent prefs, OpenClaw prefs, Discord prefs)
 
-**10b — Hermes Standalone Setup**
-- [ ] Hermes configuration profile — model selection, tool permissions, skill definitions (all in-house, no external)
-- [ ] Hermes skill authoring — create custom skills for SCNS use cases (research, code review, documentation)
-- [ ] Hermes user modeling — feed USER.md into Hermes persistent memory so it knows the user
-- [ ] Hermes CLI wrapper — `scns hermes <command>` for direct Hermes interaction independent of broker
-- [ ] Hermes standalone tests — verify Hermes runs, executes skills, produces output without broker
+**10b — the Fabrikam agent Standalone Setup**
+- [ ] the Fabrikam agent configuration profile — model selection, tool permissions, skill definitions (all in-house, no external)
+- [ ] the Fabrikam agent skill authoring — create custom skills for SCNS use cases (research, code review, documentation)
+- [ ] the Fabrikam agent user modeling — feed USER.md into the Fabrikam agent persistent memory so it knows the user
+- [ ] the Fabrikam agent CLI wrapper — `scns hermes <command>` for direct the Fabrikam agent interaction independent of broker
+- [ ] the Fabrikam agent standalone tests — verify the Fabrikam agent runs, executes skills, produces output without broker
 - [ ] Security: verify locked config on every spawn (reject if plugins/network re-enabled)
-- [ ] Security: Hermes runs in restricted venv — no system PATH access, no pip install at runtime
+- [ ] Security: the Fabrikam agent runs in restricted venv — no system PATH access, no pip install at runtime
 
 **10c — OpenClaw Standalone Setup**
 - [ ] OpenClaw configuration profile — session settings, tool permissions, workspace rules
@@ -721,27 +721,27 @@ SCNS runs on your Claude Code Max plan. No API billing — but rate limits are r
 - [ ] Discord bot setup (reference: `~/Documents/Coding_Projects` discord implementation)
 - [ ] Discord bot standalone — works independently as a command interface to SCNS
 - [ ] Session control via Discord commands (`/scns status`, `/scns team list`, `/scns wake`)
-- [ ] User can interact with Hermes directly via Discord (no broker required)
+- [ ] User can interact with the Fabrikam agent directly via Discord (no broker required)
 - [ ] User can interact with OpenClaw directly via Discord (no broker required)
 - [ ] Security: Discord bot token in env var only, no hardcoded tokens
 - [ ] Security: command allowlist — only approved commands accepted from Discord
 
 **10e — Broker Bridges (automatic coordination)**
-- [ ] Hermes subprocess adapter — broker spawns Hermes as child process with locked config
-- [ ] Hermes ↔ broker message bus bridge (JSON protocol over stdin/stdout)
-- [ ] Hermes Agent Card registration — capabilities advertised to broker on spawn
+- [ ] the Fabrikam agent subprocess adapter — broker spawns the Fabrikam agent as child process with locked config
+- [ ] the Fabrikam agent ↔ broker message bus bridge (JSON protocol over stdin/stdout)
+- [ ] the Fabrikam agent Agent Card registration — capabilities advertised to broker on spawn
 - [ ] OpenClaw subprocess adapter — broker spawns OpenClaw sessions
 - [ ] OpenClaw ↔ broker message bus bridge (JSON protocol)
 - [ ] OpenClaw Agent Card registration — capabilities advertised to broker on spawn
 - [ ] Discord ↔ broker message bus bridge (bidirectional message routing)
-- [ ] Cross-session communication: Claude Code ↔ Copilot ↔ Hermes ↔ OpenClaw via any transport
+- [ ] Cross-session communication: Claude Code ↔ Copilot ↔ the Fabrikam agent ↔ OpenClaw via any transport
 - [ ] All tool output passes through privacy filter + sanitization before storage
 
 **10f — Smart Task Routing + Multi-Runtime Orchestration**
 - [ ] Task router: brain agent classifies tasks → routes to best-suited runtime automatically
-- [ ] Routing heuristics: Hermes for research/skills, OpenClaw for multi-channel, Claude/Copilot for code
-- [ ] Unified agent spawner: broker can spawn ANY runtime (Claude Code, Copilot, Hermes, OpenClaw)
-- [ ] Cross-runtime team composition: teams mix agent types (e.g., Hermes researcher + Claude implementer)
+- [ ] Routing heuristics: the Fabrikam agent for research/skills, OpenClaw for multi-channel, Claude/Copilot for code
+- [ ] Unified agent spawner: broker can spawn ANY runtime (Claude Code, Copilot, the Fabrikam agent, OpenClaw)
+- [ ] Cross-runtime team composition: teams mix agent types (e.g., the Fabrikam agent researcher + Claude implementer)
 - [ ] Broker turns tools on/off as needed — idle tools are stopped, hot tools are spawned on demand
 - [ ] Transport fallback chain: broker message bus (local) → trackpad/.md files (durable) → Discord (remote)
 - [ ] Durable multi-session: sessions survive restarts via broker state + Discord reconnection
@@ -750,9 +750,9 @@ SCNS runs on your Claude Code Max plan. No API billing — but rate limits are r
 
 **Unit tests**:
 - [ ] SOUL.md/USER.md template generation and validation
-- [ ] Hermes standalone adapter (spawn, run skill, kill)
+- [ ] the Fabrikam agent standalone adapter (spawn, run skill, kill)
 - [ ] OpenClaw standalone adapter (spawn, create session, kill)
-- [ ] Hermes subprocess bridge (stdin/stdout JSON protocol)
+- [ ] the Fabrikam agent subprocess bridge (stdin/stdout JSON protocol)
 - [ ] OpenClaw subprocess bridge (JSON protocol)
 - [ ] Config integrity checks (detect tampering)
 - [ ] Discord message serialization/deserialization
@@ -761,20 +761,20 @@ SCNS runs on your Claude Code Max plan. No API billing — but rate limits are r
 - [ ] Transport fallback chain (local → durable → remote)
 
 **Integration tests**:
-- [ ] Hermes standalone: spawn → run skill → get output (no broker)
+- [ ] the Fabrikam agent standalone: spawn → run skill → get output (no broker)
 - [ ] OpenClaw standalone: spawn → create session → get output (no broker)
-- [ ] Hermes via broker: spawn → register → receive task → complete → result stored
+- [ ] the Fabrikam agent via broker: spawn → register → receive task → complete → result stored
 - [ ] OpenClaw via broker: spawn → register → session rotation → handoff preserved
 - [ ] Discord standalone: send command → tool executes → response posted (no broker)
 - [ ] Discord via broker: send command → broker routes → response posted
-- [ ] Mixed team: spawn Hermes + Claude agents → tasks distributed by router → all complete
+- [ ] Mixed team: spawn the Fabrikam agent + Claude agents → tasks distributed by router → all complete
 - [ ] Config tampering: modify locked config → spawn rejected with security alert
 - [ ] Transport fallback: broker down → communication falls back to .md files → still works
 
 **E2E tests**:
-- [ ] Full flow: user sends Discord command → brain agent creates team → Hermes + OpenClaw + Claude agents spawned → tasks routed by type → research completes → result posted to Discord
+- [ ] Full flow: user sends Discord command → brain agent creates team → the Fabrikam agent + OpenClaw + Claude agents spawned → tasks routed by type → research completes → result posted to Discord
 - [ ] Session durability: kill agent mid-task → respawn → resume from broker state → complete
-- [ ] Independent operation: broker stopped → Hermes and OpenClaw still work via Discord + direct CLI
+- [ ] Independent operation: broker stopped → the Fabrikam agent and OpenClaw still work via Discord + direct CLI
 
 **Gate**: All tests pass. Each tool works standalone. Mixed-runtime team completes a real task end-to-end. Discord round-trip works. Tools function independently when broker is down.
 

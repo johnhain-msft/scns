@@ -81,7 +81,7 @@ const realTurns = [
   {
     session: SESSION,
     idx: 4,
-    msg: "i'm working onn fixing cosmere right now",
+    msg: "i'm working onn fixing fabrikam right now",
     ts: '2026-07-17T14:20:00.000Z',
   },
   {

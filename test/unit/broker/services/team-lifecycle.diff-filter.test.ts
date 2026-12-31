@@ -112,63 +112,63 @@ function seedRepoWithBridgedNodeModules(): { repoDir: string } {
 describeIfSymlink(
   'defaultCollectStagedDiff — node_modules pathspec filter (postmortem qc=c2d6b26d)',
   () => {
-  it('strips the bridged node_modules symlink from the collected diff while preserving the real change', () => {
-    const { repoDir } = seedRepoWithBridgedNodeModules()
+    it('strips the bridged node_modules symlink from the collected diff while preserving the real change', () => {
+      const { repoDir } = seedRepoWithBridgedNodeModules()
 
-    const diff = defaultCollectStagedDiff(repoDir)
+      const diff = defaultCollectStagedDiff(repoDir)
 
-    // The legitimate change must still be present.
-    expect(diff).toContain('feature.ts')
-    expect(diff).toMatch(/export const x = 1/)
+      // The legitimate change must still be present.
+      expect(diff).toContain('feature.ts')
+      expect(diff).toMatch(/export const x = 1/)
 
-    // The bridged symlink must NOT be present in the diff. Both the
-    // bare path and the 120000-mode entry-marker would otherwise
-    // surface in the unfiltered `git diff --cached` output.
-    expect(diff).not.toContain('node_modules')
-    expect(diff).not.toMatch(/new file mode 120000/)
-  })
-
-  it('returns a non-empty diff when both node_modules and a real change are staged', () => {
-    // Regression guard: the pathspec must not over-exclude. As long
-    // as there is at least one legitimate staged change, the diff
-    // must be non-empty so the team-lifecycle controller does NOT
-    // misclassify the completion as `no-diff` (which would skip QG).
-    const { repoDir } = seedRepoWithBridgedNodeModules()
-
-    const diff = defaultCollectStagedDiff(repoDir)
-
-    expect(diff.trim().length).toBeGreaterThan(0)
-  })
-
-  it('negative control: the legacy unfiltered `git diff --cached` DOES include the symlink (proves the pre-fix bug)', () => {
-    // Tripwire: documents the actual qc=c2d6b26d failure mode and
-    // will start failing if the bug ever returns silently — for
-    // example, if someone moves the node_modules pathspec from
-    // defaultCollectStagedDiff to a layer that's bypassed in some
-    // code path. The first positive test above would then start
-    // passing only because this negative control no longer holds.
-    const { repoDir } = seedRepoWithBridgedNodeModules()
-
-    const legacyDiff = execSync('git diff --cached', {
-      cwd: repoDir,
-      encoding: 'utf8',
-      maxBuffer: 2 * 1024 * 1024,
+      // The bridged symlink must NOT be present in the diff. Both the
+      // bare path and the 120000-mode entry-marker would otherwise
+      // surface in the unfiltered `git diff --cached` output.
+      expect(diff).not.toContain('node_modules')
+      expect(diff).not.toMatch(/new file mode 120000/)
     })
 
-    expect(legacyDiff).toContain('node_modules')
-    // The hallmark of a staged symlink — 120000 file mode in the
-    // diff header. This is exactly what `git apply --index` then
-    // tries to recreate inside the QG worktree, and which collides
-    // with the QG-side bridge that already created the symlink.
-    expect(legacyDiff).toMatch(/new file mode 120000/)
-  })
+    it('returns a non-empty diff when both node_modules and a real change are staged', () => {
+      // Regression guard: the pathspec must not over-exclude. As long
+      // as there is at least one legitimate staged change, the diff
+      // must be non-empty so the team-lifecycle controller does NOT
+      // misclassify the completion as `no-diff` (which would skip QG).
+      const { repoDir } = seedRepoWithBridgedNodeModules()
+
+      const diff = defaultCollectStagedDiff(repoDir)
+
+      expect(diff.trim().length).toBeGreaterThan(0)
+    })
+
+    it('negative control: the legacy unfiltered `git diff --cached` DOES include the symlink (proves the pre-fix bug)', () => {
+      // Tripwire: documents the actual qc=c2d6b26d failure mode and
+      // will start failing if the bug ever returns silently — for
+      // example, if someone moves the node_modules pathspec from
+      // defaultCollectStagedDiff to a layer that's bypassed in some
+      // code path. The first positive test above would then start
+      // passing only because this negative control no longer holds.
+      const { repoDir } = seedRepoWithBridgedNodeModules()
+
+      const legacyDiff = execSync('git diff --cached', {
+        cwd: repoDir,
+        encoding: 'utf8',
+        maxBuffer: 2 * 1024 * 1024,
+      })
+
+      expect(legacyDiff).toContain('node_modules')
+      // The hallmark of a staged symlink — 120000 file mode in the
+      // diff header. This is exactly what `git apply --index` then
+      // tries to recreate inside the QG worktree, and which collides
+      // with the QG-side bridge that already created the symlink.
+      expect(legacyDiff).toMatch(/new file mode 120000/)
+    })
   },
 )
 
 /**
  * G3 (scns#36 handoff) — agent runtime logs must not pollute the gate's diff.
  *
- * Live evidence 2026-08-10 (Cosmere child): every `team_completed.stagedDiff`
+ * Live evidence 2026-08-10 (Fabrikam child): every `team_completed.stagedDiff`
  * that night BEGAN with the agents' own log files —
  * `.github/logs/acp-team-sel-brain-*.log` — inflating the diffs to
  * 182KB–733KB. The gate then built and judged a diff polluted with runtime

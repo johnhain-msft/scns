@@ -78,9 +78,11 @@ const mk = (store: ExperienceStore, conversationId: string, queryText: string): 
   })
 
 const col = <T>(store: ExperienceStore, id: number, name: string): T =>
-  (store.db.prepare(`SELECT ${name} AS v FROM retrieval_experience WHERE id = ?`).get(id) as {
-    v: T
-  }).v
+  (
+    store.db.prepare(`SELECT ${name} AS v FROM retrieval_experience WHERE id = ?`).get(id) as {
+      v: T
+    }
+  ).v
 
 // Verbatim from the live store (truncated only in length, not in shape).
 const SUBAGENT_BRIEF =
@@ -155,13 +157,18 @@ describe('findDeliverableGateQuestion — authorship guard on the DELIVERY vehic
     setGateQuestion(store, id, 'Which subsystem do you mean?')
     // machine briefing passes through — no delivery, and crucially NO BURN
     expect(
-      findDeliverableGateQuestion(store, { conversationId: 'sess-A', deliveryPrompt: SUBAGENT_BRIEF }),
+      findDeliverableGateQuestion(store, {
+        conversationId: 'sess-A',
+        deliveryPrompt: SUBAGENT_BRIEF,
+      }),
     ).toBeNull()
     expect(col<number>(store, id, 'gate_delivered')).toBe(0)
     // the next human briefing still gets it
     expect(
-      findDeliverableGateQuestion(store, { conversationId: 'sess-A', deliveryPrompt: HUMAN_TURN_845 })
-        ?.experienceId,
+      findDeliverableGateQuestion(store, {
+        conversationId: 'sess-A',
+        deliveryPrompt: HUMAN_TURN_845,
+      })?.experienceId,
     ).toBe(id)
     store.close()
   })
@@ -171,7 +178,7 @@ describe('COUNTERFACTUAL REPLAY of the live row-843 incident', () => {
   // The real session's human turns, in order, as recorded by the Copilot CLI transcript oracle.
   const CONV = 'sess-843'
   const HUMAN_TURNS = [
-    'Implement the SCNS learning-loop unblock in the repo on branch track2/cosmere-federation-phase1.',
+    'Implement the SCNS learning-loop unblock in the repo on branch track2/fabrikam-federation-phase1.',
     '5000ms is an arbitrary position; however, we donn\u2019t want to cause too much delay during real use.',
     HUMAN_TURN_843,
     HUMAN_TURN_845,
@@ -226,7 +233,9 @@ describe('COUNTERFACTUAL REPLAY of the live row-843 incident', () => {
     })
     expect(answer?.experienceId).toBe(gateId)
     expect(answer?.source).toBe('transcript-oracle:turn-4')
-    expect(settleGateAnswered(store, answer!.experienceId, answer!.answer, answer!.source)).toBe(true)
+    expect(settleGateAnswered(store, answer!.experienceId, answer!.answer, answer!.source)).toBe(
+      true,
+    )
     expect(col<number>(store, gateId, 'human_outcome')).toBe(1.0)
     expect(col<string>(store, gateId, 'elicited_intent')).toBe(HUMAN_TURN_851)
     transcript.close()

@@ -174,7 +174,7 @@ export function defaultCollectStagedDiff(
     // live at `<workingDir>/.github/logs/*.log` (see defaultLogPathFor) and
     // were swept into the index by `git add -A`, so every completion diff
     // BEGAN with the team's own runtime logs (182KB–733KB observed live
-    // 2026-08-10 on the Cosmere child). Excluding at collection time also
+    // 2026-08-10 on the Fabrikam child). Excluding at collection time also
     // covers logs the agent staged itself.
     const out = exec(
       // Double quotes, not single: execSync goes through cmd.exe on win32,

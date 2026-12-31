@@ -217,7 +217,7 @@ describe('sibling dedup — two proposals for the same thing must not both reach
     const a = randomUUID()
     const b = randomUUID()
     store.save(sugg({ id: a, title: 'Create CI/CD workflow for scns', confidence: 0.8 }))
-    store.save(sugg({ id: b, title: 'Create CI/CD workflow for hermes-agent', confidence: 0.8 }))
+    store.save(sugg({ id: b, title: 'Create CI/CD workflow for fabrikam-agent', confidence: 0.8 }))
 
     const r = await triagePendingProposals({
       store,
@@ -250,12 +250,16 @@ describe('sibling dedup must never delete a whole project', () => {
     const h1 = randomUUID()
     const h2 = randomUUID()
     const l1 = randomUUID()
-    store.save(sugg({ id: h1, title: 'Create CI/CD workflow for hermes-agent', confidence: 0.8 }))
+    store.save(sugg({ id: h1, title: 'Create CI/CD workflow for fabrikam-agent', confidence: 0.8 }))
     store.save(
-      sugg({ id: h2, title: 'Create CI/CD with test workflow for hermes-agent', confidence: 0.4 }),
+      sugg({
+        id: h2,
+        title: 'Create CI/CD with test workflow for fabrikam-agent',
+        confidence: 0.4,
+      }),
     )
     store.save(
-      sugg({ id: l1, title: 'Create CI/CD with test workflow for lethe', confidence: 0.5 }),
+      sugg({ id: l1, title: 'Create CI/CD with test workflow for contoso', confidence: 0.5 }),
     )
 
     await triagePendingProposals({ store, roots, askNeutral: vi.fn().mockResolvedValue('NOVEL') })
