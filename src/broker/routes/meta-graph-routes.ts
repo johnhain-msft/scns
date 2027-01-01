@@ -18,6 +18,7 @@ import Database from 'better-sqlite3'
 import { logger } from '../../shared/logger.js'
 import { resolveScnsHome } from '../../shared/scns-home.js'
 import { readAffectStateDigest } from '../../affect/state-digest.js'
+import { cleanAskHits } from '../../meta-broker/ask-hygiene.js'
 import { listProjects, type ProjectRow } from '../../meta-broker/registry.js'
 import {
   getGraphOverview,
@@ -249,11 +250,23 @@ export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRou
       }
     }
 
+    // Merge-side hygiene (#179/#180/#181): relevance floor, duplicate
+    // collapse, rollup downweighting, frontmatter strip, word-safe snippets.
+    // A brain whose hits all fall below the floor stays in the answer list
+    // with empty hits, so the surfaces can say "nothing relevant" honestly.
+    const cleanedAnswers = answers.map((a) => ({
+      projectId: a.projectId,
+      hits: cleanAskHits(question, a.hits, topK, process.env),
+    }))
+
     res.status(200).json({
       available: true,
       question,
-      answers,
-      global: globalHits === null ? { queried: false } : { queried: true, hits: globalHits },
+      answers: cleanedAnswers,
+      global:
+        globalHits === null
+          ? { queried: false }
+          : { queried: true, hits: cleanAskHits(question, globalHits, topK, process.env) },
       skipped: [...skipped, ...unreachable],
       state,
     })

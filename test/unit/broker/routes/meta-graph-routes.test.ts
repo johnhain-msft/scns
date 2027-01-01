@@ -86,6 +86,25 @@ function startRecorderChild(): Promise<RecorderChild> {
   })
 }
 
+/** A child whose /api/memory/search returns exactly the given results. */
+function startChildWith(
+  results: Array<Record<string, unknown>>,
+): Promise<{ server: Server; port: number }> {
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    res.setHeader('Content-Type', 'application/json')
+    if (req.url?.startsWith('/api/memory/search')) {
+      res.end(JSON.stringify({ results }))
+      return
+    }
+    res.end(JSON.stringify({ status: 'ready' }))
+  })
+  return new Promise((resolve) => {
+    server.listen(0, () => {
+      resolve({ server, port: (server.address() as { port: number }).port })
+    })
+  })
+}
+
 describe('meta coordination graph routes (GET /api/meta/graph/*)', () => {
   let db: Database.Database
   let broker: BrokerServer
@@ -259,6 +278,103 @@ describe('meta coordination graph routes (GET /api/meta/graph/*)', () => {
     expect(globalAnswer.hits[0]!.snippet).toContain('global knowledge')
     expect(calls).toHaveLength(1)
     expect(calls[0]!.opts).toEqual({ skipExperience: true })
+  })
+
+  it('cleans ask hits: floor drops noise, dups collapse, frontmatter strips (#179/#180/#181)', async () => {
+    const lesson =
+      'User request: why did the broker deploy fail today? The restart script never rebuilds.'
+    const child = await startChildWith([
+      { chunkId: 1, filePath: 'monthly/2026-05.md', content: lesson, score: 0.5 },
+      { chunkId: 2, filePath: 'monthly/2026-06.md', content: lesson, score: 0.49 },
+      {
+        chunkId: 3,
+        filePath: 'daily/2026-12-01.md',
+        content:
+          '---\nid: n1\ntype: project\n---\n\nThe broker deploy failed because the restart script never rebuilds the dist.',
+        score: 0.9,
+      },
+      {
+        chunkId: 4,
+        filePath: 'decisions/reject.md',
+        content: 'Rejected: create workflow automation for the game project.',
+        score: 0.036,
+      },
+    ])
+    try {
+      seedRegistry(child.port)
+      const res = await request(
+        server,
+        `/api/meta/graph/ask?q=${encodeURIComponent('why does the broker deploy keep failing')}`,
+      )
+      expect(res.status).toBe(200)
+      const hits = res.body.answers[0].hits as Array<{
+        filePath: string
+        snippet: string
+        recurrence?: number
+      }>
+      expect(hits.some((h) => h.filePath === 'decisions/reject.md')).toBe(false)
+      const primary = hits.find((h) => h.filePath === 'daily/2026-12-01.md')
+      expect(primary).toBeDefined()
+      expect(primary!.snippet.startsWith('The broker deploy failed')).toBe(true)
+      const rollups = hits.filter((h) => h.filePath.startsWith('monthly/'))
+      expect(rollups).toHaveLength(1)
+      expect(rollups[0]!.recurrence).toBe(2)
+      expect(hits[0]!.filePath).toBe('daily/2026-12-01.md')
+    } finally {
+      await new Promise<void>((resolve) => child.server.close(() => resolve()))
+    }
+  })
+
+  it('a brain whose hits all fall below the floor stays listed with empty hits', async () => {
+    const child = await startChildWith([
+      {
+        chunkId: 4,
+        filePath: 'decisions/reject.md',
+        content: 'Rejected: create workflow automation for the game project.',
+        score: 0.036,
+      },
+    ])
+    try {
+      seedRegistry(child.port)
+      const res = await request(
+        server,
+        `/api/meta/graph/ask?q=${encodeURIComponent('newsletter cron schedule timing')}`,
+      )
+      expect(res.status).toBe(200)
+      const answers = res.body.answers as Array<{ projectId: string; hits: unknown[] }>
+      expect(answers).toHaveLength(1)
+      expect(answers[0]!.projectId).toBe('atlas')
+      expect(answers[0]!.hits).toEqual([])
+    } finally {
+      await new Promise<void>((resolve) => child.server.close(() => resolve()))
+    }
+  })
+
+  it('SCNS_ASK_RELEVANCE=0 restores the unfloored merge', async () => {
+    const child = await startChildWith([
+      {
+        chunkId: 4,
+        filePath: 'decisions/reject.md',
+        content: 'Rejected: create workflow automation for the game project.',
+        score: 0.036,
+      },
+    ])
+    const leverBefore = process.env['SCNS_ASK_RELEVANCE']
+    process.env['SCNS_ASK_RELEVANCE'] = '0'
+    try {
+      seedRegistry(child.port)
+      const res = await request(
+        server,
+        `/api/meta/graph/ask?q=${encodeURIComponent('newsletter cron schedule timing')}`,
+      )
+      const hits = res.body.answers[0].hits as Array<{ filePath: string }>
+      expect(hits).toHaveLength(1)
+      expect(hits[0]!.filePath).toBe('decisions/reject.md')
+    } finally {
+      if (leverBefore === undefined) delete process.env['SCNS_ASK_RELEVANCE']
+      else process.env['SCNS_ASK_RELEVANCE'] = leverBefore
+      await new Promise<void>((resolve) => child.server.close(() => resolve()))
+    }
   })
 
   // ── W5 — ask-channel affect: owning-broker folds, the fan-out never ──

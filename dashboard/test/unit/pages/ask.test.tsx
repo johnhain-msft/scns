@@ -129,6 +129,67 @@ describe('AskPage', () => {
     })
   })
 
+  it('names brains that answered with nothing relevant (quiet, not hidden)', async () => {
+    server.use(
+      http.get(`${BROKER_URL}/api/meta/graph/ask`, () =>
+        HttpResponse.json({
+          available: true,
+          question: 'x',
+          answers: [
+            {
+              projectId: 'recipes',
+              hits: [{ filePath: 'notes/pie.md', snippet: 'cherry pie from March', score: null }],
+            },
+            { projectId: 'trips', hits: [] },
+          ],
+          global: { queried: true, hits: [] },
+          skipped: [],
+          state: null,
+        }),
+      ),
+    )
+    renderWithProviders(<AskPage />)
+    await ask('what pie did we like')
+    await waitFor(() => {
+      expect(screen.getByText(/the recipes brain says:/i)).toBeInTheDocument()
+    })
+    expect(
+      screen.getByText(/nothing relevant from: the trips brain, the shared brain/i),
+    ).toBeInTheDocument()
+  })
+
+  it('shows how often a collapsed duplicate was seen', async () => {
+    server.use(
+      http.get(`${BROKER_URL}/api/meta/graph/ask`, () =>
+        HttpResponse.json({
+          available: true,
+          question: 'x',
+          answers: [
+            {
+              projectId: 'recipes',
+              hits: [
+                {
+                  filePath: 'monthly/2026-05.md',
+                  snippet: 'a recurring lesson',
+                  score: null,
+                  recurrence: 5,
+                },
+              ],
+            },
+          ],
+          global: { queried: false },
+          skipped: [],
+          state: null,
+        }),
+      ),
+    )
+    renderWithProviders(<AskPage />)
+    await ask('recurring lesson')
+    await waitFor(() => {
+      expect(screen.getByText(/\(seen 5x\)/i)).toBeInTheDocument()
+    })
+  })
+
   it('translates the dark 404 into a person sentence', async () => {
     server.use(
       http.get(`${BROKER_URL}/api/meta/graph/ask`, () =>

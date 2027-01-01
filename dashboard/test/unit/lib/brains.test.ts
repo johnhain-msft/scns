@@ -5,6 +5,7 @@ import {
   personStatus,
   personUnavailable,
   renderStateLine,
+  truncateSnippetAtWord,
 } from '@/lib/brains'
 import type { MetaProjectsResponse } from '@/lib/api'
 
@@ -148,5 +149,20 @@ describe('personUnavailable', () => {
     ).toContain('still getting organized')
     expect(personUnavailable('registry-error: locked')).not.toContain('registry')
     expect(personUnavailable(undefined)).not.toContain('undefined')
+  })
+})
+
+describe('truncateSnippetAtWord', () => {
+  it('mirrors the engine truncateAtWord: word boundary plus ellipsis', () => {
+    const text = 'alpha bravo charlie delta echo foxtrot'
+    const out = truncateSnippetAtWord(text, 20)
+    expect(out.endsWith('…')).toBe(true)
+    const body = out.slice(0, -1).trimEnd()
+    expect(text.startsWith(body)).toBe(true)
+    expect(text[body.length]).toBe(' ')
+  })
+
+  it('returns short text unchanged', () => {
+    expect(truncateSnippetAtWord('short', 240)).toBe('short')
   })
 })
