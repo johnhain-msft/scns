@@ -672,6 +672,15 @@ export interface AskResponse {
   readonly global?: { readonly queried: boolean; readonly hits?: AskHit[] }
   readonly skipped?: ReadonlyArray<{ projectId: string; status: string; reason: string }>
   readonly state?: AskState | null
+  /** Per-brain moods, read-only views of what each brain folded (#184). */
+  readonly meshState?: { readonly brains: ReadonlyArray<AskBrainState> }
+}
+
+export interface AskBrainState {
+  readonly projectId: string
+  readonly state: AskState
+  /** 'live' from the running broker; 'disk' sampled from a stopped one. */
+  readonly sampledFrom: 'live' | 'disk'
 }
 
 export function askBrains(question: string, topK?: number): Promise<AskResponse> {

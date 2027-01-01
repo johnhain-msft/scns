@@ -25,7 +25,13 @@ import {
   getProjectNeighborhood,
   metaGraphTablesExist,
 } from '../../meta-broker/meta-graph.js'
-import { searchChild, type ChildSearchHit } from '../../meta-broker/meta-graph-client.js'
+import {
+  fetchChildState,
+  readStoppedChildState,
+  searchChild,
+  type ChildBrainState,
+  type ChildSearchHit,
+} from '../../meta-broker/meta-graph-client.js'
 
 const log = logger.child({ module: 'meta-graph-routes' })
 
@@ -37,6 +43,12 @@ export interface MetaGraphRouteDeps {
   readonly enabled?: () => boolean
   /** Injectable child search (tests); defaults to the GET-only client. */
   readonly searchChildFn?: typeof searchChild
+  /** Injectable child state read (tests); defaults to the GET-only client. */
+  readonly fetchChildStateFn?: typeof fetchChildState
+  /** Injectable stopped-child disk state read (tests). */
+  readonly readStoppedChildStateFn?: typeof readStoppedChildState
+  /** Per-project broker DB dir for disk-sampled state; client default otherwise. */
+  readonly projectDbDir?: string
   /** Per-child fan-out timeout. */
   readonly childTimeoutMs?: number
   /**
@@ -83,6 +95,8 @@ function defaultEnabled(): boolean {
 export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRouteDeps): void {
   const enabled = deps.enabled ?? defaultEnabled
   const searchChildFn = deps.searchChildFn ?? searchChild
+  const fetchChildStateFn = deps.fetchChildStateFn ?? fetchChildState
+  const readStoppedChildStateFn = deps.readStoppedChildStateFn ?? readStoppedChildState
   const childTimeoutMs = deps.childTimeoutMs ?? 3_000
 
   /** Open the registry read-only, hand it to `fn`, map failures to reasons. */
@@ -182,12 +196,18 @@ export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRou
       .map((p) => ({ projectId: p.projectId, status: p.status, reason: 'not-running' }))
 
     // Per-child timeout; a failed child degrades to absence, not an error.
-    const childAnswers = await Promise.all(
-      running.map(async (p): Promise<AskAnswer | null> => {
-        const hits = await searchChildFn(p.boundPort!, question, topK, childTimeoutMs)
-        return hits === null ? null : { projectId: p.projectId, hits }
-      }),
-    )
+    // State digests ride the same fan-out (#184, Shape A): read-only views
+    // of what each brain already folded for itself — the meta layer never
+    // folds, it shows.
+    const [childAnswers, childStates] = await Promise.all([
+      Promise.all(
+        running.map(async (p): Promise<AskAnswer | null> => {
+          const hits = await searchChildFn(p.boundPort!, question, topK, childTimeoutMs)
+          return hits === null ? null : { projectId: p.projectId, hits }
+        }),
+      ),
+      Promise.all(running.map((p) => fetchChildStateFn(p.boundPort!, childTimeoutMs))),
+    ])
     const answers: AskAnswer[] = []
     const unreachable: Array<{ projectId: string; status: string; reason: string }> = []
     running.forEach((p, i) => {
@@ -259,6 +279,29 @@ export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRou
       hits: cleanAskHits(question, a.hits, topK, process.env),
     }))
 
+    // Mesh state (#184, Shape A): per-brain moods alongside the global one.
+    // Running brains answered live above; stopped brains are sampled from
+    // their database on disk (readonly, absence-not-error). Brains with no
+    // folded state yet simply do not appear.
+    const meshBrains: Array<{
+      projectId: string
+      state: ChildBrainState
+      sampledFrom: 'live' | 'disk'
+    }> = []
+    running.forEach((p, i) => {
+      const brainState = childStates[i]
+      if (brainState) {
+        meshBrains.push({ projectId: p.projectId, state: brainState, sampledFrom: 'live' })
+      }
+    })
+    for (const p of projects) {
+      if (p.status === 'running' && p.boundPort !== null) continue
+      const brainState = readStoppedChildStateFn(p.projectId, deps.projectDbDir)
+      if (brainState) {
+        meshBrains.push({ projectId: p.projectId, state: brainState, sampledFrom: 'disk' })
+      }
+    }
+
     res.status(200).json({
       available: true,
       question,
@@ -269,6 +312,7 @@ export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRou
           : { queried: true, hits: cleanAskHits(question, globalHits, topK, process.env) },
       skipped: [...skipped, ...unreachable],
       state,
+      meshState: { brains: meshBrains },
     })
   })
 }

@@ -190,6 +190,59 @@ describe('AskPage', () => {
     })
   })
 
+  it('shows per-brain mesh moods under the state line (#184)', async () => {
+    server.use(
+      http.get(`${BROKER_URL}/api/meta/graph/ask`, () =>
+        HttpResponse.json({
+          available: true,
+          question: 'x',
+          answers: [
+            {
+              projectId: 'recipes',
+              hits: [{ filePath: 'notes/pie.md', snippet: 'cherry pie from March', score: null }],
+            },
+          ],
+          global: { queried: false },
+          skipped: [],
+          state: {
+            mood: { valence: 0.08, arousal: 0.09 },
+            region: 'positive-calm',
+            dominantShare: 'rest',
+            activeConcepts: [],
+            sessionsFolded: 42,
+            updatedAtMs: Date.now(),
+          },
+          meshState: {
+            brains: [
+              {
+                projectId: 'recipes',
+                sampledFrom: 'disk',
+                state: {
+                  mood: { valence: -0.05, arousal: 0.02 },
+                  region: 'near-neutral',
+                  dominantShare: 'rest',
+                  activeConcepts: [],
+                  sessionsFolded: 11,
+                  updatedAtMs: Date.now(),
+                },
+              },
+            ],
+          },
+        }),
+      ),
+    )
+    renderWithProviders(<AskPage />)
+    await ask('what pie did we like')
+    await waitFor(() => {
+      expect(screen.getByText(/state: mood positive-calm/i)).toBeInTheDocument()
+    })
+    expect(
+      screen.getByText(
+        /the recipes brain: mood near-neutral \(v -0\.05, a 0\.02\) — 11 sessions folded \(sampled from disk\)/i,
+      ),
+    ).toBeInTheDocument()
+  })
+
   it('translates the dark 404 into a person sentence', async () => {
     server.use(
       http.get(`${BROKER_URL}/api/meta/graph/ask`, () =>

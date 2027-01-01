@@ -176,6 +176,62 @@ describe('ask rendering (shared by scns ask and the MCP tool)', () => {
     expect(text).toContain('(seen 5x)')
   })
 
+  it('renders per-brain mesh state lines under the global line (#184)', () => {
+    const text = renderAskResponse({
+      available: true,
+      question: 'q',
+      answers: [
+        {
+          projectId: 'atlas',
+          hits: [{ filePath: 'lessons/a.md', snippet: 'the atlas lesson', score: null }],
+        },
+      ],
+      state: {
+        mood: { valence: 0.08, arousal: 0.09 },
+        region: 'positive-calm',
+        dominantShare: 'rest',
+        activeConcepts: [],
+        sessionsFolded: 7,
+        updatedAtMs: Date.now(),
+      },
+      meshState: {
+        brains: [
+          {
+            projectId: 'atlas',
+            sampledFrom: 'live',
+            state: {
+              mood: { valence: 0.12, arousal: 0.05 },
+              region: 'positive-calm',
+              dominantShare: 'rest',
+              activeConcepts: [],
+              sessionsFolded: 4,
+              updatedAtMs: Date.now(),
+            },
+          },
+          {
+            projectId: 'quiet-project',
+            sampledFrom: 'disk',
+            state: {
+              mood: { valence: -0.05, arousal: 0.02 },
+              region: 'near-neutral',
+              dominantShare: 'rest',
+              activeConcepts: [],
+              sessionsFolded: 11,
+              updatedAtMs: Date.now(),
+            },
+          },
+        ],
+      },
+    })
+    expect(text).toContain('state: mood positive-calm')
+    expect(text).toContain(
+      'the atlas brain: mood positive-calm (v +0.12, a 0.05) — 4 sessions folded',
+    )
+    expect(text).toContain(
+      'the quiet-project brain: mood near-neutral (v -0.05, a 0.02) — 11 sessions folded (sampled from disk)',
+    )
+  })
+
   it('keeps the state line modest and factual', () => {
     const line = renderStateLine({
       mood: { valence: -0.21, arousal: 0.08 },

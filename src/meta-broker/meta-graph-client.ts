@@ -19,6 +19,7 @@ import { join } from 'node:path'
 import Database from 'better-sqlite3'
 
 import { logger } from '../shared/logger.js'
+import { readAffectStateDigest } from '../affect/state-digest.js'
 import type { ProjectDigest } from './meta-graph.js'
 
 const log = logger.child({ module: 'meta-graph-client' })
@@ -174,5 +175,91 @@ export function readStoppedChildDigests(
     return { statsLine: null, digests: [] }
   } finally {
     vault?.close()
+  }
+}
+
+// ── Brain state (issue #184, Shape A: aggregation of states) ─────────────
+
+/**
+ * The digest-lite shape the ask channel carries per brain — the same fields
+ * the global `state` block already uses (ask-render.ts). Affect stays where
+ * it was folded; this is a read-only view of it.
+ */
+export interface ChildBrainState {
+  readonly mood: { readonly valence: number; readonly arousal: number }
+  readonly region: string
+  readonly dominantShare: string
+  readonly activeConcepts: ReadonlyArray<string>
+  readonly sessionsFolded: number
+  readonly updatedAtMs: number
+}
+
+function toBrainState(value: unknown): ChildBrainState | null {
+  if (value === null || typeof value !== 'object') return null
+  const s = value as Record<string, unknown>
+  const mood = s['mood'] as Record<string, unknown> | undefined
+  if (
+    !mood ||
+    typeof mood['valence'] !== 'number' ||
+    typeof mood['arousal'] !== 'number' ||
+    typeof s['region'] !== 'string' ||
+    typeof s['dominantShare'] !== 'string' ||
+    typeof s['sessionsFolded'] !== 'number' ||
+    typeof s['updatedAtMs'] !== 'number'
+  ) {
+    return null
+  }
+  return {
+    mood: { valence: mood['valence'], arousal: mood['arousal'] },
+    region: s['region'],
+    dominantShare: s['dominantShare'],
+    activeConcepts: Array.isArray(s['activeConcepts'])
+      ? (s['activeConcepts'] as unknown[]).filter((c): c is string => typeof c === 'string')
+      : [],
+    sessionsFolded: s['sessionsFolded'],
+    updatedAtMs: s['updatedAtMs'],
+  }
+}
+
+/**
+ * Read a RUNNING child's affect state digest over HTTP (GET /api/affect/state).
+ * Absence-not-error like every other read here; a child that has never folded
+ * answers `available: false` and maps to null.
+ */
+export async function fetchChildState(
+  port: number,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+): Promise<ChildBrainState | null> {
+  const body = await childGetJson(port, '/api/affect/state', timeoutMs)
+  if (!body || body['available'] !== true) return null
+  return toBrainState(body['state'])
+}
+
+/**
+ * A stopped child's affect state, sampled read-only from its database on
+ * disk — the disk-sample pattern: `{readonly: true, fileMustExist: true}`,
+ * null-not-throw, close always. The one-writer rule stands: a running
+ * child answers over HTTP; this path exists only for brokers that are not.
+ */
+export function readStoppedChildState(
+  projectId: string,
+  projectDbDir: string = join(homedir(), '.session-broker', 'projects'),
+): ChildBrainState | null {
+  const dbPath = join(projectDbDir, projectId, 'data.db')
+  if (!existsSync(dbPath)) return null
+  let db: InstanceType<typeof Database> | null = null
+  try {
+    db = new Database(dbPath, { readonly: true, fileMustExist: true })
+    const vaultPath = join(projectDbDir, projectId, 'home', '.scns', 'memory', 'vault.db')
+    const digest = readAffectStateDigest(db, vaultPath)
+    return digest ? toBrainState(digest) : null
+  } catch (err) {
+    log.debug(
+      { projectId, err: err instanceof Error ? err.message : String(err) },
+      'stopped-child affect state read failed',
+    )
+    return null
+  } finally {
+    db?.close()
   }
 }

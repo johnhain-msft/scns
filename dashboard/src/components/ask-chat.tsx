@@ -20,6 +20,7 @@ import {
   brainsFromProjects,
   brainNames,
   personUnavailable,
+  renderBrainStateLine,
   renderStateLine,
   truncateSnippetAtWord,
 } from '@/lib/brains'
@@ -133,6 +134,19 @@ function Answer({
           {stateLine}
         </p>
       )}
+      {(res.meshState?.brains ?? []).map((brain) => (
+        <p
+          key={brain.projectId}
+          style={{
+            margin: '-0.35rem 0 0.6rem 0.75rem',
+            fontStyle: 'italic',
+            opacity: 0.5,
+            fontSize: '0.75rem',
+          }}
+        >
+          {renderBrainStateLine(nameOf(brain.projectId), brain.state, brain.sampledFrom)}
+        </p>
+      ))}
       {answering.map((answer) => (
         <div key={answer.projectId}>
           <strong style={{ fontSize: '0.85rem' }}>
