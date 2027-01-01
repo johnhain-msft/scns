@@ -255,6 +255,45 @@ describe('createDreamDaemon', () => {
       }
     })
 
+    it('heals MEMORY.md: file-event telemetry entries are dropped on rewrite (issue #182)', async () => {
+      const initialMemory = [
+        '---',
+        'name: Change: Src/ui/style',
+        'description: change: src/ui/style.css',
+        'type: user',
+        'createdAt: 2026-12-06T21:23:43Z',
+        '---',
+        'change: src/ui/style.css',
+        '',
+        '---',
+        'name: Existing Preference',
+        'description: User likes dark themes',
+        'type: user',
+        'createdAt: 2026-03-01T10:00:00Z',
+        '---',
+        'User likes dark themes',
+      ].join('\n')
+      writeFileSync(join(vaultRoot, 'MEMORY.md'), initialMemory)
+      writeDailyLog('2026-04-05', sampleDailyLog('2026-04-05', 5))
+
+      const daemon = createDreamDaemon({
+        vaultRootDir: vaultRoot,
+        dbPath: ':memory:',
+        gateConfig: { minTimeSinceLastRunMs: 0, minSessionsSinceLastRun: 0 },
+      })
+
+      try {
+        const result = await daemon.run()
+        expect(result.success).toBe(true)
+        const memory = readMemoryMd()
+        expect(memory).not.toBeNull()
+        expect(memory!).not.toContain('change: src/ui/style.css')
+        expect(memory!).toContain('dark themes')
+      } finally {
+        daemon.close()
+      }
+    })
+
     it('handles empty daily logs directory gracefully', async () => {
       // No daily logs, no MEMORY.md
       const daemon = createDreamDaemon({

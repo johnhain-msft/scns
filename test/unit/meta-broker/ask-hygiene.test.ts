@@ -3,6 +3,7 @@ import {
   askRelevanceEnabled,
   cleanAskHits,
   stripFrontmatter,
+  stripYamlMetadata,
   truncateAtWord,
 } from '../../../src/meta-broker/ask-hygiene.js'
 
@@ -32,6 +33,52 @@ describe('stripFrontmatter', () => {
   it('does not treat a mid-text horizontal rule as frontmatter', () => {
     const text = 'first paragraph\n\n---\n\nsecond paragraph'
     expect(stripFrontmatter(text)).toBe(text)
+  })
+})
+
+const MEMORY_MD_CHUNK = [
+  'change: src/ui/style.css',
+  '',
+  '---',
+  'id: 55ad7c65-8f08-43de-aa1d-c2fda95e20e5',
+  'name: Rename: Src/ui/style',
+  'description: rename: src/ui/style.css',
+  'type: user',
+  'source: daily-log:2026-12-06',
+  'createdAt: 2026-12-06T21:23:43Z',
+  '---',
+  '',
+  'rename: src/ui/style.css',
+].join('\n')
+
+describe('stripYamlMetadata', () => {
+  it('removes MID-SNIPPET entry metadata blocks, keeping the content around them', () => {
+    const out = stripYamlMetadata(MEMORY_MD_CHUNK)
+    expect(out).toContain('change: src/ui/style.css')
+    expect(out).toContain('rename: src/ui/style.css')
+    expect(out).not.toContain('id:')
+    expect(out).not.toContain('type: user')
+    expect(out).not.toContain('daily-log')
+  })
+
+  it('still strips a leading frontmatter block', () => {
+    const out = stripYamlMetadata('---\nid: x\ntype: user\n---\n\nthe actual note')
+    expect(out).toBe('the actual note')
+  })
+
+  it('drops an UNCLOSED trailing metadata block (truncated chunk)', () => {
+    const out = stripYamlMetadata('real content here\n\n---\nid: abc\nname: X\ntype: user')
+    expect(out).toBe('real content here')
+  })
+
+  it('leaves a single horizontal rule in prose alone', () => {
+    const text = 'first paragraph\n\n---\n\nsecond paragraph'
+    expect(stripYamlMetadata(text)).toBe(text)
+  })
+
+  it('leaves prose between two horizontal rules alone', () => {
+    const text = 'intro\n\n---\n\na normal middle paragraph with words\n\n---\n\noutro'
+    expect(stripYamlMetadata(text)).toBe(text)
   })
 })
 
@@ -123,6 +170,18 @@ describe('cleanAskHits', () => {
     expect(out).toHaveLength(1)
     expect(out[0]!.recurrence).toBe(3)
     expect(out[0]!.filePath).toBe('monthly/2026-05.md')
+  })
+
+  it('YAML metadata keys no longer leak words into floor scoring (the "name:" bug)', () => {
+    // The live failure: a naming question matched the `name:` KEY inside a
+    // raw MEMORY.md metadata block, so telemetry junk passed the floor.
+    const out = cleanAskHits(
+      'what should i name you',
+      [{ filePath: 'MEMORY.md', snippet: MEMORY_MD_CHUNK, score: 0.9 }],
+      5,
+      {},
+    )
+    expect(out).toEqual([])
   })
 
   it('does NOT collapse distinct memories sharing a long templated preamble', () => {

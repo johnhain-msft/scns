@@ -115,6 +115,18 @@ const NOISE_SOURCES = new Set([
  */
 const MECHANICAL_CONTENT_TYPES = new Set(['file-change'])
 
+/**
+ * Raw fs.watch event lines ("change: <path>", "rename: <path>") — exactly one
+ * path-like token after the verb, so prose that merely begins with
+ * "Change: ..." never matches. Shared by the extraction gate above, the
+ * USER.md preference extractor, and the dream rewrite heal (issue #182).
+ */
+const FILE_EVENT_CONTENT_RE = /^(change|rename):\s+\S+$/i
+
+export function isFileEventContent(text: string): boolean {
+  return FILE_EVENT_CONTENT_RE.test(text.trim())
+}
+
 /** Parse a Tags: line into a map of key→value pairs */
 function parseTags(tagsLine: string): Map<string, string> {
   const tags = new Map<string, string>()

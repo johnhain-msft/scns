@@ -79,6 +79,43 @@ export function stripFrontmatter(text: string): string {
   return ''
 }
 
+/** A line shaped like YAML metadata: `key: value` with a bare-word key. */
+const YAML_LINE_RE = /^[\w-]+:(\s|$)/
+
+/**
+ * Remove ALL YAML metadata blocks from a chunk, not just a leading one.
+ * Multi-entry stores (MEMORY.md) separate entries with `---`-fenced metadata
+ * blocks, so a chunk can carry them mid-text — and their KEYS ("name:",
+ * "type:") otherwise leak into both the rendered snippet and the relevance
+ * floor's word matching (the live "name:" bug). A fenced block is treated as
+ * metadata only when it has at least two non-empty lines and every one is
+ * `key: value`-shaped — a lone horizontal rule, or prose between two rules,
+ * stays. An UNCLOSED trailing block (the chunk was truncated mid-entry) is
+ * dropped under the same shape test.
+ */
+export function stripYamlMetadata(text: string): string {
+  const lines = stripFrontmatter(text).split('\n')
+  const out: string[] = []
+  let i = 0
+  while (i < lines.length) {
+    if (lines[i]!.trim() === '---') {
+      let j = i + 1
+      while (j < lines.length && lines[j]!.trim() !== '---') j++
+      const interior = lines
+        .slice(i + 1, j)
+        .map((l) => l.trim())
+        .filter((l) => l !== '')
+      if (interior.length >= 2 && interior.every((l) => YAML_LINE_RE.test(l))) {
+        i = j < lines.length ? j + 1 : j
+        continue
+      }
+    }
+    out.push(lines[i]!)
+    i++
+  }
+  return out.join('\n').trim()
+}
+
 /** Truncate at the last word boundary within maxLen, appending an ellipsis. */
 export function truncateAtWord(text: string, maxLen: number): string {
   if (text.length <= maxLen) return text
@@ -125,7 +162,7 @@ export function cleanAskHits(
 
   const working: WorkingHit[] = []
   for (const hit of hits) {
-    const cleaned = stripFrontmatter(hit.snippet).trim()
+    const cleaned = stripYamlMetadata(hit.snippet)
     if (cleaned === '') continue
     if (floorOn && required > 0) {
       let shared = 0
