@@ -648,6 +648,8 @@ export interface AskHit {
   readonly filePath: string | null
   readonly snippet: string
   readonly score: number | null
+  /** Copies of this content collapsed into one hit server-side; absent when 1. */
+  readonly recurrence?: number
 }
 
 export interface AskState {

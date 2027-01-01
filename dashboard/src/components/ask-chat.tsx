@@ -16,7 +16,13 @@ import {
   type AskResponse,
   type AskHit,
 } from '@/lib/api'
-import { brainsFromProjects, brainNames, personUnavailable, renderStateLine } from '@/lib/brains'
+import {
+  brainsFromProjects,
+  brainNames,
+  personUnavailable,
+  renderStateLine,
+  truncateSnippetAtWord,
+} from '@/lib/brains'
 import { AskFeedback } from '@/components/ask-feedback'
 
 interface Exchange {
@@ -53,7 +59,7 @@ function Hits({ hits }: { hits: readonly AskHit[] }) {
     <ul role="list" style={{ listStyle: 'none', padding: 0, margin: '0.25rem 0 0.5rem' }}>
       {hits.map((hit, i) => (
         <li key={i} style={{ margin: '0.35rem 0' }}>
-          <span>{hit.snippet.replace(/\s+/g, ' ').trim().slice(0, 240)}</span>
+          <span>{truncateSnippetAtWord(hit.snippet.replace(/\s+/g, ' ').trim(), 240)}</span>
           {hit.filePath && (
             <span
               style={{
@@ -64,6 +70,7 @@ function Hits({ hits }: { hits: readonly AskHit[] }) {
               }}
             >
               from your notes in {hit.filePath}
+              {hit.recurrence && hit.recurrence > 1 ? ` (seen ${hit.recurrence}x)` : ''}
             </span>
           )}
         </li>
@@ -74,7 +81,9 @@ function Hits({ hits }: { hits: readonly AskHit[] }) {
 
 /** The answer as the person saw it — mirrors the Hits rendering. */
 function renderedAnswer(hits: readonly AskHit[]): string {
-  return hits.map((h) => h.snippet.replace(/\s+/g, ' ').trim().slice(0, 240)).join('\n')
+  return hits
+    .map((h) => truncateSnippetAtWord(h.snippet.replace(/\s+/g, ' ').trim(), 240))
+    .join('\n')
 }
 
 function Answer({
@@ -111,6 +120,11 @@ function Answer({
   const nothing = answering.length === 0 && globalHits.length === 0
   const nameOf = (projectId: string): string => names.get(projectId) ?? projectId
   const askedAt = exchange.receivedAt ?? ''
+  // Brains that answered and had nothing relevant — said so, not hidden.
+  const quiet = (res.answers ?? [])
+    .filter((a) => a.hits.length === 0)
+    .map((a) => `the ${nameOf(a.projectId)} brain`)
+  if (res.global?.queried && globalHits.length === 0) quiet.push('the shared brain')
 
   return (
     <div style={answerStyle}>
@@ -152,6 +166,11 @@ function Answer({
         </div>
       )}
       {nothing && <p style={{ margin: 0 }}>No brain had anything for that question.</p>}
+      {!nothing && quiet.length > 0 && (
+        <p style={{ margin: '0.5rem 0 0', fontSize: '0.75rem', opacity: 0.5 }}>
+          nothing relevant from: {quiet.join(', ')}
+        </p>
+      )}
       {(res.skipped?.length ?? 0) > 0 && (
         <p style={{ margin: '0.5rem 0 0', fontSize: '0.75rem', opacity: 0.5 }}>
           didn&apos;t answer:{' '}

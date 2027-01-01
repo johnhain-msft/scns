@@ -87,6 +87,19 @@ export function brainNames(brains: ReadonlyArray<BrainSummary>): Map<string, str
  * surface — CLI, MCP tool, this page — speaks with one voice. Keep the two
  * in step when either changes.
  */
+/**
+ * Word-boundary truncation with an ellipsis. Mirrors `truncateAtWord` in
+ * src/meta-broker/ask-hygiene.ts (engine) — snippets never cut mid-word on
+ * any ask surface. Keep the two in step when either changes.
+ */
+export function truncateSnippetAtWord(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text
+  const slice = text.slice(0, maxLen)
+  const lastSpace = slice.lastIndexOf(' ')
+  const body = lastSpace > 0 ? slice.slice(0, lastSpace) : slice
+  return `${body.trimEnd()}…`
+}
+
 export function renderStateLine(state: AskState | null | undefined, nowMs?: number): string | null {
   if (!state) return null
   const now = nowMs ?? Date.now()

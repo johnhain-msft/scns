@@ -9,10 +9,14 @@
  * performance.
  */
 
+import { truncateAtWord } from './ask-hygiene.js'
+
 export interface AskHit {
   readonly filePath: string | null
   readonly snippet: string
   readonly score: number | null
+  /** Copies of this content collapsed into one hit (#180); absent when 1. */
+  readonly recurrence?: number
 }
 
 export interface AskResponseBody {
@@ -48,8 +52,9 @@ function renderHits(hits: ReadonlyArray<AskHit>, indent: string): string[] {
   const lines: string[] = []
   for (const hit of hits) {
     const where = hit.filePath ? ` (${hit.filePath})` : ''
-    const snippet = hit.snippet.replace(/\s+/g, ' ').trim().slice(0, 240)
-    lines.push(`${indent}- ${snippet}${where}`)
+    const seen = hit.recurrence && hit.recurrence > 1 ? ` (seen ${hit.recurrence}x)` : ''
+    const snippet = truncateAtWord(hit.snippet.replace(/\s+/g, ' ').trim(), 240)
+    lines.push(`${indent}- ${snippet}${where}${seen}`)
   }
   return lines
 }
@@ -82,19 +87,31 @@ export function renderAskResponse(body: AskResponseBody): string {
   if (stateLine) lines.push(stateLine, '')
 
   let anyAnswer = false
+  const emptyBrains: string[] = []
   for (const answer of body.answers ?? []) {
-    if (answer.hits.length === 0) continue
+    if (answer.hits.length === 0) {
+      emptyBrains.push(answer.projectId)
+      continue
+    }
     anyAnswer = true
     lines.push(`${answer.projectId}'s broker says:`)
     lines.push(...renderHits(answer.hits, '  '))
   }
-  if (body.global?.queried && (body.global.hits?.length ?? 0) > 0) {
-    anyAnswer = true
-    lines.push(`the global brain says:`)
-    lines.push(...renderHits(body.global.hits!, '  '))
+  if (body.global?.queried) {
+    if ((body.global.hits?.length ?? 0) > 0) {
+      anyAnswer = true
+      lines.push(`the global brain says:`)
+      lines.push(...renderHits(body.global.hits!, '  '))
+    } else {
+      emptyBrains.push('the global brain')
+    }
   }
   if (!anyAnswer) {
     lines.push('No broker had anything for that question.')
+  } else if (emptyBrains.length > 0) {
+    // Honest per-brain absence (#179): a brain that answered with nothing
+    // relevant is said so, not silently dropped from the reply.
+    lines.push(`nothing relevant from: ${emptyBrains.join(', ')}`)
   }
 
   const skipped = body.skipped ?? []

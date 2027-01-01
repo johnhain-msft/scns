@@ -138,6 +138,44 @@ describe('ask rendering (shared by scns ask and the MCP tool)', () => {
     expect(text).toContain('parked (not-running)')
   })
 
+  it('says which brains had nothing relevant instead of dropping them silently', () => {
+    const text = renderAskResponse({
+      available: true,
+      question: 'q',
+      answers: [
+        {
+          projectId: 'atlas',
+          hits: [{ filePath: 'lessons/a.md', snippet: 'the atlas lesson', score: null }],
+        },
+        { projectId: 'quiet-project', hits: [] },
+      ],
+      global: { queried: true, hits: [] },
+    })
+    expect(text).toContain("atlas's broker says:")
+    expect(text).toContain('nothing relevant from: quiet-project, the global brain')
+  })
+
+  it('renders recurrence on collapsed duplicate hits', () => {
+    const text = renderAskResponse({
+      available: true,
+      question: 'q',
+      answers: [
+        {
+          projectId: 'atlas',
+          hits: [
+            {
+              filePath: 'monthly/2026-05.md',
+              snippet: 'a recurring lesson',
+              score: null,
+              recurrence: 5,
+            },
+          ],
+        },
+      ],
+    })
+    expect(text).toContain('(seen 5x)')
+  })
+
   it('keeps the state line modest and factual', () => {
     const line = renderStateLine({
       mood: { valence: -0.21, arousal: 0.08 },

@@ -186,7 +186,12 @@ function singularize(word: string): string {
   return word
 }
 
-function contentWords(text: string): Set<string> {
+/**
+ * Stopword-free, singularized content words of a text. Exported for the ask
+ * channel's relevance floor (ask-hygiene.ts), which needs raw shared-word
+ * counts to relax the floor for very short questions.
+ */
+export function contentWords(text: string): Set<string> {
   const words = new Set<string>()
   for (const w of normalizeTitle(text)) {
     // Check BOTH forms against the stopword list: "avoids"/"ensures" must not leak past a
