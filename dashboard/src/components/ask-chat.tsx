@@ -60,7 +60,7 @@ function Hits({ hits }: { hits: readonly AskHit[] }) {
       {hits.map((hit, i) => (
         <li key={i} style={{ margin: '0.35rem 0' }}>
           <span>{truncateSnippetAtWord(hit.snippet.replace(/\s+/g, ' ').trim(), 240)}</span>
-          {hit.filePath && (
+          {(hit.filePath || (hit.recurrence ?? 0) > 1) && (
             <span
               style={{
                 display: 'block',
@@ -69,8 +69,8 @@ function Hits({ hits }: { hits: readonly AskHit[] }) {
                 fontFamily: 'monospace',
               }}
             >
-              from your notes in {hit.filePath}
-              {hit.recurrence && hit.recurrence > 1 ? ` (seen ${hit.recurrence}x)` : ''}
+              {hit.filePath ? `from your notes in ${hit.filePath}` : ''}
+              {(hit.recurrence ?? 0) > 1 ? ` (seen ${hit.recurrence}x)` : ''}
             </span>
           )}
         </li>

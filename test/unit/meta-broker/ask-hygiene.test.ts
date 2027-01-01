@@ -125,6 +125,50 @@ describe('cleanAskHits', () => {
     expect(out[0]!.filePath).toBe('monthly/2026-05.md')
   })
 
+  it('does NOT collapse distinct memories sharing a long templated preamble', () => {
+    const preamble =
+      'User request: why did the broker deploy fail today? The restart script never rebuilds. ' +
+      'This recurring line pads the shared prefix well past one hundred and sixty characters so '
+    const a = {
+      filePath: 'daily/a.md',
+      snippet: `${preamble}the first memory ends with the watchdog restarting.`,
+      score: 0.9,
+    }
+    const b = {
+      filePath: 'daily/b.md',
+      snippet: `${preamble}the second memory ends with the dist never rebuilding.`,
+      score: 0.8,
+    }
+    const out = cleanAskHits(question, [a, b], 5, {})
+    expect(out).toHaveLength(2)
+    expect(out.every((h) => h.recurrence === undefined)).toBe(true)
+  })
+
+  it('never collapses non-ASCII snippets on the empty normalization key', () => {
+    const hits = [
+      { filePath: 'notes/a.md', snippet: '完全に異なる最初のメモです', score: 0.9 },
+      { filePath: 'notes/b.md', snippet: '全く別の二番目のメモです', score: 0.8 },
+    ]
+    const out = cleanAskHits('無関係な質問', hits, 5, { SCNS_ASK_RELEVANCE: '0' })
+    expect(out).toHaveLength(2)
+    expect(out.every((h) => h.recurrence === undefined)).toBe(true)
+  })
+
+  it('applies the rollup penalty to Windows-style paths too', () => {
+    const rollup = {
+      filePath: 'monthly\\2026-12.md',
+      snippet: 'broker deploy failed: restart script never rebuilds (rollup)',
+      score: 0.9,
+    }
+    const primary = {
+      filePath: 'daily/2026-12-01.md',
+      snippet: 'broker deploy failed: the restart script never rebuilds the dist',
+      score: 0.8,
+    }
+    const out = cleanAskHits(question, [rollup, primary], 5, {})
+    expect(out[0]!.filePath).toBe('daily/2026-12-01.md')
+  })
+
   it('ranks a primary note above a rollup carrying the same score', () => {
     const rollup = {
       filePath: 'monthly/2026-12.md',

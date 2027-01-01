@@ -35,13 +35,10 @@ export const ASK_RELEVANCE_ENV = 'SCNS_ASK_RELEVANCE'
 const MIN_SHARED_QUESTION_WORDS = 2
 
 /** Consolidation artifacts — pattern mining output, not primary memory. */
-const ROLLUP_PATH_RE = /^(monthly|weekly)\//
+const ROLLUP_PATH_RE = /^(monthly|weekly)[\\/]/
 
 /** Ordering penalty for rollup hits; applied to ranking only, never the wire score. */
 const ROLLUP_ORDER_WEIGHT = 0.5
-
-/** Normalized-prefix length used as the near-duplicate identity key. */
-const DUPLICATE_KEY_LENGTH = 160
 
 /** Server-side snippet budget (mirrors the pre-existing 700-char slice). */
 const SNIPPET_MAX_LENGTH = 700
@@ -91,13 +88,19 @@ export function truncateAtWord(text: string, maxLen: number): string {
   return `${body.trimEnd()}…`
 }
 
-/** Lowercased alphanumeric words only — the near-duplicate identity basis. */
+/**
+ * Lowercased alphanumeric words only — the near-duplicate identity basis.
+ * The FULL normalized text is the key: templated preambles (suggestion
+ * records, "User request:" rollup lines) share long prefixes, so a prefix
+ * key would collapse distinct memories and misreport them as recurrence.
+ * Non-ASCII text normalizes to '' — the caller must never collapse on an
+ * empty key (N distinct notes are not N copies of one).
+ */
 function normalizeForDuplicateKey(text: string): string {
   return text
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim()
-    .slice(0, DUPLICATE_KEY_LENGTH)
 }
 
 /**
@@ -140,13 +143,17 @@ export function cleanAskHits(
   working.sort((a, b) => b.orderScore - a.orderScore)
 
   const byKey = new Map<string, { hit: WorkingHit; count: number }>()
+  let unkeyed = 0
   for (const hit of working) {
     const key = normalizeForDuplicateKey(hit.cleaned)
-    const existing = byKey.get(key)
+    // An empty key carries no identity (non-ASCII content normalizes to
+    // nothing) — keep every such hit rather than collapsing strangers.
+    const mapKey = key === '' ? `\u0000unkeyed-${unkeyed++}` : key
+    const existing = byKey.get(mapKey)
     if (existing) {
       existing.count++
     } else {
-      byKey.set(key, { hit, count: 1 })
+      byKey.set(mapKey, { hit, count: 1 })
     }
   }
 
