@@ -15,7 +15,12 @@ import {
   releaseDreamLock,
   incrementSessionCount,
 } from './dream-state.js'
-import { extractFromMultipleLogs, synthesizeEntry, fixTypos } from './extraction.js'
+import {
+  extractFromMultipleLogs,
+  synthesizeEntry,
+  fixTypos,
+  isFileEventContent,
+} from './extraction.js'
 import { runConsolidation } from './consolidation.js'
 import { parseMemoryMd, serializeMemoryMd, resynthesizeMemoryEntries } from './memory-entries.js'
 import { runHousekeeping, DEFAULT_HOUSEKEEPING_CONFIG } from './housekeeping.js'
@@ -226,7 +231,18 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
       // Re-synthesize all entries through the synthesis pipeline
       // This cleans typos and transforms raw prompts into actionable lessons
       const parsedEntries = parseMemoryMd(consolidation.memoryMd)
-      const synthesized = resynthesizeMemoryEntries(parsedEntries, synthesizeEntry, fixTypos)
+      // Heal stores polluted before extraction gated file-change telemetry
+      // (issue #182): the same content the gate refuses at the door is
+      // refused at the rewrite, so existing MEMORY.md files clean themselves
+      // on the next cycle. Telemetry lines, not memories — nothing to archive.
+      const healed = parsedEntries.filter((e) => !isFileEventContent(e.content))
+      if (healed.length < parsedEntries.length) {
+        logger.info(
+          { dropped: parsedEntries.length - healed.length },
+          'Dream: dropped file-event telemetry entries from MEMORY.md',
+        )
+      }
+      const synthesized = resynthesizeMemoryEntries(healed, synthesizeEntry, fixTypos)
       const synthesizedMd = serializeMemoryMd(synthesized)
 
       // Write new MEMORY.md (unless dry run)

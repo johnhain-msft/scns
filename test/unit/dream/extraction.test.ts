@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
+  isFileEventContent,
   parseDailyLog,
   classifyEntry,
   extractFromLog,
@@ -652,5 +653,18 @@ Tags: type:learning, source:otel-digest
     const pref = entries.find((e) => e.type === 'user')
     expect(pref).toBeDefined()
     expect(pref!.content).toContain('dark mode')
+  })
+})
+
+describe('isFileEventContent', () => {
+  it('matches raw fs.watch event lines', () => {
+    expect(isFileEventContent('change: src/ui/style.css')).toBe(true)
+    expect(isFileEventContent('rename: src/app.ts')).toBe(true)
+    expect(isFileEventContent('  Change: dist/out.css  ')).toBe(true)
+  })
+
+  it('does not match prose that merely begins with the verb', () => {
+    expect(isFileEventContent('Change: always use conventional commit messages')).toBe(false)
+    expect(isFileEventContent('User prefers dark mode')).toBe(false)
   })
 })
