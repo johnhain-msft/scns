@@ -618,3 +618,39 @@ describe('generateEntryName', () => {
     expect(name.toLowerCase()).toContain('decided to use express 5')
   })
 })
+
+describe('file-change telemetry never becomes memory (issue #182)', () => {
+  const fileChangeLog = `
+## 22:43:31
+
+**[file-change]** change: src/ui/style.css
+Tags: type:file-change, source:/watched/project/src, ext:css
+
+## 22:43:32
+
+**[file-change]** rename: src/ui/style.css
+Tags: type:file-change, source:/watched/project/src, ext:css
+
+## 22:50:00
+
+**[learning]** User prefers dark mode for all IDE settings
+Tags: type:learning, source:otel-digest
+`
+
+  it('parseDailyLog drops file-change content lines but keeps learnings', () => {
+    const entries = parseDailyLog(fileChangeLog, '2026-12-06')
+    const lines = entries.flatMap((e) => e.lines)
+    expect(lines.some((l) => l.includes('style.css'))).toBe(false)
+    expect(lines.some((l) => l.includes('dark mode'))).toBe(true)
+  })
+
+  it('extractFromLog never books a file event as a user preference', () => {
+    const entries = extractFromLog(fileChangeLog, '2026-12-06')
+    for (const entry of entries) {
+      expect(entry.content).not.toMatch(/\b(change|rename): src\//)
+    }
+    const pref = entries.find((e) => e.type === 'user')
+    expect(pref).toBeDefined()
+    expect(pref!.content).toContain('dark mode')
+  })
+})

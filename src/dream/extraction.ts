@@ -105,6 +105,16 @@ const NOISE_SOURCES = new Set([
   'session-end',
 ])
 
+/**
+ * Observation content types that are mechanical telemetry (raw file-system
+ * events), never lesson text. Matched against the `**[type]**` marker on the
+ * content line itself: file-change observations carry the watched DIRECTORY
+ * as their source tag, so the source-based noise gate above cannot catch
+ * them, and their content ("change: src/ui/style.css") trips lexical
+ * classifiers like the \bstyle\b user pattern (issue #182).
+ */
+const MECHANICAL_CONTENT_TYPES = new Set(['file-change'])
+
 /** Parse a Tags: line into a map of key→value pairs */
 function parseTags(tagsLine: string): Map<string, string> {
   const tags = new Map<string, string>()
@@ -206,6 +216,9 @@ export function parseDailyLog(content: string, date: string): DailyLogEntry[] {
     // Parse **[type]** content line
     const contentMatch = CONTENT_RE.exec(line)
     if (contentMatch) {
+      if (MECHANICAL_CONTENT_TYPES.has(contentMatch[1]!.trim().toLowerCase())) {
+        continue
+      }
       const rawContent = contentMatch[2]!.trim()
       if (rawContent) {
         const stripped = stripContentWrapper(rawContent)
