@@ -88,6 +88,26 @@ export function brainNames(brains: ReadonlyArray<BrainSummary>): Map<string, str
  * in step when either changes.
  */
 /**
+ * One brain's mood as a short factual line. Mirrors `renderBrainStateLine`
+ * in src/meta-broker/ask-render.ts (engine) — keep the two in step. The
+ * person-facing name replaces the raw project id; 'disk' sampling is named,
+ * never passed off as live.
+ */
+export function renderBrainStateLine(
+  name: string,
+  state: AskState,
+  sampledFrom: 'live' | 'disk',
+): string {
+  const signed = (n: number): string => (n >= 0 ? '+' : '') + n.toFixed(2)
+  const disk = sampledFrom === 'disk' ? ' (sampled from disk)' : ''
+  return (
+    `the ${name} brain: mood ${state.region} ` +
+    `(v ${signed(state.mood.valence)}, a ${state.mood.arousal.toFixed(2)}) — ` +
+    `${state.sessionsFolded} sessions folded${disk}`
+  )
+}
+
+/**
  * Word-boundary truncation with an ellipsis. Mirrors `truncateAtWord` in
  * src/meta-broker/ask-hygiene.ts (engine) — snippets never cut mid-word on
  * any ask surface. Keep the two in step when either changes.

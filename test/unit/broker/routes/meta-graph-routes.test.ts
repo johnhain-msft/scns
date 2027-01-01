@@ -77,6 +77,22 @@ function startRecorderChild(): Promise<RecorderChild> {
       res.end(JSON.stringify({ lessons: [{ type: 'user', name: 'Alpha lesson', content: 'raw' }] }))
       return
     }
+    if (req.url?.startsWith('/api/affect/state')) {
+      res.end(
+        JSON.stringify({
+          available: true,
+          state: {
+            mood: { valence: 0.12, arousal: 0.05 },
+            region: 'positive-calm',
+            dominantShare: 'rest',
+            activeConcepts: [],
+            sessionsFolded: 4,
+            updatedAtMs: Date.now(),
+          },
+        }),
+      )
+      return
+    }
     res.end(JSON.stringify({ status: 'ready' }))
   })
   return new Promise((resolve) => {
@@ -373,6 +389,43 @@ describe('meta coordination graph routes (GET /api/meta/graph/*)', () => {
     } finally {
       if (leverBefore === undefined) delete process.env['SCNS_ASK_RELEVANCE']
       else process.env['SCNS_ASK_RELEVANCE'] = leverBefore
+      await new Promise<void>((resolve) => child.server.close(() => resolve()))
+    }
+  })
+
+  it('carries per-brain mesh state from running children, read-only (#184)', async () => {
+    const child = await startRecorderChild()
+    try {
+      seedRegistry(child.port)
+      const res = await request(server, '/api/meta/graph/ask?q=alpha%20lesson')
+      expect(res.status).toBe(200)
+      const mesh = res.body.meshState as {
+        brains: Array<{ projectId: string; sampledFrom: string; state: { region: string } }>
+      }
+      const atlas = mesh.brains.find((b) => b.projectId === 'atlas')
+      expect(atlas).toBeDefined()
+      expect(atlas!.sampledFrom).toBe('live')
+      expect(atlas!.state.region).toBe('positive-calm')
+      // The state read rode the fan-out as a GET and emitted nothing here.
+      const events = db
+        .prepare("SELECT COUNT(*) AS n FROM events WHERE event_type = 'affect_input'")
+        .get() as { n: number }
+      expect(events.n).toBe(0)
+    } finally {
+      await new Promise<void>((resolve) => child.server.close(() => resolve()))
+    }
+  })
+
+  it('a brain with no folded state is simply absent from the mesh', async () => {
+    const child = await startChildWith([])
+    try {
+      // startChildWith only answers search; /api/affect/state falls through
+      // to the generic handler, which has no `available` field -> null.
+      seedRegistry(child.port)
+      const res = await request(server, '/api/meta/graph/ask?q=anything')
+      const mesh = res.body.meshState as { brains: unknown[] }
+      expect(mesh.brains).toEqual([])
+    } finally {
       await new Promise<void>((resolve) => child.server.close(() => resolve()))
     }
   })

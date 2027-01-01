@@ -42,6 +42,24 @@ export interface AskResponseBody {
     readonly sessionsFolded: number
     readonly updatedAtMs: number
   } | null
+  /** Per-brain moods, read-only views of what each brain folded (#184). */
+  readonly meshState?: {
+    readonly brains: ReadonlyArray<BrainStateEntry>
+  }
+}
+
+export interface BrainStateEntry {
+  readonly projectId: string
+  readonly state: {
+    readonly mood: { readonly valence: number; readonly arousal: number }
+    readonly region: string
+    readonly dominantShare: string
+    readonly activeConcepts: ReadonlyArray<string>
+    readonly sessionsFolded: number
+    readonly updatedAtMs: number
+  }
+  /** 'live' from the running broker; 'disk' sampled from a stopped one. */
+  readonly sampledFrom: 'live' | 'disk'
 }
 
 function fmtSigned(n: number): string {
@@ -73,6 +91,20 @@ export function renderStateLine(state: AskResponseBody['state']): string | null 
   )
 }
 
+/**
+ * One brain's mood as a short factual line (#184). Same modest voice as the
+ * global state line; 'disk' sampling is named, never passed off as live.
+ */
+export function renderBrainStateLine(entry: BrainStateEntry): string {
+  const { state } = entry
+  const disk = entry.sampledFrom === 'disk' ? ' (sampled from disk)' : ''
+  return (
+    `the ${entry.projectId} brain: mood ${state.region} ` +
+    `(v ${fmtSigned(state.mood.valence)}, a ${state.mood.arousal.toFixed(2)}) — ` +
+    `${state.sessionsFolded} sessions folded${disk}`
+  )
+}
+
 /** Render a full ask response as terminal/plain text. */
 export function renderAskResponse(body: AskResponseBody): string {
   if (body.error) {
@@ -84,7 +116,11 @@ export function renderAskResponse(body: AskResponseBody): string {
 
   const lines: string[] = []
   const stateLine = renderStateLine(body.state)
-  if (stateLine) lines.push(stateLine, '')
+  if (stateLine) lines.push(stateLine)
+  for (const brain of body.meshState?.brains ?? []) {
+    lines.push(`  ${renderBrainStateLine(brain)}`)
+  }
+  if (lines.length > 0) lines.push('')
 
   let anyAnswer = false
   const emptyBrains: string[] = []

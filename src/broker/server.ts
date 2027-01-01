@@ -54,6 +54,7 @@ import { resolveScnsHome } from '../shared/scns-home.js'
 import { isAbsolutePath } from '../shared/paths.js'
 import { registerDashboardRoutes } from './routes/dashboard-routes.js'
 import { registerMetaGraphRoutes } from './routes/meta-graph-routes.js'
+import { registerAffectStateRoutes } from './routes/affect-state-routes.js'
 import { registerMetaProjectsRoutes } from './routes/meta-projects-routes.js'
 import { registerAdminRoutes } from './routes/admin-routes.js'
 import { createRestartManager, type RestartManagerDeps } from './restart-manager.js'
@@ -754,6 +755,16 @@ export function createBrokerServer(
   // This avoids requests hanging until the 5-second route-level timeout.
   // Tests that wire deps via setDashboardDeps will flip ready immediately.
   let ready = false
+  // The broker's own affect state digest, read-only, served on EVERY broker
+  // (children included, no flag) so the meta layer can show a mesh-wide
+  // state it does not own (issue #184, Shape A). Registered BEFORE the
+  // dashboard routes: their parameterized /api/affect/:sessionId would
+  // otherwise capture 'state' as a session id.
+  registerAffectStateRoutes(app, {
+    brokerDb: db,
+    ...(options?.metaGraphVaultDbPath ? { vaultDbPath: options.metaGraphVaultDbPath } : {}),
+  })
+
   registerDashboardRoutes(app, dashboardDeps)
 
   // 11. Admin routes (restart lifecycle management)
