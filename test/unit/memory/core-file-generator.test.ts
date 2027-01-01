@@ -63,6 +63,22 @@ User prefers TypeScript over JavaScript`
     expect(user).toContain('User prefers TypeScript')
   })
 
+  it('keeps a prose preference that merely begins with "Change:"', () => {
+    const vault = createVault({ rootDir: tempDir })
+    const memoryContent = `---
+name: Conventional Commits
+description: commit style
+type: user
+---
+Change: always use conventional commit messages`
+
+    vault.write('MEMORY.md', memoryContent)
+    generateCoreFiles({ vault })
+
+    const user = readFileSync(join(tempDir, 'USER.md'), 'utf-8')
+    expect(user).toContain('Change: always use conventional commit messages')
+  })
+
   it('generates USER.md with preferences from MEMORY.md', () => {
     const vault = createVault({ rootDir: tempDir })
     // Write a MEMORY.md with entries

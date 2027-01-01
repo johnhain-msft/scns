@@ -76,8 +76,10 @@ interface UserPreference {
  * Raw fs.watch event lines ("change: <path>", "rename: <path>") that were
  * classified into stores before extraction gated file-change telemetry
  * (issue #182). Filtered here too so existing stores heal on regeneration.
+ * Anchored to the telemetry shape — exactly one path-like token — so a
+ * human-written preference that merely begins with "Change: ..." survives.
  */
-const FILE_EVENT_RE = /^(change|rename):\s/i
+const FILE_EVENT_RE = /^(change|rename):\s+\S+$/i
 
 /** Extract user preferences from MEMORY.md entries */
 function extractPreferences(memoryContent: string): UserPreference[] {
