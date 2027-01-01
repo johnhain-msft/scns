@@ -29,6 +29,56 @@ describe('core-file-generator', () => {
     expect(soul).toContain('Memory')
   })
 
+  it('never lists file-change telemetry as a preference (issue #182)', () => {
+    const vault = createVault({ rootDir: tempDir })
+    // Mirrors stores polluted before the extraction gate: raw fs.watch event
+    // lines that were classified as type 'user' by the lexical classifier.
+    const memoryContent = `---
+name: Change: Src/ui/style
+description: change: src/ui/style.css
+type: user
+---
+change: src/ui/style.css
+
+---
+name: Rename: Src/ui/style
+description: rename: src/ui/style.css
+type: user
+---
+rename: src/ui/style.css
+
+---
+name: User Prefers TypeScript
+description: User prefers TypeScript
+type: user
+---
+User prefers TypeScript over JavaScript`
+
+    vault.write('MEMORY.md', memoryContent)
+    generateCoreFiles({ vault })
+
+    const user = readFileSync(join(tempDir, 'USER.md'), 'utf-8')
+    expect(user).not.toContain('change: src/ui/style.css')
+    expect(user).not.toContain('rename: src/ui/style.css')
+    expect(user).toContain('User prefers TypeScript')
+  })
+
+  it('keeps a prose preference that merely begins with "Change:"', () => {
+    const vault = createVault({ rootDir: tempDir })
+    const memoryContent = `---
+name: Conventional Commits
+description: commit style
+type: user
+---
+Change: always use conventional commit messages`
+
+    vault.write('MEMORY.md', memoryContent)
+    generateCoreFiles({ vault })
+
+    const user = readFileSync(join(tempDir, 'USER.md'), 'utf-8')
+    expect(user).toContain('Change: always use conventional commit messages')
+  })
+
   it('generates USER.md with preferences from MEMORY.md', () => {
     const vault = createVault({ rootDir: tempDir })
     // Write a MEMORY.md with entries

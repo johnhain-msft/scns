@@ -72,12 +72,22 @@ interface UserPreference {
   readonly preference: string
 }
 
+/**
+ * Raw fs.watch event lines ("change: <path>", "rename: <path>") that were
+ * classified into stores before extraction gated file-change telemetry
+ * (issue #182). Filtered here too so existing stores heal on regeneration.
+ * Anchored to the telemetry shape — exactly one path-like token — so a
+ * human-written preference that merely begins with "Change: ..." survives.
+ */
+const FILE_EVENT_RE = /^(change|rename):\s+\S+$/i
+
 /** Extract user preferences from MEMORY.md entries */
 function extractPreferences(memoryContent: string): UserPreference[] {
   const entries = parseMemoryMd(memoryContent)
   const preferences: UserPreference[] = []
 
   for (const entry of entries) {
+    if (FILE_EVENT_RE.test(entry.content.trim())) continue
     if (entry.type === 'user') {
       preferences.push({ category: 'preference', preference: entry.content })
     } else if (entry.type === 'feedback') {
@@ -120,10 +130,7 @@ function extractPatterns(vault: Vault): string[] {
   return patterns
 }
 
-function generateUserMd(
-  preferences: UserPreference[],
-  patterns: string[],
-): string {
+function generateUserMd(preferences: UserPreference[], patterns: string[]): string {
   const sections: string[] = ['# USER — Profile & Preferences\n']
 
   // Workflow preferences
