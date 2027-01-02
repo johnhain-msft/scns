@@ -40,7 +40,7 @@ function request(
   })
 }
 
-describe('voice config routes (GET/PUT /api/voice/config)', () => {
+describe('voice config routes (GET/PATCH /api/voice/config)', () => {
   let db: ReturnType<typeof openDatabase>
   let server: Server
 
@@ -69,9 +69,9 @@ describe('voice config routes (GET/PUT /api/voice/config)', () => {
     expect(res.body.defaults.claude.askModel).toBe('claude-haiku-4-5')
   })
 
-  it('PUT stores a valid config and GET returns it', async () => {
+  it('PATCH stores a valid config and GET returns it', async () => {
     const cfg = { backend: 'claude', askModel: '', reflectionModel: 'claude-sonnet-5' }
-    const put = await request(server, '/api/voice/config', 'PUT', cfg)
+    const put = await request(server, '/api/voice/config', 'PATCH', cfg)
     expect(put.status).toBe(200)
     expect(put.body.stored).toBe(true)
     expect(readVoiceConfig(db)).toEqual(cfg)
@@ -79,8 +79,8 @@ describe('voice config routes (GET/PUT /api/voice/config)', () => {
     expect(get.body.config).toEqual(cfg)
   })
 
-  it('PUT rejects an invalid backend without storing', async () => {
-    const res = await request(server, '/api/voice/config', 'PUT', {
+  it('PATCH rejects an invalid backend without storing', async () => {
+    const res = await request(server, '/api/voice/config', 'PATCH', {
       backend: 'gpt',
       askModel: '',
       reflectionModel: '',

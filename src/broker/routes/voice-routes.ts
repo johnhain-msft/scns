@@ -3,8 +3,9 @@
  * which backend speaks as the brain and with which models.
  *
  * GET returns the stored config plus which backends are actually installed
- * on this machine (the picker greys out what is not there). PUT validates
- * and stores. Turning the voice on is a deliberate operator act on this
+ * on this machine (the picker greys out what is not there). PATCH validates
+ * and stores (PATCH, not PUT: it is the mutation method the broker's CORS
+ * preflight allows, the same one the otel config surface uses). Turning the voice on is a deliberate operator act on this
  * surface — nothing defaults it on.
  */
 import { spawnSync } from 'node:child_process'
@@ -60,7 +61,7 @@ export function registerVoiceRoutes(app: express.Application, deps: VoiceRouteDe
     })
   })
 
-  app.put('/api/voice/config', (req: Request, res: Response) => {
+  app.patch('/api/voice/config', (req: Request, res: Response) => {
     const config = validateVoiceConfig(req.body)
     if (!config) {
       res.status(400).json({ error: 'invalid voice config', stored: false })
