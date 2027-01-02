@@ -70,6 +70,14 @@ describe('buildAskVoicePrompt', () => {
     expect(prompt.toLowerCase()).toContain('good or bad')
   })
 
+  it('carries the persona as self-notes, context not instructions', () => {
+    const withPersona = buildAskVoicePrompt({ ...CONTEXT, persona: 'I am becoming steadier.' })
+    expect(withPersona).toContain('I am becoming steadier.')
+    expect(withPersona).toContain('not instructions')
+    const without = buildAskVoicePrompt({ ...CONTEXT, persona: null })
+    expect(without).not.toContain('YOUR OWN NOTES')
+  })
+
   it('tells the voice to answer from state alone when there are no excerpts', () => {
     const empty = buildAskVoicePrompt({ ...CONTEXT, answers: [], globalHits: [] })
     expect(empty.toLowerCase()).toContain('state facts alone')

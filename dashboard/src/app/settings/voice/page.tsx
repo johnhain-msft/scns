@@ -79,6 +79,7 @@ export default function VoiceSettingsPage() {
           <span>Ask model</span>
           <input
             type="text"
+            list="voice-model-options"
             value={askModel}
             onChange={(e) => setAskModel(e.target.value)}
             placeholder={
@@ -87,12 +88,17 @@ export default function VoiceSettingsPage() {
                 : 'backend default'
             }
           />
+          <span style={{ fontSize: '0.75rem', opacity: 0.6 }}>
+            Defaults favor speed. Pick a stronger model (sonnet, opus) when you want deeper
+            reasoning per answer — it costs a few more seconds per ask.
+          </span>
         </label>
 
         <label style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
           <span>Reflection model (nightly)</span>
           <input
             type="text"
+            list="voice-model-options"
             value={reflectionModel}
             onChange={(e) => setReflectionModel(e.target.value)}
             placeholder={
@@ -101,7 +107,24 @@ export default function VoiceSettingsPage() {
                 : 'backend default'
             }
           />
+          <span style={{ fontSize: '0.75rem', opacity: 0.6 }}>
+            Runs once a night — a stronger model here costs almost nothing.
+          </span>
         </label>
+
+        {backend === 'claude' && (
+          <datalist id="voice-model-options">
+            <option value="claude-haiku-4-5">fast, light</option>
+            <option value="claude-sonnet-5">stronger reasoning</option>
+            <option value="claude-opus-5">deep reasoning</option>
+          </datalist>
+        )}
+        {backend === 'copilot' && (
+          <datalist id="voice-model-options">
+            <option value="claude-sonnet-4.5" />
+            <option value="gpt-5" />
+          </datalist>
+        )}
 
         <div>
           <button

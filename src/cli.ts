@@ -888,10 +888,27 @@ program
 
     // Dream daemon — shares the vault, uses its own DB
     const { createDreamDaemon } = await import('./dream/dream-daemon.js')
+    // Nightly reflection (#185 part 2): voice-gated inside the hook, so this
+    // wiring is inert until the operator turns the voice on.
+    const { makeNightlyReflection } = await import('./voice/reflection.js')
+    const { readVoiceConfig: readVoiceConfigForReflect } = await import('./voice/voice-config.js')
+    const { readAffectStateDigest: readDigestForReflect } = await import('./affect/state-digest.js')
+    const { createVault: createReflectVault } = await import('./memory/vault.js')
     const dreamDaemon = createDreamDaemon({
       vaultRootDir,
       dbPath: join(scnsDir, 'dream.db'),
       brokerDb: broker.db,
+      reflect: makeNightlyReflection({
+        vault: createReflectVault({ rootDir: vaultRootDir }),
+        readConfig: () => readVoiceConfigForReflect(broker.db),
+        readDigest: () => {
+          try {
+            return readDigestForReflect(broker.db, join(vaultRootDir, 'vault.db'))
+          } catch {
+            return null
+          }
+        },
+      }),
       projectRoot: brokerCfg.projectRoot,
       gatedNegativeMemoriesShadow: process.env.SCNS_GATED_NEG_MEM_SHADOW === '1',
       // Wedge C phase (e): default-ON (opt out with SCNS_GATED_NEG_MEM_LIVE=0).
@@ -3646,10 +3663,40 @@ program
       // vault.db may not exist yet — causal phase stays unavailable (inert)
     }
 
+    // Nightly reflection (#185 part 2) from the CLI process: the broker's
+    // data.db is opened read-only per call for the voice config and affect
+    // digest; any failure leaves reflection inert (absence, never an error).
+    const { makeNightlyReflection } = await import('./voice/reflection.js')
+    const { readVoiceConfig: readVoiceCfg, DEFAULT_VOICE_CONFIG } =
+      await import('./voice/voice-config.js')
+    const { readAffectStateDigest: readReflectDigest } = await import('./affect/state-digest.js')
+    const { createVault: createReflectVault } = await import('./memory/vault.js')
+    const { loadConfig: loadBrokerCfgForReflect } = await import('./broker/config.js')
+    const Sqlite = (await import('better-sqlite3')).default
+    const withBrokerDbReadonly = <T>(
+      fn: (db: import('better-sqlite3').Database) => T,
+    ): T | null => {
+      let db: import('better-sqlite3').Database | null = null
+      try {
+        db = new Sqlite(loadBrokerCfgForReflect().dbPath, { readonly: true, fileMustExist: true })
+        return fn(db)
+      } catch {
+        return null
+      } finally {
+        db?.close()
+      }
+    }
+
     const daemon = createDreamDaemon({
       vaultRootDir,
       dbPath,
       dryRun: options.dryRun,
+      reflect: makeNightlyReflection({
+        vault: createReflectVault({ rootDir: vaultRootDir }),
+        readConfig: () => withBrokerDbReadonly((db) => readVoiceCfg(db)) ?? DEFAULT_VOICE_CONFIG,
+        readDigest: () =>
+          withBrokerDbReadonly((db) => readReflectDigest(db, join(vaultRootDir, 'vault.db'))),
+      }),
       gatedNegativeMemoriesShadow: process.env.SCNS_GATED_NEG_MEM_SHADOW === '1',
       // Wedge C phase (e): default-ON (opt out with SCNS_GATED_NEG_MEM_LIVE=0).
       // Routes the live self-edit through the non-regression GATE instead of the

@@ -255,6 +255,53 @@ describe('createDreamDaemon', () => {
       }
     })
 
+    it("calls the reflection hook after consolidation with tonight's stats (#185)", async () => {
+      writeDailyLog('2026-04-05', sampleDailyLog('2026-04-05', 5))
+      const calls: Array<{
+        date: string
+        entriesKept: number
+        newEntryNames: ReadonlyArray<string>
+      }> = []
+      const daemon = createDreamDaemon({
+        vaultRootDir: vaultRoot,
+        dbPath: ':memory:',
+        gateConfig: { minTimeSinceLastRunMs: 0, minSessionsSinceLastRun: 0 },
+        reflect: async (input) => {
+          calls.push(input)
+        },
+      })
+      try {
+        const result = await daemon.run()
+        expect(result.success).toBe(true)
+        expect(calls).toHaveLength(1)
+        expect(calls[0]!.date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+        expect(calls[0]!.entriesKept).toBeGreaterThanOrEqual(0)
+      } finally {
+        daemon.close()
+      }
+    })
+
+    it('never reflects under dry run', async () => {
+      writeDailyLog('2026-04-05', sampleDailyLog('2026-04-05', 5))
+      let calls = 0
+      const daemon = createDreamDaemon({
+        vaultRootDir: vaultRoot,
+        dbPath: ':memory:',
+        dryRun: true,
+        gateConfig: { minTimeSinceLastRunMs: 0, minSessionsSinceLastRun: 0 },
+        reflect: async () => {
+          calls++
+        },
+      })
+      try {
+        const result = await daemon.run()
+        expect(result.success).toBe(true)
+        expect(calls).toBe(0)
+      } finally {
+        daemon.close()
+      }
+    })
+
     it('heals MEMORY.md: file-event telemetry entries are dropped on rewrite (issue #182)', async () => {
       const initialMemory = [
         '---',

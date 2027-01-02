@@ -9,7 +9,7 @@
  * registry, so these routes degrade to explicit absence everywhere but the
  * singleton. Nothing returned here is wired into any session's briefing.
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Request, Response } from 'express'
 import type express from 'express'
@@ -51,6 +51,8 @@ export interface MetaGraphRouteDeps {
   readonly readStoppedChildStateFn?: typeof readStoppedChildState
   /** Injectable voice synthesis (tests); defaults to the real one. */
   readonly synthesizeVoiceFn?: typeof synthesizeAskVoice
+  /** Injectable persona read (tests); defaults to the global PERSONA.md. */
+  readonly readPersonaFn?: () => string | null
   /** Per-project broker DB dir for disk-sampled state; client default otherwise. */
   readonly projectDbDir?: string
   /** Per-child fan-out timeout. */
@@ -102,6 +104,17 @@ export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRou
   const fetchChildStateFn = deps.fetchChildStateFn ?? fetchChildState
   const readStoppedChildStateFn = deps.readStoppedChildStateFn ?? readStoppedChildState
   const synthesizeVoiceFn = deps.synthesizeVoiceFn ?? synthesizeAskVoice
+  const readPersonaFn =
+    deps.readPersonaFn ??
+    ((): string | null => {
+      // PERSONA.md is written by the nightly reflection (#185 part 2); its
+      // absence simply means no reflection has run yet.
+      try {
+        return readFileSync(join(resolveScnsHome(), '.scns', 'memory', 'PERSONA.md'), 'utf-8')
+      } catch {
+        return null
+      }
+    })
   const childTimeoutMs = deps.childTimeoutMs ?? 3_000
 
   /** Open the registry read-only, hand it to `fn`, map failures to reasons. */
@@ -326,6 +339,7 @@ export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRou
             meshBrains,
             answers: cleanedAnswers,
             globalHits: cleanedGlobal ?? [],
+            persona: readPersonaFn(),
           },
           voiceConfig,
         )
