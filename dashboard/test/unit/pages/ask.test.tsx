@@ -243,6 +243,35 @@ describe('AskPage', () => {
     ).toBeInTheDocument()
   })
 
+  it('renders the voice as the primary answer when present (#185)', async () => {
+    server.use(
+      http.get(`${BROKER_URL}/api/meta/graph/ask`, () =>
+        HttpResponse.json({
+          available: true,
+          question: 'x',
+          voice: {
+            text: 'A disposition is accumulating across 8 folded sessions.',
+            backend: 'claude',
+            model: 'claude-haiku-4-5',
+          },
+          answers: [],
+          global: { queried: true, hits: [] },
+          skipped: [],
+          state: null,
+        }),
+      ),
+    )
+    renderWithProviders(<AskPage />)
+    await ask('are you forming a personality')
+    await waitFor(() => {
+      expect(
+        screen.getByText(/A disposition is accumulating across 8 folded sessions\./i),
+      ).toBeInTheDocument()
+    })
+    // A voice answer IS an answer — no contradictory empty-state line.
+    expect(screen.queryByText(/no brain had anything/i)).not.toBeInTheDocument()
+  })
+
   it('translates the dark 404 into a person sentence', async () => {
     server.use(
       http.get(`${BROKER_URL}/api/meta/graph/ask`, () =>

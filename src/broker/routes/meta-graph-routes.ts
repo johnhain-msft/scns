@@ -19,6 +19,8 @@ import { logger } from '../../shared/logger.js'
 import { resolveScnsHome } from '../../shared/scns-home.js'
 import { readAffectStateDigest } from '../../affect/state-digest.js'
 import { cleanAskHits } from '../../meta-broker/ask-hygiene.js'
+import { synthesizeAskVoice } from '../../voice/ask-voice.js'
+import { readVoiceConfig } from '../../voice/voice-config.js'
 import { listProjects, type ProjectRow } from '../../meta-broker/registry.js'
 import {
   getGraphOverview,
@@ -47,6 +49,8 @@ export interface MetaGraphRouteDeps {
   readonly fetchChildStateFn?: typeof fetchChildState
   /** Injectable stopped-child disk state read (tests). */
   readonly readStoppedChildStateFn?: typeof readStoppedChildState
+  /** Injectable voice synthesis (tests); defaults to the real one. */
+  readonly synthesizeVoiceFn?: typeof synthesizeAskVoice
   /** Per-project broker DB dir for disk-sampled state; client default otherwise. */
   readonly projectDbDir?: string
   /** Per-child fan-out timeout. */
@@ -97,6 +101,7 @@ export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRou
   const searchChildFn = deps.searchChildFn ?? searchChild
   const fetchChildStateFn = deps.fetchChildStateFn ?? fetchChildState
   const readStoppedChildStateFn = deps.readStoppedChildStateFn ?? readStoppedChildState
+  const synthesizeVoiceFn = deps.synthesizeVoiceFn ?? synthesizeAskVoice
   const childTimeoutMs = deps.childTimeoutMs ?? 3_000
 
   /** Open the registry read-only, hand it to `fn`, map failures to reasons. */
@@ -302,17 +307,42 @@ export function registerMetaGraphRoutes(app: express.Express, deps: MetaGraphRou
       }
     }
 
+    const cleanedGlobal =
+      globalHits === null ? null : cleanAskHits(question, globalHits, topK, process.env)
+
+    // The brain's own words (issue #185): when the operator has turned the
+    // voice on, the configured backend synthesizes one first-person answer
+    // over everything assembled above. Hits stay as receipts; any failure
+    // means a voiceless answer, exactly as before. User-initiated channel
+    // only — the standing personality pin.
+    let voice: Awaited<ReturnType<typeof synthesizeAskVoice>> = null
+    if (deps.brokerDb) {
+      try {
+        const voiceConfig = readVoiceConfig(deps.brokerDb)
+        voice = await synthesizeVoiceFn(
+          {
+            question,
+            state,
+            meshBrains,
+            answers: cleanedAnswers,
+            globalHits: cleanedGlobal ?? [],
+          },
+          voiceConfig,
+        )
+      } catch (err) {
+        log.debug({ err }, 'voice synthesis failed during ask')
+      }
+    }
+
     res.status(200).json({
       available: true,
       question,
       answers: cleanedAnswers,
-      global:
-        globalHits === null
-          ? { queried: false }
-          : { queried: true, hits: cleanAskHits(question, globalHits, topK, process.env) },
+      global: cleanedGlobal === null ? { queried: false } : { queried: true, hits: cleanedGlobal },
       skipped: [...skipped, ...unreachable],
       state,
       meshState: { brains: meshBrains },
+      voice,
     })
   })
 }

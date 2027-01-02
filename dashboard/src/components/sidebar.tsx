@@ -20,6 +20,7 @@ const NAV_ITEMS = [
   { href: '/traces', label: 'Traces', icon: '📈' },
   { href: '/metrics', label: 'Metrics', icon: '📊' },
   { href: '/settings/otel', label: 'OTel Settings', icon: '⚙️' },
+  { href: '/settings/voice', label: 'Voice', icon: '🗣️' },
   { href: '/simple', label: 'Simple mode', icon: '🪴' },
 ] as const
 
