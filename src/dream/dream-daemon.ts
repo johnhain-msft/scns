@@ -55,6 +55,17 @@ export interface DreamDaemonConfig {
   readonly dryRun?: boolean
   /** Optional broker DB for housekeeping (prune OTel, events) */
   readonly brokerDb?: import('better-sqlite3').Database
+  /**
+   * Optional nightly reflection hook (issue #185 part 2): called after a
+   * successful consolidation with what tonight produced. The hook itself
+   * decides whether the voice is on; a failure inside it never fails the
+   * dream run. Injectable for tests.
+   */
+  readonly reflect?: (input: {
+    date: string
+    entriesKept: number
+    newEntryNames: ReadonlyArray<string>
+  }) => Promise<void>
   /** Project root for negative memory application (defaults to cwd) */
   readonly projectRoot?: string
   /**
@@ -575,6 +586,21 @@ export function createDreamDaemon(config: DreamDaemonConfig) {
           )
         } catch (err) {
           logger.warn({ err }, 'Dream: core file generation failed')
+        }
+      }
+
+      // Nightly reflection (issue #185 part 2) — the brain writes its own
+      // conclusions about the day. Voice-gated inside the hook; absence on
+      // failure; never under dry run.
+      if (config.reflect && !config.dryRun) {
+        try {
+          await config.reflect({
+            date: new Date().toISOString().slice(0, 10),
+            entriesKept: consolidation.entriesKept,
+            newEntryNames: newEntries.map((e) => e.name),
+          })
+        } catch (err) {
+          logger.warn({ err }, 'Dream: reflection hook failed')
         }
       }
 

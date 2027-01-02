@@ -69,6 +69,7 @@ describe('ask voice seam (issue #185): the brain answers in its own words', () =
           ],
         }),
       }),
+      readPersonaFn: () => 'I am becoming steadier.',
       synthesizeVoiceFn: async (context, config) => {
         voiceCalls.push(context)
         if (config.backend === 'off') return null
@@ -110,6 +111,8 @@ describe('ask voice seam (issue #185): the brain answers in its own words', () =
     expect(ctx.question).toBe('brain isolation discussion')
     expect(ctx.globalHits).toHaveLength(1)
     expect(ctx.globalHits[0]!.snippet).toContain('brain isolation')
+    // The persona written by past reflections rides into the voice context.
+    expect(ctx.persona).toBe('I am becoming steadier.')
   })
 
   it('a voice failure degrades to a voiceless answer, never an error', async () => {
