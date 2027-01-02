@@ -10,7 +10,8 @@
  *   - NO FILES READ: the CLI would expand an `@path` in the prompt into that file's content, and a
  *     prompt here can quote text the caller did not write. {@link WORKER_ENV} turns that off, along
  *     with CLAUDE.md files and auto memory, so the model sees the prompt and nothing else.
- *   - NOT RECORDED: `--restricted` skips the user's settings, hence the scns hooks, and
+ *   - NOT RECORDED: `--setting-sources ''` loads no settings (user, project or local), hence
+ *     no scns hooks ever register (`--restricted` until Claude Code ~2.1 renamed it), and
  *     `SCNS_WORKER=1` silences those hooks if they run anyway. Either one keeps a worker prompt
  *     from being read as a human turn.
  *   - BOUNDED: a per-prompt timeout, and a daily cap on calls because they count against the
@@ -281,7 +282,8 @@ export function createClaudeWorkerClient(
       '-p',
       '--model',
       settings.model,
-      '--restricted',
+      '--setting-sources',
+      '',
       '--tools',
       '',
       '--strict-mcp-config',

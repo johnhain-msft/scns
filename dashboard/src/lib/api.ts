@@ -544,7 +544,7 @@ export function getVoiceConfig(): Promise<VoiceConfigResponse> {
 
 export async function updateVoiceConfig(config: VoiceConfig): Promise<VoiceConfig> {
   const res = await apiFetch<{ stored: boolean; config: VoiceConfig }>('/api/voice/config', {
-    method: 'PUT',
+    method: 'PATCH',
     body: JSON.stringify(config),
   })
   return res.config
