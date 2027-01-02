@@ -55,6 +55,7 @@ import { isAbsolutePath } from '../shared/paths.js'
 import { registerDashboardRoutes } from './routes/dashboard-routes.js'
 import { registerMetaGraphRoutes } from './routes/meta-graph-routes.js'
 import { registerAffectStateRoutes } from './routes/affect-state-routes.js'
+import { registerVoiceRoutes } from './routes/voice-routes.js'
 import { registerMetaProjectsRoutes } from './routes/meta-projects-routes.js'
 import { registerAdminRoutes } from './routes/admin-routes.js'
 import { createRestartManager, type RestartManagerDeps } from './restart-manager.js'
@@ -764,6 +765,11 @@ export function createBrokerServer(
     brokerDb: db,
     ...(options?.metaGraphVaultDbPath ? { vaultDbPath: options.metaGraphVaultDbPath } : {}),
   })
+
+  // Voice configuration (issue #185): the dashboard picks which locally
+  // installed agent CLI speaks as the brain, and with which models. The
+  // ask route reads this config per request; OFF by default.
+  registerVoiceRoutes(app, { brokerDb: db })
 
   registerDashboardRoutes(app, dashboardDeps)
 

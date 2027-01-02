@@ -118,7 +118,8 @@ function Answer({
   const stateLine = renderStateLine(res.state)
   const answering = (res.answers ?? []).filter((a) => a.hits.length > 0)
   const globalHits = res.global?.queried ? (res.global.hits ?? []) : []
-  const nothing = answering.length === 0 && globalHits.length === 0
+  // A voice answer IS an answer: the no-memory line only renders voiceless.
+  const nothing = !res.voice && answering.length === 0 && globalHits.length === 0
   const nameOf = (projectId: string): string => names.get(projectId) ?? projectId
   const askedAt = exchange.receivedAt ?? ''
   // Brains that answered and had nothing relevant — said so, not hidden.
@@ -129,6 +130,11 @@ function Answer({
 
   return (
     <div style={answerStyle}>
+      {res.voice && (
+        <p style={{ margin: '0 0 0.75rem', fontSize: '0.95rem', whiteSpace: 'pre-wrap' }}>
+          {res.voice.text}
+        </p>
+      )}
       {stateLine && (
         <p style={{ margin: '0 0 0.6rem', fontStyle: 'italic', opacity: 0.65, fontSize: '0.8rem' }}>
           {stateLine}

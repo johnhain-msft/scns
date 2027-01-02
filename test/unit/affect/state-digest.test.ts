@@ -232,6 +232,34 @@ describe('ask rendering (shared by scns ask and the MCP tool)', () => {
     )
   })
 
+  it('renders the voice first when present, receipts after (#185)', () => {
+    const text = renderAskResponse({
+      available: true,
+      question: 'q',
+      voice: {
+        text: 'A disposition is accumulating.',
+        backend: 'claude',
+        model: 'claude-haiku-4-5',
+      },
+      answers: [
+        {
+          projectId: 'atlas',
+          hits: [{ filePath: 'lessons/a.md', snippet: 'the atlas lesson', score: null }],
+        },
+      ],
+    })
+    expect(text.startsWith('A disposition is accumulating.')).toBe(true)
+    expect(text).toContain("atlas's broker says:")
+    const voiceOnly = renderAskResponse({
+      available: true,
+      question: 'q',
+      voice: { text: 'Answering from state alone.', backend: 'claude', model: 'claude-haiku-4-5' },
+      answers: [],
+    })
+    expect(voiceOnly).toContain('Answering from state alone.')
+    expect(voiceOnly).not.toContain('No broker had anything')
+  })
+
   it('keeps the state line modest and factual', () => {
     const line = renderStateLine({
       mood: { valence: -0.21, arousal: 0.08 },

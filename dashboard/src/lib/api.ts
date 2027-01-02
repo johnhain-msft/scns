@@ -524,6 +524,32 @@ export async function getOtelTimeseries(
 
 // ── OTel Config ──────────────────────────────────────────────
 
+// ── Voice (the brain's own words — issue #185) ───────────────
+
+export interface VoiceConfig {
+  readonly backend: 'off' | 'claude' | 'copilot'
+  readonly askModel: string
+  readonly reflectionModel: string
+}
+
+export interface VoiceConfigResponse {
+  readonly config: VoiceConfig
+  readonly available: { readonly claude: boolean; readonly copilot: boolean }
+  readonly defaults: { readonly claude: { askModel: string; reflectionModel: string } }
+}
+
+export function getVoiceConfig(): Promise<VoiceConfigResponse> {
+  return apiFetch<VoiceConfigResponse>('/api/voice/config')
+}
+
+export async function updateVoiceConfig(config: VoiceConfig): Promise<VoiceConfig> {
+  const res = await apiFetch<{ stored: boolean; config: VoiceConfig }>('/api/voice/config', {
+    method: 'PUT',
+    body: JSON.stringify(config),
+  })
+  return res.config
+}
+
 export async function getOtelConfig(): Promise<OtelIngestionConfig> {
   const res = await apiFetch<{ config: OtelIngestionConfig }>('/api/otel/config')
   return res.config
@@ -674,6 +700,14 @@ export interface AskResponse {
   readonly state?: AskState | null
   /** Per-brain moods, read-only views of what each brain folded (#184). */
   readonly meshState?: { readonly brains: ReadonlyArray<AskBrainState> }
+  /** The brain's own synthesized words; null when the voice is off or failed. */
+  readonly voice?: AskVoice | null
+}
+
+export interface AskVoice {
+  readonly text: string
+  readonly backend: string
+  readonly model: string
 }
 
 export interface AskBrainState {

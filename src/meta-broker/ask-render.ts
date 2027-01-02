@@ -46,6 +46,12 @@ export interface AskResponseBody {
   readonly meshState?: {
     readonly brains: ReadonlyArray<BrainStateEntry>
   }
+  /** The brain's own synthesized words (#185); null when the voice is off or failed. */
+  readonly voice?: {
+    readonly text: string
+    readonly backend: string
+    readonly model: string
+  } | null
 }
 
 export interface BrainStateEntry {
@@ -115,6 +121,10 @@ export function renderAskResponse(body: AskResponseBody): string {
   }
 
   const lines: string[] = []
+  // The voice speaks first when present; everything after it is receipts.
+  if (body.voice) {
+    lines.push(body.voice.text, '')
+  }
   const stateLine = renderStateLine(body.state)
   if (stateLine) lines.push(stateLine)
   for (const brain of body.meshState?.brains ?? []) {
@@ -142,7 +152,7 @@ export function renderAskResponse(body: AskResponseBody): string {
       emptyBrains.push('the global brain')
     }
   }
-  if (!anyAnswer) {
+  if (!anyAnswer && !body.voice) {
     lines.push('No broker had anything for that question.')
   } else if (emptyBrains.length > 0) {
     // Honest per-brain absence (#179): a brain that answered with nothing
